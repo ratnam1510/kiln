@@ -67,6 +67,14 @@ fn next_id() -> u32 {
     (n.fetch_add(1, Ordering::Relaxed) & 0xFF_FFFF).max(1)
 }
 
+pub fn allocate_id() -> u32 {
+    next_id()
+}
+
+pub fn kitty_frame(id: u32, w: u32, h: u32, png: Vec<u8>) -> Pic {
+    Pic { w: w.max(1), h: h.max(1), rgb: Vec::new(), share: None, id, png: Some(Arc::new(png)) }
+}
+
 impl Pic {
     /// From RGBA bytes, composited over `under` and shrunk to at most `MAX_SIDE`.
     pub fn from_rgba(w: u32, h: u32, rgba: &[u8], under: [u8; 3]) -> Option<Pic> {
@@ -114,35 +122,6 @@ impl Pic {
             if ok == Some(true) {
                 self.png = Some(Arc::new(png));
             }
-        }
-        self
-    }
-
-    /// A video frame. Same as [`for_terminal`](Self::for_terminal) on a kitty-style
-    /// terminal, but the PNG is packed for speed: a film encodes one of these
-    /// thirty times a second, on the decoder thread.
-    pub fn for_playback(self) -> Pic {
-        if !kitty() {
-            return self;
-        }
-        self.encode_png(image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::NoFilter)
-    }
-
-    fn encode_png(mut self, compression: image::codecs::png::CompressionType, filter: image::codecs::png::FilterType) -> Pic {
-        if self.png.is_some() || self.rgb.is_empty() {
-            return self;
-        }
-        let rgb = std::mem::take(&mut self.rgb);
-        let mut png = Vec::new();
-        let ok = {
-            use image::ImageEncoder;
-            let encoder = image::codecs::png::PngEncoder::new_with_quality(&mut png, compression, filter);
-            encoder.write_image(&rgb, self.w, self.h, image::ExtendedColorType::Rgb8).is_ok()
-        };
-        if ok {
-            self.png = Some(Arc::new(png));
-        } else {
-            self.rgb = rgb;
         }
         self
     }
@@ -208,6 +187,39 @@ impl Pic {
         }
     }
 
+    /// Fit the picture within `(max_w, max_h)` cells without the 36-row inline cap.
+    /// When `upsize` is false, small images keep their natural ~8px/col width.
+    pub fn fit_lines_in(&self, max_w: usize, max_h: usize, upsize: bool) -> Vec<Line<'static>> {
+        if max_w == 0 || max_h == 0 {
+            return Vec::new();
+        }
+        let w_cap = if upsize {
+            max_w
+        } else {
+            (self.w as usize).div_ceil(8).clamp(16.min(max_w), max_w)
+        };
+        let aspect = if self.png.is_some() { cell_aspect() } else { 2.0 };
+        let max_cols = if self.png.is_some() { w_cap.clamp(1, DIACRITICS.len()) } else { w_cap.max(1) };
+        let max_rows = if self.png.is_some() { max_h.clamp(1, DIACRITICS.len()) } else { max_h.max(1) };
+        let pw = self.w.max(1) as f32;
+        let ph = self.h.max(1) as f32;
+        let mut cols = max_cols;
+        let mut rows = ((cols as f32 * ph) / (pw * aspect)).round() as usize;
+        if rows > max_rows {
+            rows = max_rows;
+            cols = ((rows as f32 * aspect * pw) / ph).round() as usize;
+        }
+        let cols = cols.clamp(1, max_cols);
+        let rows = rows.clamp(1, max_rows);
+        match &self.png {
+            Some(png) => {
+                show(self.id, png, cols, rows);
+                self.paint_placeholders(cols, rows, max_w)
+            }
+            None => self.blocks_sized(cols, rows, max_w),
+        }
+    }
+
     fn placement(&self, width: usize) -> (usize, usize) {
         let cols = self.cols(width).min(DIACRITICS.len());
         // Cells aren't square: size the rows from the terminal's real cell shape.
@@ -221,17 +233,27 @@ impl Pic {
         self.paint_placeholders(cols, rows, width)
     }
 
-    /// Replace the pixels of this picture's id. Video calls this every frame;
-    /// the placeholder cells stay put, so the terminal updates the film in place.
-    pub(crate) fn push_pixels(&self, width: usize) {
+    pub(crate) fn fit_placement(&self, max_w: usize, max_h: usize) -> (usize, usize) {
+        let max_cols = max_w.clamp(1, DIACRITICS.len());
+        let max_rows = max_h.clamp(1, DIACRITICS.len());
+        let w = self.w.max(1) as f32;
+        let h = self.h.max(1) as f32;
+        let aspect = cell_aspect();
+        let mut cols = max_cols;
+        let mut rows = ((cols as f32 * h) / (w * aspect)).round() as usize;
+        if rows > max_rows {
+            rows = max_rows;
+            cols = ((rows as f32 * aspect * w) / h).round() as usize;
+        }
+        (cols.clamp(1, max_cols), rows.clamp(1, max_rows))
+    }
+
+    pub(crate) fn push_pixels_fit(&self, cols: usize, rows: usize) {
         let Some(png) = &self.png else { return };
-        let (cols, rows) = self.placement(width);
         replace_frame(self.id, png, cols, rows);
     }
 
-    /// Placeholder cells for a frame whose pixels were already sent with [`push_pixels`](Self::push_pixels).
-    pub(crate) fn live_lines(&self, width: usize) -> Vec<Line<'static>> {
-        let (cols, rows) = self.placement(width);
+    pub(crate) fn live_lines_fit(&self, cols: usize, rows: usize, width: usize) -> Vec<Line<'static>> {
         self.paint_placeholders(cols, rows, width)
     }
 
@@ -254,6 +276,10 @@ impl Pic {
     fn blocks(&self, width: usize) -> Vec<Line<'static>> {
         let cols = self.cols(width);
         let rows = ((cols as f32 * self.h as f32 / self.w as f32 / 2.0).round() as usize).max(1);
+        self.blocks_sized(cols, rows, width)
+    }
+
+    fn blocks_sized(&self, cols: usize, rows: usize, width: usize) -> Vec<Line<'static>> {
         let px = self.resample(cols as u32, rows as u32 * 2);
         let pad = " ".repeat(width.saturating_sub(cols) / 2);
         let at = |x: usize, y: usize| {
@@ -467,9 +493,15 @@ mod tests {
         // the picture again under the same id. Smaller: only a re-placement.
         p.lines(40);
         assert!(!String::from_utf8_lossy(&take_pending()).contains(&format!("i={id},")));
-        p.push_pixels(40);
+        p.push_pixels_fit(20, 10);
         let again = String::from_utf8_lossy(&take_pending()).into_owned();
         assert!(again.contains(&format!("a=T,U=1,f=100,i={id},p=1,c=20,r=10")), "{again}");
+        let fit = p.live_lines_fit(20, 10, 40);
+        assert_eq!(fit.len(), 10);
+        let wide = kitty_frame(id, 1280, 720, vec![1, 2, 3]);
+        assert_eq!(wide.fit_placement(80, 20), (71, 20));
+        let tall = kitty_frame(id, 720, 1280, vec![1, 2, 3]);
+        assert_eq!(tall.fit_placement(80, 40), (45, 40));
         p.lines(20);
         assert!(String::from_utf8_lossy(&take_pending()).contains(&format!("a=p,U=1,i={id},p=1,c=16")));
         forget([id]);
