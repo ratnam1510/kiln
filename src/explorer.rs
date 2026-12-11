@@ -44,22 +44,125 @@ pub struct PreviewLayout {
 pub enum Preview {
     Text(Text),
     Image(Picture),
+    Video(crate::video::Play),
     Pdf { index: usize, pages: usize, picture: Picture },
+    PdfDoc(PdfBook),
     PdfNeedsEngine { installing: bool },
+}
+
+pub struct PdfBook {
+    pub dims: Vec<(u32, u32)>,
+    pub pictures: Vec<Option<Picture>>,
+    pub loading: HashSet<usize>,
+    pub errors: HashMap<usize, String>,
+    pub current_page: usize,
+}
+
+impl PdfBook {
+    pub fn new(dims: Vec<(u32, u32)>, page0: Picture) -> Self {
+        let n = dims.len().max(1);
+        let mut pictures: Vec<Option<Picture>> = (0..n).map(|_| None).collect();
+        pictures[0] = Some(page0);
+        Self {
+            dims,
+            pictures,
+            loading: HashSet::new(),
+            errors: HashMap::new(),
+            current_page: 0,
+        }
+    }
+
+    pub fn pages(&self) -> usize {
+        self.dims.len()
+    }
+
+    pub fn layout(&self, view_w: u16, view_h: u16, zoom: f32) -> (Vec<(usize, usize, usize)>, usize, usize) {
+        let vw = view_w.max(1) as usize;
+        let vh = view_h.max(1) as usize;
+        let mut out = Vec::with_capacity(self.dims.len());
+        let mut y = 0usize;
+        let mut max_c = 0usize;
+        for (i, &(w, h)) in self.dims.iter().enumerate() {
+            let (c, r) = crate::pic::Pic::scaled_dims(w, h, vw, vh, zoom);
+            if i > 0 {
+                y += 1;
+            }
+            out.push((y, c, r));
+            y += r;
+            max_c = max_c.max(c);
+        }
+        (out, y, max_c)
+    }
+
+    pub fn missing_around(&self, focus: usize, limit: usize) -> Vec<usize> {
+        let n = self.dims.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&p| {
+            let d = p.abs_diff(focus);
+            let ahead = usize::from(p < focus);
+            (d, ahead, p)
+        });
+        order
+            .into_iter()
+            .filter(|&p| self.pictures[p].is_none() && !self.loading.contains(&p) && !self.errors.contains_key(&p))
+            .take(limit)
+            .collect()
+    }
+
+    pub fn trim_far(&mut self, focus: usize, keep: usize) {
+        let loaded: Vec<usize> = self
+            .pictures
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.as_ref().map(|_| i))
+            .collect();
+        if loaded.len() <= keep {
+            return;
+        }
+        let mut by_dist = loaded;
+        by_dist.sort_by_key(|&p| std::cmp::Reverse(p.abs_diff(focus)));
+        for p in by_dist.into_iter().take(self.pictures.iter().filter(|p| p.is_some()).count() - keep) {
+            self.pictures[p] = None;
+        }
+    }
 }
 
 pub struct Picture {
     pic: crate::pic::Pic,
     layout: Option<(u16, Vec<Line<'static>>)>,
+    zoom_buf: Option<(usize, usize, Vec<u8>)>,
 }
 
 impl Picture {
-    fn new(pic: crate::pic::Pic) -> Self {
-        Self { pic, layout: None }
+    pub(crate) fn new(pic: crate::pic::Pic) -> Self {
+        Self { pic, layout: None, zoom_buf: None }
     }
 
     pub fn dims(&self) -> (u32, u32) {
         (self.pic.w, self.pic.h)
+    }
+
+    pub fn zoomed_slice(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        pan_x: usize,
+        y0: usize,
+        view_w: u16,
+        slice_h: u16,
+    ) -> Vec<Line<'static>> {
+        self.pic.viewport_slice(cols, rows, pan_x, y0, view_w.max(1) as usize, slice_h as usize, &mut self.zoom_buf)
+    }
+
+    pub fn zoomed_lines(&mut self, view_w: u16, view_h: u16, zoom: f32, pan_x: usize, scroll_y: usize) -> (Vec<Line<'static>>, usize, usize) {
+        let vw = view_w.max(1) as usize;
+        let vh = view_h.max(1) as usize;
+        let (cols, rows) = self.pic.scaled_placement(vw, vh, zoom);
+        let lines = self.pic.viewport_lines(cols, rows, pan_x, scroll_y, vw, vh, &mut self.zoom_buf);
+        (lines, cols, rows)
     }
 
     pub fn lines(&mut self, width: u16) -> &[Line<'static>] {
@@ -185,6 +288,17 @@ impl Explorer {
         self.preview_id = self.preview_id.wrapping_add(1);
     }
 
+    pub fn video_playing(&self) -> bool {
+        matches!(&self.preview, Some(Ok(Preview::Video(play))) if play.is_active())
+    }
+
+    pub fn video_mut(&mut self) -> Option<&mut crate::video::Play> {
+        match &mut self.preview {
+            Some(Ok(Preview::Video(play))) => Some(play),
+            _ => None,
+        }
+    }
+
     fn open_preview(&mut self, path: PathBuf, page: usize, under: [u8; 3], out: &UnboundedSender<Msg>) {
         self.close_preview();
         self.preview_path = Some(path.clone());
@@ -258,19 +372,36 @@ fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Entry>> {
 }
 
 fn read_preview(root: &Path, path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
     let path = contained(root, path).map_err(|e| e.to_string())?;
+    read_file_preview(&path, page, under)
+}
+
+pub fn read_side_file_preview(path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if path.is_file() && ext == "pdf" && page == 0 {
+        return match crate::docpdf::preview_book(path) {
+            Ok(book) => Ok(Preview::PdfDoc(PdfBook::new(book.dims, Picture::new(book.page0)))),
+            Err(e) if e == crate::pdfium::MISSING => Ok(Preview::PdfNeedsEngine { installing: false }),
+            Err(e) => Err(e),
+        };
+    }
+    read_file_preview(path, page, under)
+}
+
+pub fn read_file_preview(path: &Path, page: usize, under: [u8; 3]) -> Result<Preview, String> {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
     if !path.is_file() {
         return Err("Not a regular file".into());
     }
     match ext.as_str() {
-        "pdf" => match crate::docpdf::preview_page(&path, page) {
+        "pdf" => match crate::docpdf::preview_page(path, page) {
             Ok((index, pages, pic)) => Ok(Preview::Pdf { index, pages, picture: Picture::new(pic) }),
             Err(e) if e == crate::pdfium::MISSING => Ok(Preview::PdfNeedsEngine { installing: false }),
             Err(e) => Err(e),
         },
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => load_picture(&path, under).map(Preview::Image),
-        _ => read_text(&path).map(Preview::Text).map_err(|e| e.to_string()),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => load_picture(path, under).map(Preview::Image),
+        e if crate::video::is_video_ext(e) => crate::video::Play::open(path).map(Preview::Video),
+        _ => read_text(path).map(Preview::Text).map_err(|e| e.to_string()),
     }
 }
 
@@ -388,6 +519,38 @@ mod tests {
         {
             std::os::unix::fs::symlink(&secret, root.path().join("link")).unwrap();
             assert!(read_preview(root.path(), &root.path().join("link"), 0, [0; 3]).is_err());
+        }
+    }
+
+    #[test]
+    fn mp4_preview_dispatches_to_video_without_character_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let video = root.path().join("clip.mp4");
+        let outside_video = outside.path().join("secret.mp4");
+        fs::write(&outside_video, b"not-opened").unwrap();
+        assert!(read_preview(root.path(), &outside_video, 0, [0; 3]).is_err());
+
+        let created = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=24:d=0.4", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !created {
+            return;
+        }
+        match read_preview(root.path(), &video, 0, [0; 3]) {
+            Ok(Preview::Video(play)) => {
+                assert!(crate::pic::kitty());
+                assert_eq!(play.dims, Some((320, 180)));
+            }
+            Ok(_) => panic!("expected Preview::Video for mp4"),
+            Err(err) => {
+                assert!(!crate::pic::kitty(), "{err}");
+                assert!(err.contains("Kitty graphics"), "{err}");
+            }
         }
     }
 }

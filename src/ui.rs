@@ -40,9 +40,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.diff_list = None;
     app.explorer.tree_area = None;
     app.explorer.preview_area = None;
+    app.video_area = None;
     app.hits.clear();
     app.sel_regions.clear();
     app.todo_caret = None;
+    if let Some(sf) = &mut app.side_file {
+        sf.caret = None;
+        sf.area = None;
+    }
 
     app.menu_rows.clear();
     if app.welcome {
@@ -94,6 +99,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(WorkspaceTab::GitGraph) => Some(Body::GitGraph),
         Some(WorkspaceTab::Changes) => Some(Body::Diff),
         Some(WorkspaceTab::Files) => Some(Body::Files),
+        Some(WorkspaceTab::File) => Some(Body::File),
         _ => None,
     };
     let wide = area.width >= WIDE;
@@ -197,6 +203,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let right = match (side_view, panel.and_then(|p| p.1)) {
             (true, _) if matches!(app.view, View::Todo { .. }) => column(f, b, app, &pal, None, Body::Todo, true),
             (true, _) if matches!(app.view, View::Docs { .. }) => column(f, b, app, &pal, None, Body::Docs, true),
+            (true, _) if matches!(app.view, View::File) => column(f, b, app, &pal, None, Body::File, true),
             (true, _) if matches!(app.view, View::Worktrees { .. }) => column(f, b, app, &pal, None, Body::Worktrees, true),
             (true, _) => column(f, b, app, &pal, None, Body::Usage, true),
             (false, Some(j)) => column(f, b, app, &pal, Some(Some(j)), Body::Room(j, Tabs::Panel), true),
@@ -209,6 +216,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         let body = match app.view {
             View::Files => Body::Files,
+            View::File => Body::File,
             View::Usage { .. } => Body::Usage,
             View::Todo { .. } => Body::Todo,
             View::Docs { .. } => Body::Docs,
@@ -245,12 +253,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
     if app.image_popup.is_none()
+        && app.video.is_none()
         && let Some(c) = cursor
     {
         f.set_cursor_position(c);
     }
     if app.room_menu.is_some() {
         draw_room_menu(f.buffer_mut(), area, app, &pal);
+    }
+    if app.file_menu.is_some() {
+        draw_file_menu(f.buffer_mut(), area, app, &pal);
     }
     if app.branches_dropdown.is_some() {
         draw_branches_dropdown(f.buffer_mut(), area, app, &pal);
@@ -311,6 +323,7 @@ fn draw_workspace_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             WorkspaceTab::GitGraph => ("⎇", if r.width < 28 { "Graph" } else { "Git Graph" }),
             WorkspaceTab::Changes => ("Δ", "Changes"),
             WorkspaceTab::Files => ("▤", "Files"),
+            WorkspaceTab::File => ("▤", "File"),
         };
         let label = if icons { format!(" {icon} {name} ") }
             else if padding { format!(" {name} ") }
@@ -325,6 +338,28 @@ fn draw_workspace_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(x, r.y, label, style);
         app.hits.push((Rect::new(x, r.y, w, 1), Hit::WorkspaceTab(tab)));
         x += w + 1;
+    }
+    if let Some(sf) = &app.side_file
+        && x + 10 < r.right()
+    {
+        let fname = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
+        let shown = fit(fname, (r.right().saturating_sub(x) as usize).saturating_sub(8).min(20));
+        let label = if icons { format!(" ▤ {shown} ") } else { format!(" {shown} ") };
+        let style = if active == Some(WorkspaceTab::File) {
+            Style::new().bg(mix(pal.wall, pal.beacon, 0.18)).fg(pal.ink)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            rail.fg(pal.ink)
+        };
+        let w = label.width() as u16;
+        buf.set_string(x, r.y, label, style);
+        app.hits.push((Rect::new(x, r.y, w, 1), Hit::WorkspaceTab(WorkspaceTab::File)));
+        x += w;
+        if x + 3 < r.right() {
+            buf.set_string(x, r.y, " × ", style.fg(pal.dim));
+            app.hits.push((Rect::new(x, r.y, 3, 1), Hit::FileSideClose));
+            x += 4;
+        }
     }
     if !app.threads.is_empty() {
         let i = app.focus.min(app.threads.len() - 1);
@@ -426,6 +461,10 @@ fn present(f: &mut Frame, app: &mut App, area: Rect) {
         if let Some(c) = app.todo_caret {
             f.set_cursor_position(c);
         }
+    } else if matches!(app.view, View::File)
+        && let Some(c) = app.side_file.as_ref().and_then(|sf| sf.caret)
+    {
+        f.set_cursor_position(c);
     }
 }
 
@@ -1225,6 +1264,7 @@ enum Body {
     Room(usize, Tabs),
     Diff,
     Files,
+    File,
     Usage,
     Todo,
     Docs,
@@ -1337,6 +1377,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
             }
         }
         Body::Files => draw_files(buf, body_r, app, pal),
+        Body::File => {
+            app.body_h = body_r.height;
+            draw_side_file(buf, body_r, app, pal);
+        }
         Body::Diff => {
             app.body_h = body_r.height;
             draw_diff(buf, body_r, app, pal);
@@ -1413,7 +1457,7 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         app.hits.extend(ah);
     }
     if let Some(scene) = scene {
-        let (x0, x1) = if rd.gutter > 0 { (rd.x, rd.x + rd.gutter + rd.text) } else { (r.x + 2, r.right().saturating_sub(2)) };
+        let (x0, x1) = margin_bounds(r, rd);
         paint_margins(buf, r, body_r.y + 1, x0, x1, scene, pal, open);
     }
     if !live {
@@ -1445,22 +1489,34 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
 /// The landscape behind the room. Slabs, code and the composer float over it;
 /// across the reading column it is a faint glass so text stays crisp, and it
 /// comes up to full strength toward the window edges.
+fn margin_bounds(r: Rect, rd: Reading) -> (u16, u16) {
+    if rd.gutter > 0 {
+        let text_x = rd.x + rd.gutter;
+        (text_x.saturating_sub(3).max(rd.x), (text_x + rd.text + 3).min(r.right()))
+    } else {
+        (r.x + 2, r.right().saturating_sub(2))
+    }
+}
+
+fn margin_alpha(top: u16, x0: u16, x1: u16, x: u16, y: u16, open: f32, strength: f32) -> f32 {
+    let glass = 0.34 + 0.66 * open;
+    let fade = 12.0f32;
+    let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 1) as f32 } else { 0.0 };
+    let v = ((y - top) as f32 / 3.0).min(1.0);
+    let t = (d / fade).clamp(0.0, 1.0);
+    (glass + (1.0 - glass) * t * t * (3.0 - 2.0 * t)) * v * strength
+}
+
 fn paint_margins(buf: &mut Buffer, r: Rect, top: u16, x0: u16, x1: u16, scene: crate::app::ScenePaint, pal: &Pal, open: f32) {
     if r.height < 8 || scene.strength <= 0.01 {
         return;
     }
-    // A fresh room shows the whole sky; it settles to glass as the talk starts.
-    let glass = 0.34 + 0.66 * open;
-    let fade = 12.0f32;
     let region = Rect::new(r.x, top, r.width, r.bottom().saturating_sub(top));
     let prose = (open < 0.5).then(|| Rect::new(x0, top, x1.saturating_sub(x0), region.height));
     let blend = scene.from.map(|from| (from, scene.mix));
     let strength = scene.strength;
     crate::scene::paint_prose(buf, r, pal, scene.look, 0.5, region, prose, blend, |x, y| {
-        let d = if x + 2 < x0 { (x0 - x - 2) as f32 } else if x >= x1 + 2 { (x - x1 - 2) as f32 } else { 0.0 };
-        let v = ((y - top) as f32 / 3.0).min(1.0);
-        let t = (d / fade).clamp(0.0, 1.0);
-        (glass + (1.0 - glass) * t * t * (3.0 - 2.0 * t)) * v * strength
+        margin_alpha(top, x0, x1, x, y, open, strength)
     });
 }
 
@@ -2348,6 +2404,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             _ => None,
         };
         let label = if spine { spine_label(&t.blocks, k, &who, hue, pal) } else { None };
+        let has_md = matches!(t.blocks[k], Block::Assistant(_) | Block::User(_) | Block::Notice(_));
         let lines = t.lines(k, width, streaming, |b| render_fold(b, &plan[k], width, pal, hue, spine), |s| md::render(s, width as usize, pal));
         // Only the visible slice of the block is touched.
         let (j0, j1) = (start.saturating_sub(line_no).min(h), (end - line_no).min(h));
@@ -2370,6 +2427,23 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             }
             if reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal)) {
                 app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Code { room: i, block: k, line: j - gap, width }));
+            }
+            if j >= gap && has_md && let Some(l) = lines.get(j - gap) {
+                let mut cx = body.x + margin;
+                let max_x = body.x + margin + width;
+                for s in &l.spans {
+                    let sw = s.content.width() as u16;
+                    if sw > 0 && cx < max_x {
+                        let rect = Rect::new(cx, y, sw.min(max_x - cx), 1);
+                        if s.style.add_modifier.contains(Modifier::UNDERLINED) {
+                            let rel_col = cx.saturating_sub(body.x + margin);
+                            app.hits.push((rect, Hit::ChatLink { room: i, block: k, line: j - gap, width, col: rel_col }));
+                        } else if s.style.bg == Some(pal.code_bg) && looks_like_file_span(&s.content) {
+                            app.hits.push((rect, Hit::ChatFile { room: i, text: s.content.to_string() }));
+                        }
+                    }
+                    cx = cx.saturating_add(sw);
+                }
             }
             if let Some(path) = &image_path
                 && j == gap
@@ -3375,33 +3449,93 @@ fn draw_rekindle(buf: &mut Buffer, area: Rect, pal: &Pal, t: f32) {
 }
 
 fn draw_video(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
-    let Some(play) = app.video.as_mut() else { return };
-    play.poll();
-    let w = area.width.saturating_sub(4).clamp(20, 72);
-    let h = area.height.saturating_sub(4).max(6);
-    let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + 1;
-    let panel = Rect::new(x, y, w, h.min(area.height.saturating_sub(2)));
-    let bg = Style::new().bg(pal.wall).fg(pal.ink);
-    for row in panel.top()..panel.bottom() {
-        buf.set_string(panel.x, row, " ".repeat(panel.width as usize), bg);
-    }
-    let title = format!(" {}  esc stops", play.title);
-    buf.set_string(panel.x, panel.y, fit(&title, panel.width as usize), bg.add_modifier(Modifier::BOLD));
-    if let Some(err) = play.err.clone() {
-        buf.set_string(panel.x + 1, panel.y + 2, fit(&err, panel.width as usize - 2), bg.fg(pal.ember));
+    let Some(play) = app.video.as_mut() else {
+        app.video_area = None;
+        return;
+    };
+    if area.width < 20 || area.height < 8 {
+        app.video_area = None;
         return;
     }
-    if let Some(lines) = play.frame_lines(panel.width.saturating_sub(2)) {
-        for (i, line) in lines.iter().enumerate() {
-            let yy = panel.y + 2 + i as u16;
-            if yy + 1 >= panel.bottom() {
-                break;
-            }
-            buf.set_line(panel.x + 1, yy, line, panel.width.saturating_sub(2));
-        }
+    play.poll();
+    let max_w = area.width.saturating_sub(4).max(20).min(area.width);
+    let max_h = area.height.saturating_sub(2).max(8).min(area.height);
+    let inner_max_w = max_w.saturating_sub(2).max(16);
+    let inner_max_h = max_h.saturating_sub(4).max(4);
+    let min_bar_w = (play.title.width() + 28).max(48) as u16;
+    let (w, h) = if let Some(err) = &play.err {
+        let w = ((err.width() + 4) as u16).max((play.title.width() + 12) as u16).clamp(32.min(max_w), max_w);
+        (w, 7.min(max_h))
+    } else if let Some(frame) = &play.frame {
+        let (cols, rows) = frame.fit_placement(usize::from(inner_max_w), usize::from(inner_max_h));
+        let w = ((cols as u16) + 2).max(min_bar_w.min(max_w)).clamp(24.min(max_w), max_w);
+        let h = ((rows as u16) + 4).clamp(8.min(max_h), max_h);
+        (w, h)
+    } else if let Some((dw, dh)) = play.dims {
+        let probe_frame = crate::pic::kitty_frame(0, dw, dh, Vec::new());
+        let (cols, rows) = probe_frame.fit_placement(usize::from(inner_max_w), usize::from(inner_max_h));
+        let w = ((cols as u16) + 2).max(min_bar_w.min(max_w)).clamp(24.min(max_w), max_w);
+        let h = ((rows as u16) + 4).clamp(8.min(max_h), max_h);
+        (w, h)
     } else {
-        buf.set_string(panel.x + 1, panel.y + 2, "opening\u{2026}", bg.fg(pal.dim));
+        (max_w, max_h)
+    };
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let panel = Rect::new(x, y, w, h);
+    fade_cells(buf, area, pal.ground, 0.25);
+    app.video_area = Some(panel);
+    for yy in panel.top()..panel.bottom() {
+        for xx in panel.left()..panel.right() {
+            if let Some(c) = buf.cell_mut((xx, yy)) {
+                c.reset();
+            }
+        }
+    }
+    let bg = pal.wall;
+    let edge = mix(pal.ground, pal.ink, 0.28);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    buf.set_style(panel, base);
+    let border_line = |l: &str, mid: &str, rr: &str| format!("{l}{}{rr}", mid.repeat(panel.width.saturating_sub(2) as usize));
+    buf.set_string(panel.x, panel.y, border_line("╭", "─", "╮"), base.fg(edge));
+    buf.set_string(panel.x, panel.bottom() - 1, border_line("╰", "─", "╯"), base.fg(edge));
+    for yy in panel.y + 1..panel.bottom() - 1 {
+        buf.set_string(panel.x, yy, "│", base.fg(edge));
+        buf.set_string(panel.right() - 1, yy, "│", base.fg(edge));
+    }
+    let close_r = Rect::new(panel.right().saturating_sub(4), panel.y + 1, 3, 1);
+    let close_st = Style::new().bg(mix(bg, pal.ink, 0.14)).fg(pal.ink).add_modifier(Modifier::BOLD);
+    buf.set_string(close_r.x, close_r.y, " × ", close_st);
+    app.hits.push((close_r, Hit::CloseVideo));
+    let head_room = close_r.x.saturating_sub(panel.x + 3) as usize;
+    let dim_txt = match (play.dims, play.fps) {
+        (Some((pw, ph)), fps) => format!("  {pw}×{ph} · {fps:.0}fps"),
+        _ => String::new(),
+    };
+    let name_room = head_room.saturating_sub(2 + dim_txt.width());
+    let head_name = format!("▶ {}", fit(&play.title, name_room));
+    let hw = head_name.width() as u16;
+    buf.set_string(panel.x + 2, panel.y + 1, &head_name, base.add_modifier(Modifier::BOLD));
+    if !dim_txt.is_empty() && hw as usize + dim_txt.width() <= head_room {
+        buf.set_string(panel.x + 2 + hw, panel.y + 1, &dim_txt, base.fg(pal.dim));
+    }
+    let inner = Rect::new(panel.x + 1, panel.y + 2, panel.width.saturating_sub(2), panel.height.saturating_sub(3));
+    if inner.height >= 2 && inner.width >= 4 {
+        let canvas = Rect::new(inner.x, inner.y, inner.width, inner.height - 1);
+        let bar = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+        draw_video_surface(
+            buf,
+            canvas,
+            Some(bar),
+            play,
+            pal.ground,
+            bg,
+            Hit::PopupVideoToggle,
+            Hit::PopupVideoLoop,
+            |x, w, duration| Hit::PopupVideoSeek { x, w, duration },
+            &mut app.hits,
+            pal,
+        );
     }
 }
 
@@ -3505,6 +3639,7 @@ fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view
         match app.view {
             View::Todo { .. } => ("☐", "Todos".to_string()),
             View::Docs { .. } => ("▤", app.docs.open.as_ref().map(|o| if o.title.is_empty() { o.rel.clone() } else { o.title.clone() }).unwrap_or_else(|| "Docs".to_string())),
+            View::File => ("▤", app.side_file.as_ref().and_then(|sf| sf.path.file_name()).and_then(|n| n.to_str()).unwrap_or("File").to_string()),
             View::Worktrees { .. } => ("⎇", "Worktrees".to_string()),
             _ => ("$", "Usage".to_string()),
         }
@@ -3582,6 +3717,15 @@ fn dock_tab_label<'a>(app: &'a App, tab: &crate::app::DockTab) -> (&'a str, Stri
         }
         DockTab::Todo => ("☐", "Todos".into()),
         DockTab::Docs => ("▤", "Docs".into()),
+        DockTab::File => (
+            "▤",
+            app.side_file
+                .as_ref()
+                .and_then(|sf| sf.path.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("File")
+                .into(),
+        ),
         DockTab::Usage => ("$", "Usage".into()),
         DockTab::Worktrees => ("⎇", "Worktrees".into()),
     }
@@ -3701,6 +3845,39 @@ fn draw_room_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
         buf.set_string(x + 2, yy, fit(text, w as usize - 7), st.fg(if danger { pal.signal } else { pal.ink }).fg(if danger && confirm && on { pal.ground } else if danger { pal.signal } else { pal.ink }));
         buf.set_string(x + w - 3, yy, key.to_ascii_uppercase().to_string(), st.fg(pal.dim));
         hits.push((row, Hit::RoomAct(k)));
+    }
+    app.hits.extend(hits);
+}
+
+fn draw_file_menu(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    let Some(m) = app.file_menu.as_ref() else { return };
+    let is_dir = m.path.is_dir();
+    let acts = crate::app::file_menu_actions(is_dir);
+    let w = 28u16.min(area.width);
+    let h = acts.len() as u16 + 4;
+    let x = m.x.min(area.right().saturating_sub(w));
+    let y = if m.y + h > area.bottom() { m.y.saturating_sub(h) } else { m.y + 1 }.max(area.y);
+    let card = Rect::new(x, y, w, h.min(area.height));
+    let bg = mix(pal.wall, pal.ink, 0.06);
+    let base = Style::new().bg(bg).fg(pal.ink);
+    for yy in card.top()..card.bottom() {
+        buf.set_string(card.x, yy, " ".repeat(card.width as usize), base);
+    }
+    let name = m.path.file_name().and_then(|n| n.to_str()).unwrap_or("File");
+    buf.set_string(x + 2, y + 1, fit(name, w as usize - 4), base.add_modifier(Modifier::BOLD));
+    let sel = m.sel.min(acts.len().saturating_sub(1));
+    let mut hits = Vec::new();
+    for (k, (label, key, _)) in acts.iter().enumerate() {
+        let yy = y + 3 + k as u16;
+        if yy >= card.bottom() {
+            break;
+        }
+        let row = Rect::new(x, yy, w, 1);
+        let st = if k == sel { base.bg(pal.wall) } else { base };
+        buf.set_style(row, st);
+        buf.set_string(x + 2, yy, fit(label, w as usize - 7), st.fg(if k == 0 { pal.beacon } else { pal.ink }));
+        buf.set_string(x + w - 3, yy, key.to_ascii_uppercase().to_string(), st.fg(pal.dim));
+        hits.push((row, Hit::FileAct(k)));
     }
     app.hits.extend(hits);
 }
@@ -4573,23 +4750,47 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let truncated = matches!(&files.preview, Some(Ok(Preview::Text(t))) if t.truncated);
     let title = if truncated { format!("{} · preview", one_line(&workspace_line(&rel), 160)) } else { one_line(&workspace_line(&rel), 160) };
     buf.set_style(Rect::new(preview.x, preview.y, preview.width, 1), header);
-    buf.set_string(preview.x + 1, preview.y, fit(&title, preview.width as usize - 5), header);
+    let full_lbl = " ⤢ Full ";
+    let fw = full_lbl.width() as u16;
+    let beside_lbl = " ◫ Beside ";
+    let bw = beside_lbl.width() as u16;
     let close = Rect::new(preview.right() - 4, preview.y, 3, 1);
+    let title_max = if preview.width > fw + bw + 16 {
+        let fx = close.x.saturating_sub(fw + 1);
+        buf.set_string(fx, preview.y, full_lbl, header.fg(pal.ink));
+        app.hits.push((Rect::new(fx, preview.y, fw, 1), Hit::FileSideOpenFull(path.clone())));
+        let bx = fx.saturating_sub(bw + 1);
+        buf.set_string(bx, preview.y, beside_lbl, header.fg(pal.beacon));
+        app.hits.push((Rect::new(bx, preview.y, bw, 1), Hit::FileSideOpen(path.clone())));
+        (bx - preview.x).saturating_sub(2) as usize
+    } else if preview.width > bw + 14 {
+        let bx = close.x.saturating_sub(bw + 1);
+        buf.set_string(bx, preview.y, beside_lbl, header.fg(pal.beacon));
+        app.hits.push((Rect::new(bx, preview.y, bw, 1), Hit::FileSideOpen(path.clone())));
+        (bx - preview.x).saturating_sub(2) as usize
+    } else {
+        preview.width.saturating_sub(5) as usize
+    };
+    buf.set_string(preview.x + 1, preview.y, fit(&title, title_max), header);
     buf.set_string(close.x, close.y, " × ", header.fg(pal.dim));
     app.hits.push((close, Hit::FileClosePreview));
 
     let view = Rect::new(preview.x, preview.y + 1, preview.width, preview.height - 1);
     files.preview_area = Some(view);
-    app.sel_regions.push(view);
     if view.height == 0 {
         return;
     }
     match &mut files.preview {
         Some(Ok(Preview::Text(text))) => {
+            app.sel_regions.push(view);
             if files.preview_layout.as_ref().is_none_or(|layout| layout.width != view.width) {
                 let anchor = files.preview_layout.as_ref().and_then(|layout| layout.rows.get(files.preview_top)).map(|row| row.origin);
                 let path_name = path.to_string_lossy();
-                let layout = file_preview_layout(&text.contents, crate::hl::lang_of(&path_name), view.width, pal);
+                let layout = if let Some(delim) = crate::csv::delim_of(path) {
+                    csv_preview_layout(&text.contents, delim, view.width, pal)
+                } else {
+                    file_preview_layout(&text.contents, crate::hl::lang_of(&path_name), view.width, pal)
+                };
                 if let Some(anchor) = anchor {
                     files.preview_top = layout.rows.partition_point(|row| row.origin <= anchor).saturating_sub(1);
                 }
@@ -4611,6 +4812,9 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         Some(Ok(Preview::Image(picture))) => {
             draw_file_picture(buf, view, picture, &mut files.preview_top);
         }
+        Some(Ok(Preview::Video(play))) => {
+            draw_file_video(buf, view, play, &mut app.hits, pal);
+        }
         Some(Ok(Preview::Pdf { index, pages, picture })) => {
             let label = format!("Page {}/{}", *index + 1, *pages);
             buf.set_style(Rect::new(view.x, view.y, view.width, 1), header);
@@ -4628,13 +4832,21 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             files.preview_area = Some(page);
             draw_file_picture(buf, page, picture, &mut files.preview_top);
         }
+        Some(Ok(Preview::PdfDoc(_))) => {}
         Some(Ok(Preview::PdfNeedsEngine { installing })) => {
-            let label = if *installing { "Installing PDFium…" } else { "Install PDFium (~4 MB)" };
-            buf.set_string(view.x + 1, view.y, fit(label, view.width as usize - 2), plain.fg(pal.beacon));
-            if !*installing {
-                app.hits.push((Rect::new(view.x + 1, view.y, (label.width() as u16).min(view.width - 2), 1), Hit::FilePdfInstall));
+            let label = if *installing { " Installing PDFium… " } else { " Install PDFium (~4 MB) " };
+            let btn_st = if *installing {
+                plain.fg(pal.dim)
+            } else {
+                Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+            };
+            let max_w = view.width.saturating_sub(2) as usize;
+            let shown = fit(label, max_w);
+            buf.set_string(view.x + 1, view.y, &shown, btn_st);
+            if !*installing && max_w > 0 {
+                app.hits.push((Rect::new(view.x + 1, view.y, shown.width() as u16, 1), Hit::FilePdfInstall));
                 if view.height > 1 {
-                    buf.set_string(view.x + 1, view.y + 1, fit("One-time download to view PDFs", view.width as usize - 2), plain.fg(pal.dim));
+                    buf.set_string(view.x + 1, view.y + 1, fit("Click or press Enter · one-time download to view PDFs", max_w), plain.fg(pal.dim));
                 }
             }
         }
@@ -4656,6 +4868,842 @@ fn draw_file_picture(buf: &mut Buffer, r: Rect, picture: &mut crate::explorer::P
     for (n, line) in lines.iter().skip(*top).take(r.height as usize).enumerate() {
         buf.set_line(r.x, r.y + n as u16, line, r.width);
     }
+}
+
+fn draw_zoomed_picture(
+    buf: &mut Buffer,
+    r: Rect,
+    picture: &mut crate::explorer::Picture,
+    zoom: f32,
+    pan_x: &mut usize,
+    scroll_y: &mut usize,
+    shown_pan_x: &mut f32,
+    shown_scroll: &mut f32,
+    max_pan: &mut (usize, usize),
+) {
+    if r.height == 0 || r.width == 0 {
+        *max_pan = (0, 0);
+        return;
+    }
+    let vw = r.width as usize;
+    let vh = r.height as usize;
+    let (_, cols, rows) = picture.zoomed_lines(r.width, r.height, zoom, 0, 0);
+    let mx = cols.saturating_sub(vw);
+    let my = rows.saturating_sub(vh);
+    *max_pan = (mx, my);
+    *pan_x = (*pan_x).min(mx);
+    *scroll_y = (*scroll_y).min(my);
+    *shown_pan_x = (*shown_pan_x).clamp(0.0, mx as f32);
+    *shown_scroll = (*shown_scroll).clamp(0.0, my as f32);
+    let x0 = (*shown_pan_x).round() as usize;
+    let y0 = (*shown_scroll).round() as usize;
+    let (lines, _, _) = picture.zoomed_lines(r.width, r.height, zoom, x0, y0);
+    let top_y = r.y + r.height.saturating_sub(lines.len() as u16) / 2;
+    for (n, line) in lines.iter().take(r.height as usize).enumerate() {
+        buf.set_line(r.x, top_y + n as u16, line, r.width);
+    }
+}
+
+fn draw_pdf_bar(
+    buf: &mut Buffer,
+    view: Rect,
+    header: Style,
+    index: usize,
+    pages: usize,
+    pdf_zoom: f32,
+    hits: &mut Vec<(Rect, Hit)>,
+    pal: &Pal,
+) {
+    let zoom_pct = (pdf_zoom * 100.0).round() as u16;
+    let pct_label = format!(" {zoom_pct}% ");
+    let pct_w = pct_label.width() as u16;
+    buf.set_style(Rect::new(view.x, view.y, view.width, 1), header);
+    let mut right_edge = view.right().saturating_sub(3);
+    if view.width >= 6 {
+        for (enabled, x, arrow, delta) in [
+            (index > 0, view.x, " ‹ ", -1),
+            (index + 1 < pages, view.right().saturating_sub(3), " › ", 1),
+        ] {
+            buf.set_string(x, view.y, arrow, header.fg(if enabled { pal.beacon } else { pal.dim }));
+            if enabled {
+                hits.push((Rect::new(x, view.y, 3, 1), Hit::FilePdfPage(delta)));
+            }
+        }
+    }
+    let zoom_w = 3 + pct_w + 3;
+    if view.width >= 16 + zoom_w {
+        let zx = right_edge.saturating_sub(zoom_w);
+        let out_st = header.fg(if pdf_zoom > 0.26 { pal.ink } else { pal.dim });
+        let pct_st = header.fg(if (pdf_zoom - 1.0).abs() >= 0.01 { pal.beacon } else { pal.ink });
+        let in_st = header.fg(if pdf_zoom < 3.99 { pal.ink } else { pal.dim });
+        buf.set_string(zx, view.y, " − ", out_st);
+        hits.push((Rect::new(zx, view.y, 3, 1), Hit::FilePdfZoom(-1)));
+        buf.set_string(zx + 3, view.y, &pct_label, pct_st);
+        hits.push((Rect::new(zx + 3, view.y, pct_w, 1), Hit::FilePdfZoom(0)));
+        buf.set_string(zx + 3 + pct_w, view.y, " + ", in_st);
+        hits.push((Rect::new(zx + 3 + pct_w, view.y, 3, 1), Hit::FilePdfZoom(1)));
+        right_edge = zx;
+    }
+    let label_x = view.x + if view.width >= 6 { 4 } else { 1 };
+    let label_w = right_edge.saturating_sub(label_x + 1) as usize;
+    let label = format!("Page {}/{}", index + 1, pages);
+    buf.set_string(label_x, view.y, fit(&label, label_w), header);
+}
+
+fn draw_pdf_book(
+    buf: &mut Buffer,
+    r: Rect,
+    book: &mut crate::explorer::PdfBook,
+    zoom: f32,
+    pan_x: &mut usize,
+    scroll_y: &mut usize,
+    shown_pan_x: &mut f32,
+    shown_scroll: &mut f32,
+    max_pan: &mut (usize, usize),
+    pal: &Pal,
+) {
+    if r.height == 0 || r.width == 0 || book.dims.is_empty() {
+        *max_pan = (0, 0);
+        return;
+    }
+    let (layout, total_h, doc_w) = book.layout(r.width, r.height, zoom);
+    let vw = r.width as usize;
+    let vh = r.height as usize;
+    let mx = doc_w.saturating_sub(vw);
+    let my = total_h.saturating_sub(vh);
+    *max_pan = (mx, my);
+    *pan_x = (*pan_x).min(mx);
+    *scroll_y = (*scroll_y).min(my);
+    *shown_pan_x = (*shown_pan_x).clamp(0.0, mx as f32);
+    *shown_scroll = (*shown_scroll).clamp(0.0, my as f32);
+    let x0 = (*shown_pan_x).round() as usize;
+    let y0 = (*shown_scroll).round() as usize;
+    let mid = y0 + vh / 2;
+    book.current_page = layout
+        .iter()
+        .enumerate()
+        .find(|&(_, &(ys, _, rh))| mid < ys + rh + 1)
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| book.pages().saturating_sub(1));
+    let base_y = r.y + r.height.saturating_sub(total_h as u16) / 2;
+    let view_end = y0 + vh;
+    let gap_st = Style::new().bg(pal.ground).fg(pal.haze);
+    let box_st = Style::new().bg(pal.wall).fg(pal.dim);
+    for (idx, &(ys, cols, rows)) in layout.iter().enumerate() {
+        if ys >= view_end {
+            break;
+        }
+        if ys + rows > y0 {
+            let vis_start = ys.max(y0);
+            let vis_end = (ys + rows).min(view_end);
+            let view_off = (vis_start - y0) as u16;
+            let local_y0 = vis_start - ys;
+            let slice_h = (vis_end - vis_start) as u16;
+            if let Some(pic) = &mut book.pictures[idx] {
+                let lines = pic.zoomed_slice(cols, rows, x0, local_y0, r.width, slice_h);
+                for (n, line) in lines.iter().enumerate() {
+                    buf.set_line(r.x, base_y + view_off + n as u16, line, r.width);
+                }
+            } else {
+                let box_w = cols.min(vw) as u16;
+                let pad_x = r.width.saturating_sub(box_w) / 2;
+                let mid_local = rows / 2;
+                let msg = book
+                    .errors
+                    .get(&idx)
+                    .map(|e| format!("Page {}: {}", idx + 1, one_line(e, 60)))
+                    .unwrap_or_else(|| format!("Page {}…", idx + 1));
+                for dy in 0..slice_h {
+                    let y = base_y + view_off + dy;
+                    buf.set_style(Rect::new(r.x + pad_x, y, box_w, 1), box_st);
+                    if local_y0 + dy as usize == mid_local && box_w > 4 {
+                        let shown = fit(&msg, box_w.saturating_sub(2) as usize);
+                        let tx = r.x + pad_x + box_w.saturating_sub(shown.width() as u16) / 2;
+                        buf.set_string(tx, y, shown, box_st);
+                    }
+                }
+            }
+        }
+        let gap_y = ys + rows;
+        if idx + 1 < book.pages() && gap_y >= y0 && gap_y < view_end {
+            let y = base_y + (gap_y - y0) as u16;
+            let sep = format!("── page {} ──", idx + 2);
+            let shown = fit(&sep, r.width as usize);
+            let sx = r.x + r.width.saturating_sub(shown.width() as u16) / 2;
+            buf.set_string(sx, y, shown, gap_st);
+        }
+    }
+}
+
+fn format_media_time(secs: f64) -> String {
+    let total = secs.round().max(0.0) as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    if mins >= 60 {
+        format!("{}:{:02}:{:02}", mins / 60, mins % 60, rem)
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
+}
+
+fn draw_video_surface(
+    buf: &mut Buffer,
+    canvas: Rect,
+    bar: Option<Rect>,
+    play: &mut crate::video::Play,
+    surface_bg: Color,
+    bar_bg: Color,
+    toggle_hit: Hit,
+    loop_hit: Hit,
+    seek_hit: impl Fn(u16, u16, f64) -> Hit,
+    hits: &mut Vec<(Rect, Hit)>,
+    pal: &Pal,
+) {
+    let plain = Style::new().bg(surface_bg).fg(pal.ink);
+    let header = Style::new().bg(bar_bg).fg(pal.ink);
+    buf.set_style(canvas, plain);
+    if let Some(err) = play.err.clone() {
+        if canvas.height > 0 && canvas.width > 2 {
+            buf.set_string(canvas.x + 1, canvas.y, fit(&one_line(&err, 160), canvas.width as usize - 2), plain.fg(pal.ember));
+        }
+    } else if let Some(lines) = play.frame_lines_fit(canvas.width, canvas.height) {
+        let top_y = canvas.y + canvas.height.saturating_sub(lines.len() as u16) / 2;
+        for (i, line) in lines.iter().enumerate() {
+            if i >= canvas.height as usize {
+                break;
+            }
+            buf.set_line(canvas.x, top_y + i as u16, line, canvas.width);
+        }
+        hits.push((canvas, toggle_hit.clone()));
+    } else if canvas.height > 0 && canvas.width > 2 {
+        buf.set_string(canvas.x + 1, canvas.y, fit("Opening video…", canvas.width as usize - 2), plain.fg(pal.dim));
+    }
+
+    let Some(bar) = bar else { return };
+    if bar.width < 10 {
+        return;
+    }
+    buf.set_style(bar, header);
+    let mut cursor_x = bar.x;
+    let toggle_label = if play.ended {
+        " ↻ Replay "
+    } else if play.paused {
+        " ▶ Play "
+    } else {
+        " ⏸ Pause "
+    };
+    let toggle_w = (toggle_label.width() as u16).min(bar.width);
+    let toggle_r = Rect::new(cursor_x, bar.y, toggle_w, 1);
+    buf.set_string(toggle_r.x, toggle_r.y, fit(toggle_label, toggle_w as usize), header.fg(pal.beacon).add_modifier(Modifier::BOLD));
+    hits.push((toggle_r, toggle_hit));
+    cursor_x = toggle_r.right();
+
+    let loop_label = if play.looping { " ↻ loop " } else { " loop " };
+    let loop_w = loop_label.width() as u16;
+    if cursor_x + loop_w + 10 < bar.right() {
+        let loop_r = Rect::new(cursor_x, bar.y, loop_w, 1);
+        let loop_st = if play.looping { header.fg(pal.beacon).add_modifier(Modifier::BOLD) } else { header.fg(pal.dim) };
+        buf.set_string(loop_r.x, loop_r.y, loop_label, loop_st);
+        hits.push((loop_r, loop_hit));
+        cursor_x = loop_r.right();
+    }
+
+    let elapsed = format_media_time(play.elapsed_secs());
+    let time_str = match play.duration {
+        Some(d) => format!(" {elapsed} / {} ", format_media_time(d)),
+        None => format!(" {elapsed} "),
+    };
+    let time_w = time_str.width() as u16;
+    let meta_str = match play.dims {
+        Some((w, h)) => format!(" {w}×{h} · {:.0}fps ", play.fps),
+        None => String::new(),
+    };
+    let meta_w = meta_str.width() as u16;
+    let mut right_x = bar.right();
+    if cursor_x + time_w < right_x {
+        right_x -= time_w;
+        buf.set_string(right_x, bar.y, &time_str, header);
+    }
+    if !meta_str.is_empty() && cursor_x + meta_w + 8 < right_x {
+        right_x -= meta_w;
+        buf.set_string(right_x, bar.y, &meta_str, header.fg(pal.dim));
+    }
+
+    if let Some(dur) = play.duration.filter(|d| *d > 0.0) {
+        let track_start = cursor_x + 1;
+        let track_end = right_x.saturating_sub(1);
+        if track_end > track_start + 5 {
+            let track_w = track_end - track_start;
+            let track_r = Rect::new(track_start, bar.y, track_w, 1);
+            let frac = (play.elapsed_secs() / dur).clamp(0.0, 1.0);
+            let knob = ((f64::from(track_w - 1)) * frac).round() as u16;
+            if knob > 0 {
+                buf.set_string(track_start, bar.y, "━".repeat(knob as usize), header.fg(pal.beacon));
+            }
+            buf.set_string(track_start + knob, bar.y, "●", header.fg(pal.ink));
+            let rest = track_w.saturating_sub(knob + 1);
+            if rest > 0 {
+                buf.set_string(track_start + knob + 1, bar.y, "─".repeat(rest as usize), header.fg(pal.haze));
+            }
+            hits.push((track_r, seek_hit(track_start, track_w, dur)));
+        }
+    }
+}
+
+fn draw_file_video(buf: &mut Buffer, view: Rect, play: &mut crate::video::Play, hits: &mut Vec<(Rect, Hit)>, pal: &Pal) {
+    play.poll();
+    let (canvas, bar) = if view.height >= 3 {
+        (
+            Rect::new(view.x, view.y, view.width, view.height - 1),
+            Some(Rect::new(view.x, view.bottom() - 1, view.width, 1)),
+        )
+    } else {
+        (view, None)
+    };
+    draw_video_surface(
+        buf,
+        canvas,
+        bar,
+        play,
+        pal.ground,
+        pal.wall,
+        Hit::FileVideoToggle,
+        Hit::FileVideoLoop,
+        |x, w, duration| Hit::FileVideoSeek { x, w, duration },
+        hits,
+        pal,
+    );
+}
+
+fn looks_like_file_span(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && !t.contains(char::is_whitespace)
+        && (t.contains('/') || t.contains('.'))
+        && !t.starts_with("http://")
+        && !t.starts_with("https://")
+}
+
+fn csv_preview_layout(contents: &str, delim: char, width: u16, pal: &Pal) -> crate::explorer::PreviewLayout {
+    use crate::explorer::{PreviewLayout, PreviewRow};
+
+    let sheet = crate::csv::Sheet::parse(contents, delim);
+    if sheet.rows.is_empty() {
+        return PreviewLayout { width, gutter: 0, rows: Vec::new() };
+    }
+    let natural = crate::csv::col_widths(&sheet.rows);
+    let cols = natural.len();
+    let num_w = sheet.rows.len().to_string().len().max(2) + 2;
+    let sep_w = cols.saturating_sub(1) * 3;
+    let budget = (width as usize).saturating_sub(num_w + sep_w + 1).max(cols * 3);
+    let widths = crate::csv::fit_widths(&natural, budget);
+    let base = Style::new().bg(pal.ground).fg(pal.ink);
+    let alt = Style::new().bg(mix(pal.ground, pal.wall, 0.45)).fg(pal.ink);
+    let head = Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD);
+    let rule_fg = base.fg(pal.haze);
+    let mut rows = Vec::with_capacity(sheet.rows.len() * 2);
+    for (r_idx, row) in sheet.rows.iter().enumerate() {
+        let st = if r_idx == 0 { head } else if r_idx % 2 == 0 { alt } else { base };
+        let wrapped: Vec<Vec<String>> = widths
+            .iter()
+            .enumerate()
+            .map(|(c_idx, &w)| crate::csv::wrap_cell(row.get(c_idx).map_or("", String::as_str), w))
+            .collect();
+        let row_h = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for sub_y in 0..row_h {
+            let label = if sub_y > 0 {
+                " ".repeat(num_w)
+            } else if r_idx == 0 {
+                format!(" {:>w$} ", "#", w = num_w - 2)
+            } else {
+                format!(" {:>w$} ", r_idx, w = num_w - 2)
+            };
+            let mut spans = vec![Span::styled(label, st.fg(pal.dim))];
+            for (c_idx, &w) in widths.iter().enumerate() {
+                if c_idx > 0 {
+                    spans.push(Span::styled(" │ ", st.fg(pal.haze)));
+                }
+                let cell_line = wrapped[c_idx].get(sub_y).map_or("", String::as_str);
+                spans.push(Span::styled(crate::csv::pad_line(cell_line, w), st));
+            }
+            rows.push(PreviewRow { origin: (r_idx, sub_y), line: Line::from(spans) });
+        }
+        if r_idx == 0 {
+            let mut div = vec![Span::styled("─".repeat(num_w), rule_fg)];
+            for (c_idx, &w) in widths.iter().enumerate() {
+                if c_idx > 0 {
+                    div.push(Span::styled("─┼─", rule_fg));
+                }
+                div.push(Span::styled("─".repeat(w), rule_fg));
+            }
+            rows.push(PreviewRow { origin: (0, row_h), line: Line::from(div) });
+        }
+    }
+    PreviewLayout { width, gutter: num_w as u16, rows }
+}
+
+fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    use crate::explorer::Preview;
+
+    if r.height < 3 || r.width < 14 {
+        return;
+    }
+    let header = Style::new().bg(pal.wall).fg(pal.ink);
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    buf.set_style(r, plain);
+    buf.set_style(Rect::new(r.x, r.y, r.width, 1), header);
+    let Some(sf) = app.side_file.as_mut() else {
+        buf.set_string(r.x + 2, r.y + 1, "No file open", plain.fg(pal.dim));
+        return;
+    };
+
+    let truncated = matches!(&sf.preview, Some(Ok(Preview::Text(t))) if t.truncated);
+    let is_text = matches!(&sf.preview, Some(Ok(Preview::Text(_))));
+    let is_csv = sf.csv.is_some();
+    let is_editing = sf.is_editing();
+    let confirm_del = sf.csv.as_ref().and_then(|c| c.confirm_del).is_some();
+
+    let mut buttons: Vec<(&str, Style, Hit)> = vec![
+        (" ↗ ", header.fg(pal.dim), Hit::FileSideExternal),
+        (if sf.full { " ◫ Split " } else { " ⤢ Full " }, header.fg(pal.ink), Hit::FileSideToggleFull),
+    ];
+    if is_editing {
+        buttons.push((" × Cancel ", header.fg(pal.dim), Hit::FileSideCancelEdit));
+        buttons.push((" ✓ Save ", header.fg(pal.ok).add_modifier(Modifier::BOLD), Hit::FileSideSave));
+    } else if is_csv {
+        if !truncated {
+            buttons.push((" ✎ Edit ", header.fg(pal.beacon).add_modifier(Modifier::BOLD), Hit::FileSideEdit));
+            if !sf.raw_mode {
+                buttons.push((" + Row ", header.fg(pal.ink), Hit::FileSideAddRow));
+                let del_st = if confirm_del { header.fg(pal.ember).add_modifier(Modifier::BOLD) } else { header.fg(pal.dim) };
+                buttons.push((" − Row ", del_st, Hit::FileSideDelRow));
+            }
+        }
+        if !sf.raw_mode {
+            buttons.push((if sf.csv_wrap { " ≡ Clip " } else { " ↩ Wrap " }, header.fg(pal.dim), Hit::FileSideToggleWrap));
+        }
+        buttons.push((if sf.raw_mode { " ▦ Table " } else { " ≡ Raw " }, header.fg(pal.dim), Hit::FileSideToggleRaw));
+    } else if is_text && !truncated {
+        buttons.push((" ✎ Edit ", header.fg(pal.beacon).add_modifier(Modifier::BOLD), Hit::FileSideEdit));
+    }
+
+    let mut right_x = r.right();
+    for (label, st, hit) in buttons {
+        let w = label.width() as u16;
+        if right_x.saturating_sub(w) > r.x + 12 {
+            right_x -= w;
+            buf.set_string(right_x, r.y, label, st);
+            app.hits.push((Rect::new(right_x, r.y, w, 1), hit));
+        }
+    }
+
+    let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or(&sf.rel);
+    let mut title = one_line(&workspace_line(name), 120);
+    if sf.dirty {
+        title.push_str(" •");
+    }
+    if truncated {
+        title.push_str(" (read-only)");
+    } else if let Some(csv) = &sf.csv && !sf.raw_mode {
+        let data_rows = csv.sheet.rows.len().saturating_sub(1);
+        title.push_str(&format!(" · {data_rows}×{}", csv.sheet.col_count()));
+    }
+    let title_w = right_x.saturating_sub(r.x + 2) as usize;
+    buf.set_string(r.x + 1, r.y, fit(&title, title_w), header.add_modifier(Modifier::BOLD));
+    if right_x > r.x {
+        app.hits.push((Rect::new(r.x, r.y, right_x - r.x, 1), Hit::FileSideFocus));
+    }
+
+    let view = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+    sf.area = Some(view);
+    app.hits.push((view, Hit::FileSideFocus));
+
+    if let Some(edit) = &mut sf.edit {
+        draw_side_text_edit(buf, view, edit, sf.dirty, &sf.path, &mut sf.caret, &mut app.hits, pal);
+        return;
+    }
+
+    if !sf.raw_mode && sf.csv.is_some() {
+        draw_side_csv(buf, view, sf, &mut app.sel_regions, &mut app.hits, pal);
+        return;
+    }
+
+    match &mut sf.preview {
+        Some(Ok(Preview::Text(text))) => {
+            app.sel_regions.push(view);
+            if sf.layout.as_ref().is_none_or(|l| l.width != view.width) {
+                let anchor = sf.layout.as_ref().and_then(|l| l.rows.get(sf.scroll)).map(|row| row.origin);
+                let path_name = sf.path.to_string_lossy();
+                let layout = file_preview_layout(&text.contents, crate::hl::lang_of(&path_name), view.width, pal);
+                if let Some(anchor) = anchor {
+                    sf.scroll = layout.rows.partition_point(|row| row.origin <= anchor).saturating_sub(1);
+                }
+                sf.layout = Some(layout);
+            }
+            let layout = sf.layout.as_ref().unwrap();
+            let gutter = layout.gutter;
+            let rows = &layout.rows;
+            let h = view.height as usize;
+            sf.scroll = sf.scroll.min(rows.len().saturating_sub(h));
+            for (k, row) in rows.iter().skip(sf.scroll).take(h).enumerate() {
+                let y = view.y + k as u16;
+                if sf.target_line.is_some_and(|t| row.origin.0 + 1 == t) {
+                    buf.set_style(Rect::new(view.x, y, view.width, 1), Style::new().bg(pal.wall));
+                }
+                buf.set_line(view.x, y, &row.line, view.width);
+            }
+            if rows.is_empty() {
+                buf.set_string(view.x + 1, view.y, "Empty file", plain.fg(pal.dim));
+            }
+            app.sel_regions.push(Rect::new(view.x + gutter, view.y, view.width.saturating_sub(gutter), view.height));
+        }
+        Some(Ok(Preview::Image(picture))) => {
+            draw_file_picture(buf, view, picture, &mut sf.scroll);
+        }
+        Some(Ok(Preview::Video(play))) => {
+            draw_file_video(buf, view, play, &mut app.hits, pal);
+        }
+        Some(Ok(Preview::PdfDoc(book))) => {
+            let page = Rect::new(view.x, view.y + 1, view.width, view.height.saturating_sub(1));
+            sf.area = Some(page);
+            draw_pdf_book(
+                buf,
+                page,
+                book,
+                sf.pdf_zoom,
+                &mut sf.pan_x,
+                &mut sf.scroll,
+                &mut sf.shown_pan_x,
+                &mut sf.shown_scroll,
+                &mut sf.pdf_max_pan,
+                pal,
+            );
+            draw_pdf_bar(buf, view, header, book.current_page, book.pages(), sf.pdf_zoom, &mut app.hits, pal);
+        }
+        Some(Ok(Preview::Pdf { index, pages, picture })) => {
+            draw_pdf_bar(buf, view, header, *index, *pages, sf.pdf_zoom, &mut app.hits, pal);
+            let page = Rect::new(view.x, view.y + 1, view.width, view.height.saturating_sub(1));
+            sf.area = Some(page);
+            draw_zoomed_picture(
+                buf,
+                page,
+                picture,
+                sf.pdf_zoom,
+                &mut sf.pan_x,
+                &mut sf.scroll,
+                &mut sf.shown_pan_x,
+                &mut sf.shown_scroll,
+                &mut sf.pdf_max_pan,
+            );
+        }
+        Some(Ok(Preview::PdfNeedsEngine { installing })) => {
+            let label = if *installing { " Installing PDFium… " } else { " Install PDFium (~4 MB) " };
+            let btn_st = if *installing {
+                plain.fg(pal.dim)
+            } else {
+                Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD)
+            };
+            let max_w = view.width.saturating_sub(2) as usize;
+            let shown = fit(label, max_w);
+            buf.set_string(view.x + 1, view.y, &shown, btn_st);
+            if !*installing && max_w > 0 {
+                app.hits.push((Rect::new(view.x + 1, view.y, shown.width() as u16, 1), Hit::FilePdfInstall));
+                if view.height > 1 {
+                    buf.set_string(view.x + 1, view.y + 1, fit("Click or press Enter · one-time download to view PDFs", max_w), plain.fg(pal.dim));
+                }
+            }
+        }
+        Some(Err(error)) => {
+            buf.set_string(view.x + 1, view.y, fit(&one_line(error, 160), view.width as usize - 2), plain.fg(pal.ember));
+        }
+        None => {
+            buf.set_string(view.x + 1, view.y, "Opening…", plain.fg(pal.dim));
+        }
+    }
+}
+
+fn draw_side_csv(buf: &mut Buffer, view: Rect, sf: &mut crate::app::SideFile, sel_regions: &mut Vec<Rect>, hits: &mut Vec<(Rect, Hit)>, pal: &Pal) {
+    let wrap = sf.csv_wrap;
+    let Some(csv) = &mut sf.csv else { return };
+    if csv.sheet.rows.is_empty() {
+        buf.set_string(view.x + 1, view.y, "Empty CSV", Style::new().bg(pal.ground).fg(pal.dim));
+        return;
+    }
+    let bar_h = if view.height >= 6 { 2 } else { 0 };
+    let table_r = Rect::new(view.x, view.y, view.width, view.height.saturating_sub(bar_h));
+    sel_regions.push(table_r);
+    let total_rows = csv.sheet.rows.len();
+    let total_cols = csv.sheet.col_count().max(1);
+    csv.sel_row = csv.sel_row.min(total_rows - 1);
+    csv.sel_col = csv.sel_col.min(total_cols - 1);
+
+    let natural = crate::csv::col_widths(&csv.sheet.rows);
+    let num_w = total_rows.to_string().len().max(2) + 2;
+    let avail = (table_r.width as usize).saturating_sub(num_w + 1);
+    if csv.sel_col < csv.col_offset {
+        csv.col_offset = csv.sel_col;
+    }
+    let mut end_col = (csv.col_offset + 1).min(total_cols);
+    while end_col < total_cols {
+        let next = end_col + 1;
+        let span = next - csv.col_offset;
+        let min_need: usize = natural[csv.col_offset..next].iter().map(|&w| w.min(10).max(4)).sum::<usize>()
+            + span.saturating_sub(1) * 3;
+        if min_need > avail {
+            break;
+        }
+        end_col = next;
+    }
+    while csv.sel_col >= end_col && csv.col_offset < csv.sel_col {
+        csv.col_offset += 1;
+        end_col = (csv.col_offset + 1).min(total_cols);
+        while end_col <= csv.sel_col && end_col < total_cols {
+            end_col += 1;
+        }
+    }
+    let vis_slice = &natural[csv.col_offset..end_col];
+    let sep_w = vis_slice.len().saturating_sub(1) * 3;
+    let col_budget = avail.saturating_sub(sep_w).max(vis_slice.len() * 3);
+    let widths = crate::csv::fit_widths(vis_slice, col_budget);
+    csv.col_widths = widths.clone();
+
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    let alt_st = Style::new().bg(mix(pal.ground, pal.wall, 0.45)).fg(pal.ink);
+    let head_st = Style::new().bg(pal.wall).fg(pal.ink).add_modifier(Modifier::BOLD);
+    let sel_row_bg = Style::new().bg(pal.wall).fg(pal.ink);
+    let sel_cell_bg = mix(pal.wall, pal.beacon, 0.30);
+    let sel_cell_st = Style::new().bg(sel_cell_bg).fg(pal.ink).add_modifier(Modifier::BOLD);
+    let rule_fg = plain.fg(pal.haze);
+
+    let row_cells = |r_idx: usize| -> (Vec<Vec<String>>, usize) {
+        let cells: Vec<Vec<String>> = widths
+            .iter()
+            .enumerate()
+            .map(|(k, &w)| {
+                let val = csv.sheet.rows[r_idx].get(csv.col_offset + k).map_or("", String::as_str);
+                if wrap {
+                    crate::csv::wrap_cell(val, w)
+                } else {
+                    vec![crate::csv::format_cell(val, w)]
+                }
+            })
+            .collect();
+        let h = cells.iter().map(Vec::len).max().unwrap_or(1);
+        (cells, h)
+    };
+
+    let (head_cells, head_lines) = row_cells(0);
+    let header_h = if table_r.height as usize >= head_lines + 2 { head_lines + 1 } else { 0 };
+    if header_h > 0 {
+        for sub_y in 0..head_lines {
+            let hy = table_r.y + sub_y as u16;
+            buf.set_style(Rect::new(table_r.x, hy, table_r.width, 1), head_st);
+            if sub_y == 0 {
+                buf.set_string(table_r.x, hy, format!(" {:>w$} ", "#", w = num_w - 2), head_st.fg(pal.dim));
+            }
+            let mut cx = table_r.x + num_w as u16;
+            for (k, &w) in widths.iter().enumerate() {
+                let c_idx = csv.col_offset + k;
+                if k > 0 && cx + 3 <= table_r.right() {
+                    buf.set_string(cx, hy, " │ ", head_st.fg(pal.haze));
+                    cx += 3;
+                }
+                let cw = (w as u16).min(table_r.right().saturating_sub(cx));
+                if cw == 0 {
+                    break;
+                }
+                let text = head_cells[k].get(sub_y).map_or("", String::as_str);
+                let st = if csv.sel_row == 0 && csv.sel_col == c_idx { sel_cell_st } else { head_st };
+                buf.set_string(cx, hy, crate::csv::pad_line(text, cw as usize), st);
+                hits.push((Rect::new(cx, hy, cw, 1), Hit::FileSideCsvCell { row: 0, col: c_idx }));
+                cx += cw;
+            }
+        }
+        let dy = table_r.y + head_lines as u16;
+        buf.set_string(table_r.x, dy, "─".repeat(num_w), rule_fg);
+        let mut dx = table_r.x + num_w as u16;
+        for (k, &w) in widths.iter().enumerate() {
+            if k > 0 && dx + 3 <= table_r.right() {
+                buf.set_string(dx, dy, "─┼─", rule_fg);
+                dx += 3;
+            }
+            let cw = (w as u16).min(table_r.right().saturating_sub(dx));
+            if cw == 0 {
+                break;
+            }
+            buf.set_string(dx, dy, "─".repeat(cw as usize), rule_fg);
+            dx += cw;
+        }
+    }
+
+    let data_h = (table_r.height as usize).saturating_sub(header_h);
+    let max_scroll = total_rows.saturating_sub(2);
+    sf.scroll = sf.scroll.min(max_scroll);
+    if csv.sel_row >= 1 && data_h > 0 {
+        if csv.sel_row < 1 + sf.scroll {
+            sf.scroll = csv.sel_row - 1;
+        } else {
+            while 1 + sf.scroll < csv.sel_row {
+                let used: usize = (1 + sf.scroll..=csv.sel_row).map(|r| row_cells(r).1).sum();
+                if used <= data_h {
+                    break;
+                }
+                sf.scroll += 1;
+            }
+        }
+    }
+
+    let mut dy = 0usize;
+    let mut r_idx = 1 + sf.scroll;
+    while r_idx < total_rows && dy < data_h {
+        let (cells, r_h) = row_cells(r_idx);
+        let is_row = csv.sel_row == r_idx;
+        let row_st = if is_row {
+            sel_row_bg
+        } else if r_idx % 2 == 0 {
+            alt_st
+        } else {
+            plain
+        };
+        for sub_y in 0..r_h {
+            if dy >= data_h {
+                break;
+            }
+            let y = table_r.y + header_h as u16 + dy as u16;
+            buf.set_style(Rect::new(table_r.x, y, table_r.width, 1), row_st);
+            if sub_y == 0 {
+                buf.set_string(table_r.x, y, format!(" {:>w$} ", r_idx, w = num_w - 2), row_st.fg(pal.dim));
+            }
+            let mut cx = table_r.x + num_w as u16;
+            for (k, &w) in widths.iter().enumerate() {
+                let c_idx = csv.col_offset + k;
+                if k > 0 && cx + 3 <= table_r.right() {
+                    buf.set_string(cx, y, " │ ", row_st.fg(pal.haze));
+                    cx += 3;
+                }
+                let cw = (w as u16).min(table_r.right().saturating_sub(cx));
+                if cw == 0 {
+                    break;
+                }
+                let text = cells[k].get(sub_y).map_or("", String::as_str);
+                let st = if is_row && csv.sel_col == c_idx { sel_cell_st } else { row_st };
+                buf.set_string(cx, y, crate::csv::pad_line(text, cw as usize), st);
+                hits.push((Rect::new(cx, y, cw, 1), Hit::FileSideCsvCell { row: r_idx, col: c_idx }));
+                cx += cw;
+            }
+            dy += 1;
+        }
+        r_idx += 1;
+    }
+
+    if bar_h == 2 {
+        let by = view.bottom() - 2;
+        buf.set_style(Rect::new(view.x, by, view.width, 2), Style::new().bg(pal.wall));
+        let col_name = csv.sheet.rows[0].get(csv.sel_col).map_or("col", String::as_str);
+        if let Some(ed) = &csv.editing {
+            let tag = format!(" edit [{}] › ", fit(col_name, 16));
+            let tag_w = tag.width() as u16;
+            buf.set_string(view.x, by, &tag, Style::new().bg(pal.wall).fg(pal.beacon).add_modifier(Modifier::BOLD));
+            let text_x = view.x + tag_w;
+            let avail = view.width.saturating_sub(tag_w + 1) as usize;
+            let caret = unicode_width::UnicodeWidthStr::width(&ed.text[..floor_at(&ed.text, ed.cursor)]);
+            let start = caret.saturating_sub(avail.saturating_sub(1));
+            let shown = crate::app::slice_cols(&ed.text, start, start + avail);
+            buf.set_string(text_x, by, &shown, Style::new().bg(pal.wall).fg(pal.ink));
+            sf.caret = Some((text_x + (caret - start) as u16, by));
+            buf.set_string(view.x + 1, by + 1, fit("↵ save cell · tab next cell · esc cancel", view.width.saturating_sub(2) as usize), Style::new().bg(pal.wall).fg(pal.dim));
+        } else {
+            let val = csv.sheet.rows[csv.sel_row].get(csv.sel_col).map_or("", String::as_str);
+            let row_tag = if csv.sel_row == 0 { "H".to_string() } else { format!("R{}", csv.sel_row) };
+            let prefix = format!(" {row_tag} · {}: ", fit(col_name, 18));
+            let pw = prefix.width();
+            buf.set_string(view.x, by, &prefix, Style::new().bg(pal.wall).fg(pal.beacon));
+            let shown = if val.is_empty() { "(empty)".to_string() } else { crate::csv::display_cell(val) };
+            let vst = Style::new().bg(pal.wall).fg(if val.is_empty() { pal.dim } else { pal.ink });
+            buf.set_string(view.x + pw as u16, by, fit(&shown, (view.width as usize).saturating_sub(pw + 1)), vst);
+            let hint = if csv.confirm_del.is_some() {
+                "click − Row again to delete · esc cancel"
+            } else {
+                "click cell twice or ↵ to edit · ↑↓←→ move · ⤢ Full / ≡ Clip"
+            };
+            buf.set_string(view.x + 1, by + 1, fit(hint, view.width.saturating_sub(2) as usize), Style::new().bg(pal.wall).fg(pal.dim));
+        }
+    }
+}
+
+fn draw_side_text_edit(
+    buf: &mut Buffer,
+    view: Rect,
+    edit: &mut crate::app::TextEdit,
+    dirty: bool,
+    path: &std::path::Path,
+    caret_out: &mut Option<(u16, u16)>,
+    hits: &mut Vec<(Rect, Hit)>,
+    pal: &Pal,
+) {
+    if view.height < 2 {
+        return;
+    }
+    let body = Rect::new(view.x, view.y, view.width, view.height - 1);
+    let foot = Rect::new(view.x, view.bottom() - 1, view.width, 1);
+    let total = edit.lines.len().max(1);
+    edit.row = edit.row.min(total - 1);
+    let numbers = total.to_string().len().max(2);
+    let gutter = numbers + 2;
+    let text_x = body.x + gutter as u16;
+    let text_w = body.width.saturating_sub(gutter as u16 + 1).max(4) as usize;
+    let h = body.height as usize;
+
+    let mut vrows: Vec<(usize, std::ops::Range<usize>, bool)> = Vec::new();
+    let mut cur_vrow = 0usize;
+    let cur_col_byte = floor_at(&edit.lines[edit.row], edit.col);
+    for (ln, line_str) in edit.lines.iter().enumerate() {
+        let segs = preview_wrap(line_str, text_w);
+        let seg_count = segs.len();
+        for (si, range) in segs.into_iter().enumerate() {
+            let is_last = si + 1 == seg_count;
+            if ln == edit.row && cur_col_byte >= range.start && (cur_col_byte < range.end || is_last) {
+                cur_vrow = vrows.len();
+            }
+            vrows.push((ln, range, si == 0));
+        }
+    }
+    if cur_vrow < edit.scroll {
+        edit.scroll = cur_vrow;
+    } else if cur_vrow >= edit.scroll + h {
+        edit.scroll = cur_vrow + 1 - h;
+    }
+    edit.scroll = edit.scroll.min(vrows.len().saturating_sub(h));
+
+    let cur_line = &edit.lines[edit.row];
+    let cur_col_px = unicode_width::UnicodeWidthStr::width(&cur_line[..cur_col_byte]);
+    let path_name = path.to_string_lossy();
+    let lang = crate::hl::lang_of(&path_name);
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    let cur_bg = Style::new().bg(pal.wall).fg(pal.ink);
+
+    for (k, &(ln, ref range, first_seg)) in vrows.iter().skip(edit.scroll).take(h).enumerate() {
+        let y = body.y + k as u16;
+        let is_cur_line = ln == edit.row;
+        let base = if is_cur_line { cur_bg } else { plain };
+        buf.set_style(Rect::new(body.x, y, body.width, 1), base);
+        let label = if first_seg { format!(" {:>numbers$} ", ln + 1) } else { " ".repeat(gutter) };
+        buf.set_string(body.x, y, label, base.fg(if is_cur_line { pal.beacon } else { pal.dim }));
+        let slice = &edit.lines[ln][range.clone()];
+        let spans = crate::hl::line(slice, lang, &pal.syn, base);
+        buf.set_line(text_x, y, &Line::from(spans), text_w as u16);
+        hits.push((Rect::new(body.x, y, body.width, 1), Hit::FileSideTextClick { row: ln, offset: range.start, col: text_x }));
+        if is_cur_line && cur_col_byte >= range.start && (cur_col_byte < range.end || range.end == edit.lines[ln].len()) && caret_out.is_none() {
+            let rel_px = unicode_width::UnicodeWidthStr::width(&edit.lines[ln][range.start..cur_col_byte]);
+            *caret_out = Some(((text_x + rel_px as u16).min(body.right().saturating_sub(1)), y));
+        }
+    }
+
+    let foot_st = Style::new().bg(pal.wall).fg(pal.dim);
+    buf.set_style(foot, foot_st);
+    let mark = if dirty { " • unsaved" } else { "" };
+    let msg = format!(" line {}/{} · col {}{} · ctrl-s save · esc done", edit.row + 1, total, cur_col_px + 1, mark);
+    buf.set_string(foot.x, foot.y, fit(&msg, foot.width as usize), foot_st);
 }
 
 fn draw_docs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
@@ -6286,6 +7334,12 @@ fn composer_lines(app: &App, ti: Option<usize>, live: bool, w: u16) -> (Vec<Line
             format!("ask {who} about this document · ←/→ pages · esc back to the list")
         } else if matches!(app.view, View::Docs { .. }) && live {
             format!("↑↓ enter to read · or ask {who}: “open the attention paper”, “summarize the spec”")
+        } else if matches!(app.view, View::File) && live {
+            if let Some(sf) = &app.side_file && sf.is_editing() {
+                "editing on the right · esc finishes editing".to_string()
+            } else {
+                format!("ask {who} about this file · ↑↓←→ move · ↵ edit · esc close")
+            }
         } else if sub {
             "a subagent's lane is read-only · ctrl-l next lane · esc back to the room".to_string()
         } else if app.threads.is_empty() {
@@ -6364,6 +7418,23 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
                 ("←", "Back", key(KeyCode::Esc, none)),
                 ("↵", "Read", key(KeyCode::Enter, none)),
             ];
+        }
+        View::File => {
+            if app.side_file.as_ref().is_some_and(crate::app::SideFile::preview_is_pdf) {
+                left = vec![
+                    ("←", "Back", key(KeyCode::Esc, none)),
+                    ("+", "Zoom in", Hit::FilePdfZoom(1)),
+                    ("−", "Zoom out", Hit::FilePdfZoom(-1)),
+                    ("0", "Fit", Hit::FilePdfZoom(0)),
+                    ("↗", "Open", Hit::FileSideExternal),
+                ];
+            } else {
+                left = vec![
+                    ("←", "Back", key(KeyCode::Esc, none)),
+                    ("✎", "Edit", Hit::FileSideEdit),
+                    ("↗", "Open", Hit::FileSideExternal),
+                ];
+            }
         }
         View::Usage { .. } => {
             left = vec![
@@ -6733,6 +7804,38 @@ mod tests {
     }
 
     #[test]
+    fn chat_backdrop_is_symmetric_around_text_column() {
+        let pane = Rect::new(0, 0, 180, 40);
+        let rd = reading(pane);
+        let text_x = rd.x + rd.gutter;
+        let text_end = text_x + rd.text;
+        let (x0, x1) = margin_bounds(pane, rd);
+        assert_eq!(text_x - x0, 3);
+        assert_eq!(x1 - text_end, 3);
+        let top = 1u16;
+        let y = 10u16;
+        for k in 1..=20u16 {
+            let left = margin_alpha(top, x0, x1, text_x - k, y, 0.0, 1.0);
+            let right = margin_alpha(top, x0, x1, text_end - 1 + k, y, 0.0, 1.0);
+            assert!((left - right).abs() < 1e-6, "asymmetric at k={k}: {left} vs {right}");
+        }
+        assert!((margin_alpha(top, x0, x1, text_x - 5, y, 0.0, 1.0) - 0.34).abs() < 1e-6);
+        assert!(margin_alpha(top, x0, x1, text_x - 6, y, 0.0, 1.0) > 0.34);
+
+        let mut buf = Buffer::empty(pane);
+        let pal = Pal::night();
+        let scene = crate::app::ScenePaint {
+            look: crate::scene::Look::default(),
+            from: None,
+            mix: 1.0,
+            strength: 1.0,
+        };
+        paint_margins(&mut buf, pane, top, x0, x1, scene, &pal, 0.0);
+        assert_eq!(buf[(x0, y)].symbol(), " ");
+        assert_eq!(buf[(x1 - 1, y)].symbol(), " ");
+    }
+
+    #[test]
     fn verbs_come_from_the_tool_name() {
         assert_eq!(tool_verb("mcp__kiln__todo_add"), "todo add");
         assert_eq!(tool_verb("bash"), "bash");
@@ -7036,6 +8139,252 @@ mod tests {
         let unicode = "界e\u{0301}界e\u{0301}";
         let rows: Vec<_> = preview_wrap(unicode, 3).into_iter().map(|range| &unicode[range]).collect();
         assert_eq!(rows, ["界e\u{0301}", "界e\u{0301}"]);
+    }
+
+    #[tokio::test]
+    async fn files_tab_plays_mp4_in_high_quality_pixels_without_characters() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _ = crate::pic::take_pending();
+        if !crate::pic::kitty() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("demo.mp4");
+        let built = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=1.0", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&mp4)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !built {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Test room".into(),
+            kind: crate::provider::Kind::Claude,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![], true));
+        app.welcome = false;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let files_tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::Files)).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: files_tab.x, row: files_tab.y, modifiers: KeyModifiers::NONE }));
+        while let Ok(msg) = rx.try_recv() {
+            app.on_msg(msg);
+        }
+        if !matches!(app.explorer.folders.get(&app.explorer.root), Some(Some(_))) {
+            loop {
+                let msg = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+                let done = matches!(msg, crate::event::Msg::Explorer(_));
+                app.on_msg(msg);
+                if done {
+                    break;
+                }
+            }
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let row = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileEntry(p) if p == &mp4).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: row.x, row: row.y, modifiers: KeyModifiers::NONE }));
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+            let done = matches!(msg, crate::event::Msg::Explorer(_));
+            app.on_msg(msg);
+            if done {
+                break;
+            }
+        }
+        assert!(matches!(app.explorer.preview, Some(Ok(crate::explorer::Preview::Video(_)))));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if app.explorer.video_mut().is_some_and(|p| p.frame.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(app.explorer.video_mut().is_some_and(|p| p.frame.is_some()), "expected decoded PNG video frame");
+        assert!(app.art_moving());
+        let pending = String::from_utf8_lossy(&crate::pic::take_pending()).into_owned();
+        assert!(pending.contains("a=T,U=1,f=100,"), "expected direct PNG Kitty graphics command: {pending}");
+
+        let preview = app.explorer.preview_area.unwrap();
+        let buf = terminal.backend().buffer();
+        let mut has_kitty_cells = false;
+        let mut has_block_chars = false;
+        for y in preview.y..preview.bottom() {
+            for x in preview.x..preview.right() {
+                let sym = buf[(x, y)].symbol();
+                if sym.starts_with('\u{10EEEE}') {
+                    has_kitty_cells = true;
+                }
+                if sym == "▀" {
+                    has_block_chars = true;
+                }
+            }
+        }
+        assert!(has_kitty_cells, "expected Kitty pixel cells in Files video preview");
+        assert!(!has_block_chars, "video preview must not render block characters");
+
+        let bar_y = preview.bottom() - 1;
+        let bar_line: String = (preview.x..preview.right()).map(|x| buf[(x, bar_y)].symbol()).collect();
+        assert!(bar_line.contains("1280×720"), "{bar_line}");
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::FileVideoSeek { .. })));
+
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)));
+        assert!(app.explorer.video_mut().unwrap().paused);
+        assert!(!app.art_moving());
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)));
+        assert!(!app.explorer.video_mut().unwrap().paused);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+        assert!(app.explorer.video_mut().unwrap().looping);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.explorer.preview_path.is_none());
+        let _ = crate::pic::take_pending();
+    }
+
+    #[tokio::test]
+    async fn slash_video_opens_big_high_fps_popup_without_characters() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _ = crate::pic::take_pending();
+        if !crate::pic::kitty() {
+            return;
+        }
+        let launch = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("media")).unwrap();
+        let mp4 = repo.path().join("media/highfps.mp4");
+        let built = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60:d=0.6", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&mp4)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !built {
+            return;
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), launch.path().to_path_buf(), tx, None);
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Repo room".into(),
+            kind: crate::provider::Kind::Claude,
+            model: None,
+            cwd: repo.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![], true));
+        app.welcome = false;
+        app.input = "/video media/highfps.mp4".into();
+        app.cursor = app.input.len();
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let play = app.video.as_ref().expect("popup video open");
+        assert_eq!(play.dims, Some((1280, 720)));
+        assert_eq!(play.fps, 60.0);
+
+        let mut terminal = Terminal::new(TestBackend::new(160, 46)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if app.video.as_ref().is_some_and(|p| p.frame.is_some()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        }
+        assert!(app.video.as_ref().is_some_and(|p| p.frame.is_some()), "expected decoded 60fps PNG frame");
+        assert!(app.art_moving());
+        let pending = String::from_utf8_lossy(&crate::pic::take_pending()).into_owned();
+        assert!(pending.contains("a=T,U=1,f=100,"), "{pending}");
+
+        let area = app.video_area.expect("popup video area");
+        assert!(area.width > 120, "expected large video popup, got width {}", area.width);
+        assert!(area.height > 30, "expected tall video popup, got height {}", area.height);
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(area.x, area.y)].symbol(), "╭");
+        let header_line: String = (area.x..area.right()).map(|x| buf[(x, area.y + 1)].symbol()).collect();
+        assert!(header_line.contains("1280×720"), "{header_line}");
+        assert!(header_line.contains("60fps"), "{header_line}");
+
+        let mut has_kitty_cells = false;
+        let mut has_block_chars = false;
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                let sym = buf[(x, y)].symbol();
+                if sym.starts_with('\u{10EEEE}') {
+                    has_kitty_cells = true;
+                }
+                if sym == "▀" {
+                    has_block_chars = true;
+                }
+            }
+        }
+        assert!(has_kitty_cells, "expected Kitty pixel cells in video popup");
+        assert!(!has_block_chars, "video popup must not render block characters");
+
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)));
+        assert!(app.video.as_ref().unwrap().paused);
+        assert!(!app.art_moving());
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+        assert!(app.video.as_ref().unwrap().looping);
+
+        let close_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::CloseVideo).then_some(*r)).unwrap();
+        app.on_event(Event::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: close_btn.x, row: close_btn.y, modifiers: KeyModifiers::NONE }));
+        assert!(app.video.is_none());
+        let _ = crate::pic::take_pending();
     }
 
     #[test]
@@ -8929,6 +10278,554 @@ index 111..222 100644
         let sub_row = app.menu_rows.first().expect("rename submenu rows").0;
         assert!(sub_row.x >= ellipsis.right(), "submenu should stay anchored next to button, got x={}", sub_row.x);
         assert!(sub_row.y <= ellipsis.y + 5 && sub_row.y >= ellipsis.y, "submenu should stay near button y={}, got {}", ellipsis.y, sub_row.y);
+    }
+
+    #[tokio::test]
+    async fn clicking_chat_file_link_opens_side_panel_formats_csv_and_edits_cleanly() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("dinings.csv");
+        std::fs::write(
+            &csv_path,
+            "Name,Location,Phone\n205 Dry,\"205 State St, Binghamton\",607-760-2103\nAiello,Main St,607-692-4114\n",
+        )
+        .unwrap();
+        let md_path = dir.path().join("notes.md");
+        std::fs::write(&md_path, "first line\nsecond line\n").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        app.welcome = false;
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Dinings".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        let blocks = vec![
+            Block::User("make csv".into()),
+            Block::Assistant("Created [dinings.csv](dinings.csv) from `https://example.com` and saved `notes.md`.".into()),
+        ];
+        app.threads.push(Thread::new(meta, blocks, true));
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let link_rect = app.hits.iter().rev()
+            .find_map(|(r, h)| matches!(h, Hit::ChatLink { .. }).then_some(*r))
+            .expect("chat markdown file link hit");
+        let click = |app: &mut App, r: Rect| {
+            app.on_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            app.on_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: r.x,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+
+        click(&mut app, link_rect);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("side file load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        assert!(matches!(app.view, View::File));
+        assert_eq!(app.panes.len(), 1);
+        let chat_pane = app.panes[0].0;
+        let sf_area = app.side_file.as_ref().and_then(|sf| sf.area).expect("right panel area");
+        assert!(sf_area.x > chat_pane.right(), "file should open on right side: sf={sf_area:?}, chat={chat_pane:?}");
+
+        let buf = terminal.backend().buffer();
+        let rendered: String = (sf_area.y..sf_area.bottom())
+            .map(|y| (sf_area.x..sf_area.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Name") && rendered.contains("Location") && rendered.contains("Phone"), "{rendered}");
+        assert!(rendered.contains("205 State St") && rendered.contains("Binghamton"), "{rendered}");
+        assert!(!rendered.contains("\"205 State St"), "CSV quotes should be parsed cleanly:\n{rendered}");
+
+        let wrap_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideToggleWrap).then_some(*r)).expect("wrap toggle hit");
+        click(&mut app, wrap_btn);
+        assert!(!app.side_file.as_ref().unwrap().csv_wrap);
+        click(&mut app, wrap_btn);
+        assert!(app.side_file.as_ref().unwrap().csv_wrap);
+
+        let file_tab = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::WorkspaceTab(WorkspaceTab::File)).then_some(*r)).expect("workspace file tab hit");
+        click(&mut app, file_tab);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.workspace_tab(), Some(WorkspaceTab::File));
+        assert!(app.panes.is_empty());
+        let full_w = app.side_file.as_ref().unwrap().area.unwrap().width;
+        assert!(full_w > sf_area.width && full_w >= 120, "full_w={full_w}, sf_w={}", sf_area.width);
+
+        let split_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideToggleFull).then_some(*r)).expect("split toggle hit");
+        click(&mut app, split_btn);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.workspace_tab(), None);
+        assert_eq!(app.panes.len(), 1);
+        assert!(!app.side_file.as_ref().unwrap().full);
+
+        let cell_rect = app.hits.iter()
+            .find_map(|(r, h)| matches!(h, Hit::FileSideCsvCell { row: 1, col: 0 }).then_some(*r))
+            .expect("csv cell (1,0) hit");
+        click(&mut app, cell_rect);
+        assert!(app.side_file.as_ref().is_some_and(crate::app::SideFile::is_editing));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.side_file.as_ref().and_then(|sf| sf.caret).is_some());
+
+        for c in " Bar".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let saved = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(saved.contains("205 Dry Bar,\"205 State St, Binghamton\",607-760-2103"), "{saved}");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let add_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideAddRow).then_some(*r)).unwrap();
+        click(&mut app, add_btn);
+        for c in "New Spot".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        let saved = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(saved.contains("New Spot,,"), "{saved}");
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let del_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideDelRow).then_some(*r)).unwrap();
+        click(&mut app, del_btn);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let del_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideDelRow).then_some(*r)).unwrap();
+        click(&mut app, del_btn);
+        let saved = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(!saved.contains("New Spot"), "{saved}");
+
+        let md_rect = app.hits.iter().rev()
+            .find_map(|(r, h)| matches!(h, Hit::ChatFile { text, .. } if text == "notes.md").then_some(*r))
+            .expect("inline code file hit");
+        click(&mut app, md_rect);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("md side file load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let edit_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideEdit).then_some(*r)).unwrap();
+        click(&mut app, edit_btn);
+        for c in "edited ".chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
+        let md_saved = std::fs::read_to_string(&md_path).unwrap();
+        assert!(md_saved.starts_with("edited first line\n"), "{md_saved}");
+
+        let composer = app.hits.iter()
+            .find_map(|(r, h)| matches!(h, Hit::Composer { room: Some(0), .. }).then_some(*r))
+            .unwrap();
+        click(&mut app, composer);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)));
+        assert_eq!(app.input, "hi");
+
+        let close_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideClose).then_some(*r)).expect("file tab close hit");
+        click(&mut app, close_btn);
+        assert!(app.side_file.is_none());
+        assert!(matches!(app.view, View::Chat));
+    }
+
+    #[tokio::test]
+    async fn side_file_cmd_c_copies_csv_cell_and_drag_selected_text() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("data.csv");
+        std::fs::write(&csv_path, "Name,City\nAlice,\"New York, NY\"\n").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        app.welcome = false;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+
+        app.open_file_side(csv_path, None);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("csv load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let cell = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideCsvCell { row: 1, col: 1 }).then_some(*r)).expect("csv cell hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cell.x,
+            row: cell.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: cell.x,
+            row: cell.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER)));
+        assert_eq!(app.flash.as_ref().map(|(s, _)| s.as_str()), Some("copied 12 chars"));
+
+        let txt_path = dir.path().join("note.txt");
+        std::fs::write(&txt_path, "Hello sidebar world\n").unwrap();
+        app.open_file_side(txt_path, None);
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("txt load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let area = app.side_file.as_ref().and_then(|sf| sf.area).expect("side area");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 5,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: area.x + 15,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: area.x + 15,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.sel_anchor.is_some() && app.sel_at.is_some());
+        app.flash = None;
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER)));
+        assert!(app.flash.as_ref().is_some_and(|(s, _)| s.starts_with("copied ")), "{:?}", app.flash);
+    }
+
+    #[tokio::test]
+    async fn clicking_pdf_file_opens_in_side_panel_and_pages() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::fmt::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("notes.pdf");
+        let stream = "0.2 0.4 0.8 rg 0 0 200 100 re f\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        ];
+        let mut pdf = "%PDF-1.4\n".to_string();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            writeln!(pdf, "{} 0 obj\n{obj}\nendobj", i + 1).unwrap();
+        }
+        let xref = pdf.len();
+        writeln!(pdf, "xref\n0 {}\n0000000000 65535 f ", offsets.len() + 1).unwrap();
+        for byte in offsets {
+            writeln!(pdf, "{byte:010} 00000 n ").unwrap();
+        }
+        writeln!(pdf, "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objects.len() + 1).unwrap();
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        app.welcome = false;
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "PDF Chat".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![Block::Assistant("Open `notes.pdf` here.".into())], true));
+        let mut terminal = Terminal::new(TestBackend::new(150, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let file_rect = app.hits.iter().rev()
+            .find_map(|(r, h)| matches!(h, Hit::ChatFile { text, .. } if text == "notes.pdf").then_some(*r))
+            .expect("pdf chat file hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: file_rect.x,
+            row: file_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: file_rect.x,
+            row: file_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.view, View::File));
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("side pdf load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let rendered: String = {
+            let area = app.side_file.as_ref().and_then(|sf| sf.area).expect("pdf page area");
+            let buf = terminal.backend().buffer();
+            (area.y.saturating_sub(1)..area.bottom())
+                .map(|y| (area.x..area.right()).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if matches!(app.side_file.as_ref().and_then(|sf| sf.preview.as_ref()), Some(Ok(crate::explorer::Preview::PdfDoc(_)))) {
+            assert!(rendered.contains("Page 1/2"), "{rendered}");
+            assert!(rendered.contains("100%"), "{rendered}");
+
+            let msg2 = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let m = rx.recv().await.unwrap();
+                    if matches!(m, crate::event::Msg::SideFilePdfPage { page: 1, .. }) {
+                        return m;
+                    }
+                }
+            }).await.expect("side pdf prefetch page 2");
+            app.on_msg(msg2);
+            if let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = app.side_file.as_ref().and_then(|sf| sf.preview.as_ref()) {
+                assert!(book.pictures[1].is_some(), "page 2 should be pre-rendered in cache");
+            }
+
+            let zoom_in = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FilePdfZoom(1)).then_some(*r)).expect("pdf zoom in hit");
+            app.on_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: zoom_in.x,
+                row: zoom_in.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let sf = app.side_file.as_ref().unwrap();
+            assert!((sf.pdf_zoom - 1.5).abs() < 0.01, "zoom={}", sf.pdf_zoom);
+            assert!(sf.pdf_max_pan.0 > 0 || sf.pdf_max_pan.1 > 0, "{:?}", sf.pdf_max_pan);
+
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)));
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE)));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            assert!((app.side_file.as_ref().unwrap().pdf_zoom - 0.75).abs() < 0.01);
+
+            let zoom_reset = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FilePdfZoom(0)).then_some(*r)).expect("pdf zoom reset hit");
+            app.on_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: zoom_reset.x,
+                row: zoom_reset.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            assert!((app.side_file.as_ref().unwrap().pdf_zoom - 1.0).abs() < 0.01);
+
+            let area = app.side_file.as_ref().and_then(|sf| sf.area).unwrap();
+            for _ in 0..20 {
+                app.on_event(Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: area.x + 2,
+                    row: area.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                }));
+            }
+            for _ in 0..80 {
+                app.on_tick();
+            }
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            if let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = app.side_file.as_ref().and_then(|sf| sf.preview.as_ref()) {
+                assert_eq!(book.current_page, 1);
+            }
+        } else {
+            assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::FilePdfInstall)));
+        }
+    }
+
+    #[tokio::test]
+    async fn right_clicking_file_opens_context_menu_with_reveal_in_finder() {
+        use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("dinings.csv");
+        std::fs::write(&csv_path, "Name,City\n205 Dry,Binghamton\n").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        app.welcome = false;
+        let meta = crate::app::ThreadMeta {
+            id: 1,
+            title: "Files Menu Test".into(),
+            kind: crate::provider::Kind::Agy,
+            model: None,
+            cwd: dir.path().to_path_buf(),
+            branch: None,
+            session: None,
+            bili: false,
+            effort: None,
+            spend: 0.0,
+            prior: 0.0,
+            tokens: 0,
+            parent: None,
+            lane: None,
+            done: None,
+            stopped: false,
+            delegate: true,
+            auto: false,
+            orchestrate: false,
+            python: false,
+            native: false,
+            research: false,
+            drive: None,
+            standing: None,
+            helper: false,
+            folder: None,
+            octopus: Default::default(),
+        };
+        app.threads.push(Thread::new(meta, vec![Block::Assistant("Check `dinings.csv` here.".into())], true));
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let file_rect = app.hits.iter().rev()
+            .find_map(|(r, h)| matches!(h, Hit::ChatFile { text, .. } if text == "dinings.csv").then_some(*r))
+            .expect("chat file hit");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: file_rect.x,
+            row: file_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.room_menu.is_none());
+        let menu = app.file_menu.as_ref().expect("file context menu");
+        assert_eq!(menu.path.canonicalize().unwrap(), csv_path.canonicalize().unwrap());
+
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..36)
+            .map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let expected_reveal = crate::app::file_menu_actions(false)[0].0;
+        assert!(screen.contains(expected_reveal), "{screen}");
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::FileAct(0))));
+
+        let side_row = app.hits.iter()
+            .find_map(|(r, h)| matches!(h, Hit::FileAct(1)).then_some(*r))
+            .expect("open in side panel menu item");
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: side_row.x + 1,
+            row: side_row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.file_menu.is_none());
+        assert!(matches!(app.view, View::File));
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let m = rx.recv().await.unwrap();
+                if matches!(m, crate::event::Msg::SideFile(..)) {
+                    return m;
+                }
+            }
+        }).await.expect("side load");
+        app.on_msg(msg);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let sf_area = app.side_file.as_ref().and_then(|sf| sf.area).unwrap();
+        app.on_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: sf_area.x + 1,
+            row: sf_area.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.file_menu.is_some());
+
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)));
+        assert!(app.file_menu.is_none());
+        assert!(app.flash.as_ref().is_some_and(|(s, _)| s.contains("copied path")));
     }
 }
 
