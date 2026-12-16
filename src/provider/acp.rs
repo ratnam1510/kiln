@@ -22,11 +22,10 @@ enum Purpose {
     SetModel,
 }
 
-pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+pub async fn run(spec: Spec, rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     // kiln's todo/reminder tools and any user-enabled MCP servers, filtered once initialize reports capabilities.
     let kiln_mcp = crate::todo::server(&spec.cwd, &spec.link);
     let user_mcp = crate::integrations::enabled_mcp();
-    let mut mcp = json!([]);
     let (client, program, args): (String, String, Vec<String>) = match &spec.kind {
         Kind::Agy => ("antigravity".into(), "agy".into(), vec!["acp".into()]),
         Kind::OpenCode => ("opencode".into(), "opencode".into(), vec!["acp".into()]),
@@ -41,6 +40,23 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         cmd_spec.bili = false; // bili only knows named clients
     }
     let mut p = Proc::start(command(&client, &program, &args, &cmd_spec))?;
+    let res = run_proc(&mut p, &spec, client, program, kiln_mcp, user_mcp, rx, emit).await;
+    p.shutdown().await;
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_proc(
+    p: &mut Proc,
+    spec: &Spec,
+    client: String,
+    program: String,
+    kiln_mcp: Option<(String, Vec<String>, Vec<(String, String)>)>,
+    user_mcp: Vec<(String, Value)>,
+    mut rx: UnboundedReceiver<Cmd>,
+    emit: Emitter,
+) -> anyhow::Result<()> {
+    let mut mcp = json!([]);
 
     let mut next_id = 1i64;
     let mut pending: HashMap<i64, Purpose> = HashMap::new();
@@ -60,7 +76,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     p.send(&init).await?;
 
     let mut session: Option<String> = None;
-    let mut queued: Vec<(String, Vec<String>)> = Vec::new();
+    // text, images, steer. A steer must not take the standing prompt.
+    let mut queued: Vec<(String, Vec<String>, bool)> = Vec::new();
     // A steer the agent refused because a prompt was already running, sent when that prompt returns.
     let mut later: Vec<(String, Vec<String>)> = Vec::new();
     // session/prompt id for a steer, so a "prompt already in progress" error can be retried.
@@ -78,7 +95,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
     let mut resumable = false;
     let mut tried_auth = false;
     // kiln is the harness: ACP can't swap the agent's system prompt or switch off its built-in tools,
-    // so kiln's prompt rides on the first message and asks it to work through kiln's tools.
+    // so kiln's prompt rides on the first real message of a fresh session. A resumed session already
+    // has that copy; it is prepended again only when resume fails and this process starts over.
     let own_tools = !spec.native && !spec.python && !spec.orchestrate && !spec.link.is_empty();
     let mut extra = if spec.native {
         spec.instructions.clone()
@@ -94,6 +112,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         }
         Some(sys)
     };
+    // Held while resume is unanswered so a queued prompt cannot consume `extra` early.
+    let mut standing = if spec.resume.is_some() { Standing::Held } else { Standing::Owed };
 
     loop {
         tokio::select! {
@@ -101,23 +121,23 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                 let Some(cmd) = cmd else { return Ok(()) };
                 match cmd {
                     Cmd::Prompt { text, images } => {
-                        // ACP has no system prompt: standing instructions ride on this process's first prompt.
-                        let text = match extra.take() {
-                            Some(x) => format!("{x}\n\n---\n\n{text}"),
-                            None => text,
-                        };
+                        // ACP has no system prompt. Prepend at send time: a resume still in
+                        // flight must not consume `extra` before we know it succeeded.
                         match (&session, loading) {
                         (Some(s), false) => {
+                            let text = prepend_standing(&mut standing, &mut extra, text, false);
                             let m = send_req(&mut pending, "session/prompt",
                                 json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}), Purpose::Prompt);
                             p.send(&m).await?;
                         }
-                        _ => queued.push((text, images)),
+                        _ => queued.push((text, images, false)),
                     }},
                     Cmd::Steer { text, images } => match (&session, loading) {
                         // A second session/prompt is the steer. Agy applies it with Lease.Steer;
                         // other ACP agents take the same call as a follow-up in the open turn.
+                        // Steer does not take the standing prompt; the first real prompt still can.
                         (Some(s), false) => {
+                            let text = prepend_standing(&mut standing, &mut extra, text, true);
                             let m = send_req(&mut pending, "session/prompt",
                                 json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}), Purpose::Steer);
                             if let Some(id) = m["id"].as_i64() {
@@ -125,7 +145,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             }
                             p.send(&m).await?;
                         }
-                        _ => queued.push((text, images)),
+                        _ => queued.push((text, images, true)),
                     },
                     Cmd::Interrupt => {
                         for id in asks.drain(..) {
@@ -190,6 +210,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             can_image = caps["promptCapabilities"]["image"].as_bool().unwrap_or(false);
                             auth_methods = v["result"]["authMethods"].as_array().into_iter().flatten()
                                 .filter_map(|m| m["id"].as_str().map(String::from)).collect();
+                            standing = standing_after_init(spec.resume.is_some(), can_resume, can_load);
                             let req = match (&spec.resume, can_resume, can_load) {
                                 // `session/resume` reattaches without replaying history.
                                 (Some(r), true, _) => {
@@ -218,7 +239,18 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                             loading = false;
                             if err.is_some() && was_resume {
                                 // The old session is gone (or came from another CLI): start fresh.
+                                // That session has no standing prompt. Keep `extra` for its first real prompt,
+                                // and attach the room transcript only on this failed resume.
                                 session = None;
+                                if let Some(ctx) = spec.recover.clone().filter(|c| !c.is_empty()) {
+                                    let slot = extra.get_or_insert_with(String::new);
+                                    if !slot.is_empty() {
+                                        slot.push_str("\n\n");
+                                    }
+                                    slot.push_str("The previous session could not be resumed. Continue from this transcript.\n");
+                                    slot.push_str(&ctx);
+                                }
+                                settle_resume(&mut standing, &mut extra, false);
                                 let notice = if spec.kind == Kind::Agy {
                                     "Antigravity couldn't resume the previous session. Starting a new session; use /handoff agy to carry its context forward."
                                 } else {
@@ -243,6 +275,11 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                     }
                                     None => return Err(anyhow!("session failed: {e}; run `{program}` once in a terminal to sign in")),
                                 }
+                            }
+                            if was_resume {
+                                // The resumed transcript already contains the standing prompt.
+                                // Drop it before any queued prompt is sent.
+                                settle_resume(&mut standing, &mut extra, true);
                             }
                             if let Some(s) = v["result"]["sessionId"].as_str() {
                                 session = Some(s.to_string());
@@ -276,7 +313,8 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                     }
                                 }
                             }
-                            for (text, images) in queued.drain(..) {
+                            for (text, images, steer) in queued.drain(..) {
+                                let text = prepend_standing(&mut standing, &mut extra, text, steer);
                                 let m = send_req(&mut pending, "session/prompt",
                                     json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}), Purpose::Prompt);
                                 p.send(&m).await?;
@@ -294,7 +332,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                         Purpose::Prompt => {
                             if let Some(e) = &err { emit.send(AgentEvent::Error(e.clone())); }
                             if !prompt_open(&pending) {
-                                finish_prompt(&v, &mut later, &session, can_image, &mut pending, &mut send_req, &emit, &mut p).await?;
+                                finish_prompt(&v, &mut later, &session, can_image, &mut pending, &mut send_req, &emit, p).await?;
                             }
                         }
                         Purpose::Steer => {
@@ -311,7 +349,7 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
                                 }
                             }
                             if !prompt_open(&pending) {
-                                finish_prompt(&v, &mut later, &session, can_image, &mut pending, &mut send_req, &emit, &mut p).await?;
+                                finish_prompt(&v, &mut later, &session, can_image, &mut pending, &mut send_req, &emit, p).await?;
                             }
                         }
                         Purpose::SetConfig(m) => match err {
@@ -544,6 +582,52 @@ where
         usage: (stop != "end_turn").then(|| stop.replace('_', " ")),
     });
     Ok(())
+}
+
+/// Whether this process still owes its standing prompt to a user message.
+/// ACP has no system-prompt slot, so the text rides on the first real prompt
+/// of a fresh session. Resume holds it until the session answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// Prepend on the next real prompt.
+    Owed,
+    /// Resume or load is in flight. Do not consume the prompt yet.
+    Held,
+    /// Already sent, or a successful resume already has it in the transcript.
+    Spent,
+}
+
+/// A resume id the agent can resume or load holds the prompt. Anything else
+/// starts `session/new`, which has no prior copy, so the prompt is owed.
+fn standing_after_init(resume: bool, can_resume: bool, can_load: bool) -> Standing {
+    if resume && (can_resume || can_load) {
+        Standing::Held
+    } else {
+        Standing::Owed
+    }
+}
+
+/// Resume success spends the prompt without prepending. Failure owes it to
+/// the fresh session and leaves `extra` in place.
+fn settle_resume(standing: &mut Standing, extra: &mut Option<String>, ok: bool) {
+    if ok {
+        *standing = Standing::Spent;
+        *extra = None;
+    } else {
+        *standing = Standing::Owed;
+    }
+}
+
+/// Prepend `extra` once. A steer never takes it, so the first real prompt still can.
+fn prepend_standing(standing: &mut Standing, extra: &mut Option<String>, text: String, steer: bool) -> String {
+    if steer || *standing != Standing::Owed {
+        return text;
+    }
+    *standing = Standing::Spent;
+    match extra.take() {
+        Some(sys) => format!("{sys}\n\n---\n\n{text}"),
+        None => text,
+    }
 }
 
 /// ACP prompt content: images first (when the agent accepts them), then text.
@@ -835,6 +919,7 @@ mod own_tool_tests {
             native: true,
             research: false,
             discover: false,
+            recover: None,
         };
         let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
         let tx = crate::provider::spawn(1, spec, out);
@@ -849,6 +934,330 @@ mod own_tool_tests {
             assert!(matches!(events.recv().await, Some(Msg::Agent(_, AgentEvent::Ready { session, .. })) if session == "new"));
             assert!(matches!(events.recv().await, Some(Msg::Agent(_, AgentEvent::ApprovalGone))));
             assert!(matches!(events.recv().await, Some(Msg::Agent(_, AgentEvent::TurnDone { .. }))));
+        }).await.unwrap();
+    }
+
+    fn with_standing(user: &str) -> String {
+        format!("STANDING\n\n---\n\n{user}")
+    }
+
+    fn prompt_line(path: &std::path::Path) -> (String, String) {
+        let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let v: serde_json::Value = serde_json::from_str(raw.trim()).unwrap_or_else(|e| panic!("prompt json ({e}): {raw}"));
+        assert_eq!(v["method"].as_str(), Some("session/prompt"), "{raw}");
+        let sid = v["params"]["sessionId"].as_str().unwrap_or("").to_string();
+        let text = v["params"]["prompt"]
+            .as_array()
+            .and_then(|parts| parts.iter().find(|p| p["type"] == "text"))
+            .and_then(|p| p["text"].as_str())
+            .unwrap_or_else(|| panic!("no text in {raw}"))
+            .to_string();
+        (sid, text)
+    }
+
+    fn acp_spec(dir: &std::path::Path, script: &str, resume: Option<&str>) -> super::Spec {
+        super::Spec {
+            kind: super::Kind::Acp { name: "test-acp".into(), cmd: vec!["sh".into(), "-ec".into(), script.into()] },
+            cwd: dir.to_path_buf(),
+            model: None,
+            bili: false,
+            resume: resume.map(str::to_string),
+            effort: None,
+            fork: false,
+            instructions: Some("STANDING".into()),
+            harness: None,
+            link: Vec::new(),
+            full: false,
+            orchestrate: false,
+            python: false,
+            native: true,
+            research: false,
+            discover: false,
+            recover: None,
+        }
+    }
+
+    async fn agent_event(events: &mut tokio::sync::mpsc::UnboundedReceiver<crate::event::Msg>) -> crate::event::AgentEvent {
+        match events.recv().await {
+            Some(crate::event::Msg::Agent(_, ev)) => ev,
+            Some(_) => panic!("expected an agent event"),
+            None => panic!("agent channel closed"),
+        }
+    }
+
+    #[test]
+    fn standing_prompt_follows_resume_vs_new() {
+        use super::{prepend_standing, settle_resume, standing_after_init, Standing};
+
+        // Brand-new session: owed once. A steer before the first prompt does not take it.
+        let mut standing = standing_after_init(false, false, false);
+        assert_eq!(standing, Standing::Owed);
+        let mut extra = Some("SYS".into());
+        assert_eq!(prepend_standing(&mut standing, &mut extra, "nudge".into(), true), "nudge");
+        assert_eq!(standing, Standing::Owed);
+        assert_eq!(extra.as_deref(), Some("SYS"));
+        assert_eq!(prepend_standing(&mut standing, &mut extra, "hello".into(), false), "SYS\n\n---\n\nhello");
+        assert_eq!(standing, Standing::Spent);
+        assert!(extra.is_none());
+        assert_eq!(prepend_standing(&mut standing, &mut extra, "again".into(), false), "again");
+
+        // Resume (or load) holds the prompt so a user message cannot consume it yet.
+        assert_eq!(standing_after_init(true, true, false), Standing::Held);
+        assert_eq!(standing_after_init(true, false, true), Standing::Held);
+        let mut standing = Standing::Held;
+        let mut extra = Some("SYS".into());
+        assert_eq!(prepend_standing(&mut standing, &mut extra, "hello".into(), false), "hello");
+        assert_eq!(standing, Standing::Held);
+        assert_eq!(extra.as_deref(), Some("SYS"));
+
+        // The agent cannot resume: this process starts session/new, so the prompt is owed.
+        assert_eq!(standing_after_init(true, false, false), Standing::Owed);
+
+        // Failed resume keeps extra for the fresh session. A steer still does not take it.
+        let mut standing = Standing::Held;
+        let mut extra = Some("SYS".into());
+        settle_resume(&mut standing, &mut extra, false);
+        assert_eq!(standing, Standing::Owed);
+        assert_eq!(extra.as_deref(), Some("SYS"));
+        assert_eq!(prepend_standing(&mut standing, &mut extra, "nudge".into(), true), "nudge");
+        assert_eq!(extra.as_deref(), Some("SYS"));
+        assert_eq!(prepend_standing(&mut standing, &mut extra, "hello".into(), false), "SYS\n\n---\n\nhello");
+
+        // Successful resume spends the prompt without prepending it.
+        let mut standing = Standing::Held;
+        let mut extra = Some("SYS".into());
+        settle_resume(&mut standing, &mut extra, true);
+        assert_eq!(standing, Standing::Spent);
+        assert!(extra.is_none());
+        assert_eq!(prepend_standing(&mut standing, &mut extra, "hello".into(), false), "hello");
+    }
+
+    #[tokio::test]
+    async fn fresh_session_prepends_standing_prompt_not_a_steer() {
+        let dir = tempfile::tempdir().unwrap();
+        let steer_path = dir.path().join("steer");
+        let prompt_path = dir.path().join("prompt");
+        let script = r#"
+            IFS= read -r line
+            case "$line" in *'"method":"initialize"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/new"'*) ;; *) exit 2 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{}}'
+            IFS= read -r line
+            case "$line" in *'"id":99'*) ;; *) exit 3 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"new"}}'
+            IFS= read -r line
+            printf '%s\n' "$line" > "@STEER@"
+            IFS= read -r line
+            printf '%s\n' "$line" > "@PROMPT@"
+            printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+            printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+        "#
+        .replace("@STEER@", &steer_path.display().to_string())
+        .replace("@PROMPT@", &prompt_path.display().to_string());
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let tx = crate::provider::spawn(1, acp_spec(dir.path(), &script, None), out);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use crate::event::{AgentEvent, Cmd};
+            match agent_event(&mut events).await {
+                AgentEvent::Approval(req) => {
+                    tx.send(Cmd::Steer { text: "nudge".into(), images: Vec::new() }).unwrap();
+                    tx.send(Cmd::Prompt { text: "hello".into(), images: Vec::new() }).unwrap();
+                    tx.send(Cmd::Answer { token: req.token, value: json!("ok") }).unwrap();
+                }
+                ev => panic!("expected a request while session/new was pending, got {ev:?}"),
+            }
+            match agent_event(&mut events).await {
+                AgentEvent::Ready { session, .. } if session == "new" => {}
+                ev => panic!("expected Ready new, got {ev:?}"),
+            }
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::ApprovalGone));
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::TurnDone { .. }));
+            assert_eq!(prompt_line(&steer_path), ("new".into(), "nudge".into()));
+            assert_eq!(prompt_line(&prompt_path), ("new".into(), with_standing("hello")));
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumed_session_does_not_prepend_standing_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_path = dir.path().join("prompt");
+        let script = r#"
+            IFS= read -r line
+            case "$line" in *'"method":"initialize"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/resume"'*'"sessionId":"old"'*) ;; *) exit 2 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{}}'
+            IFS= read -r line
+            case "$line" in *'"id":99'*) ;; *) exit 3 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"old"}}'
+            IFS= read -r line
+            printf '%s\n' "$line" > "@PROMPT@"
+            printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+        "#
+        .replace("@PROMPT@", &prompt_path.display().to_string());
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let tx = crate::provider::spawn(1, acp_spec(dir.path(), &script, Some("old")), out);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use crate::event::{AgentEvent, Cmd};
+            match agent_event(&mut events).await {
+                AgentEvent::Approval(req) => {
+                    tx.send(Cmd::Prompt { text: "continue".into(), images: Vec::new() }).unwrap();
+                    tx.send(Cmd::Answer { token: req.token, value: json!("ok") }).unwrap();
+                }
+                ev => panic!("expected a request while resume was pending, got {ev:?}"),
+            }
+            match agent_event(&mut events).await {
+                AgentEvent::Ready { session, .. } if session == "old" => {}
+                ev => panic!("expected Ready old, got {ev:?}"),
+            }
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::ApprovalGone));
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::TurnDone { .. }));
+            assert_eq!(prompt_line(&prompt_path), ("old".into(), "continue".into()));
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_resume_still_prepends_standing_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_path = dir.path().join("prompt");
+        let script = r#"
+            IFS= read -r line
+            case "$line" in *'"method":"initialize"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/resume"'*'"sessionId":"old"'*) ;; *) exit 2 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{}}'
+            IFS= read -r line
+            case "$line" in *'"id":99'*) ;; *) exit 3 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"session unavailable"}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/new"'*) ;; *) exit 4 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"new"}}'
+            IFS= read -r line
+            printf '%s\n' "$line" > "@PROMPT@"
+            printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+        "#
+        .replace("@PROMPT@", &prompt_path.display().to_string());
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let tx = crate::provider::spawn(1, acp_spec(dir.path(), &script, Some("old")), out);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use crate::event::{AgentEvent, Cmd};
+            match agent_event(&mut events).await {
+                AgentEvent::Approval(req) => {
+                    tx.send(Cmd::Prompt { text: "continue".into(), images: Vec::new() }).unwrap();
+                    tx.send(Cmd::Answer { token: req.token, value: json!("ok") }).unwrap();
+                }
+                ev => panic!("expected a request while resume was pending, got {ev:?}"),
+            }
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::Notice(_)));
+            match agent_event(&mut events).await {
+                AgentEvent::Ready { session, .. } if session == "new" => {}
+                ev => panic!("expected Ready new, got {ev:?}"),
+            }
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::ApprovalGone));
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::TurnDone { .. }));
+            assert_eq!(prompt_line(&prompt_path), ("new".into(), with_standing("continue")));
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_resume_sends_the_room_transcript_with_the_standing_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_path = dir.path().join("prompt");
+        let script = r#"
+            IFS= read -r line
+            case "$line" in *'"method":"initialize"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/resume"'*'"sessionId":"old"'*) ;; *) exit 2 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{}}'
+            IFS= read -r line
+            case "$line" in *'"id":99'*) ;; *) exit 3 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"session unavailable"}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/new"'*) ;; *) exit 4 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"new"}}'
+            IFS= read -r line
+            printf '%s\n' "$line" > "@PROMPT@"
+            printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+        "#
+        .replace("@PROMPT@", &prompt_path.display().to_string());
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut spec = acp_spec(dir.path(), &script, Some("old"));
+        spec.recover = Some("ROOM TRANSCRIPT".into());
+        let tx = crate::provider::spawn(1, spec, out);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use crate::event::{AgentEvent, Cmd};
+            match agent_event(&mut events).await {
+                AgentEvent::Approval(req) => {
+                    tx.send(Cmd::Prompt { text: "continue".into(), images: Vec::new() }).unwrap();
+                    tx.send(Cmd::Answer { token: req.token, value: json!("ok") }).unwrap();
+                }
+                ev => panic!("expected a request while resume was pending, got {ev:?}"),
+            }
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::Notice(_)));
+            match agent_event(&mut events).await {
+                AgentEvent::Ready { session, .. } if session == "new" => {}
+                ev => panic!("expected Ready new, got {ev:?}"),
+            }
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::ApprovalGone));
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::TurnDone { .. }));
+            let (sid, text) = prompt_line(&prompt_path);
+            assert_eq!(sid, "new");
+            assert_eq!(
+                text,
+                "STANDING\n\nThe previous session could not be resumed. Continue from this transcript.\nROOM TRANSCRIPT\n\n---\n\ncontinue"
+            );
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_resume_prepends_standing_prompt_once_and_a_steer_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let steer_path = dir.path().join("steer");
+        let first_path = dir.path().join("first");
+        let second_path = dir.path().join("second");
+        let script = r#"
+            IFS= read -r line
+            case "$line" in *'"method":"initialize"'*) ;; *) exit 1 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"agentCapabilities":{}}}'
+            IFS= read -r line
+            case "$line" in *'"method":"session/new"'*) ;; *) exit 2 ;; esac
+            printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"fresh"}}'
+            IFS= read -r line
+            printf '%s\n' "$line" > "@STEER@"
+            IFS= read -r line
+            printf '%s\n' "$line" > "@FIRST@"
+            printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+            printf '%s\n' '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}'
+            IFS= read -r line
+            printf '%s\n' "$line" > "@SECOND@"
+            printf '%s\n' '{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}'
+        "#
+        .replace("@STEER@", &steer_path.display().to_string())
+        .replace("@FIRST@", &first_path.display().to_string())
+        .replace("@SECOND@", &second_path.display().to_string());
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let tx = crate::provider::spawn(1, acp_spec(dir.path(), &script, Some("old")), out);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use crate::event::{AgentEvent, Cmd};
+            match agent_event(&mut events).await {
+                AgentEvent::Ready { session, .. } if session == "fresh" => {}
+                ev => panic!("expected Ready fresh, got {ev:?}"),
+            }
+            tx.send(Cmd::Steer { text: "nudge".into(), images: Vec::new() }).unwrap();
+            tx.send(Cmd::Prompt { text: "hello".into(), images: Vec::new() }).unwrap();
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::ApprovalGone));
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::TurnDone { .. }));
+            tx.send(Cmd::Prompt { text: "again".into(), images: Vec::new() }).unwrap();
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::ApprovalGone));
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::TurnDone { .. }));
+            assert_eq!(prompt_line(&steer_path), ("fresh".into(), "nudge".into()));
+            assert_eq!(prompt_line(&first_path), ("fresh".into(), with_standing("hello")));
+            assert_eq!(prompt_line(&second_path), ("fresh".into(), "again".into()));
         }).await.unwrap();
     }
 

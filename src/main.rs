@@ -7,6 +7,7 @@
 mod app;
 mod attachment;
 mod connect;
+mod csv;
 mod doc;
 mod docpdf;
 mod docfmt;
@@ -22,6 +23,7 @@ mod pix;
 mod scene;
 mod event;
 mod explorer;
+mod file_transfer;
 mod git;
 mod harness;
 mod headless;
@@ -315,6 +317,9 @@ async fn run() -> anyhow::Result<()> {
             let remind_due = tokio::time::sleep(Duration::from_secs(remind_at.map(|t| (t - todo::now()).clamp(0, 86400) as u64).unwrap_or(3600)) + Duration::from_millis(200));
             let weather_in = app.weather_refresh_in();
             let weather_due = tokio::time::sleep(weather_in.unwrap_or_default());
+            // Idle panes do not animate, so the dirty flag has its own timer.
+            let dirty_in = app.dirty_poll_in();
+            let dirty_due = tokio::time::sleep(dirty_in.unwrap_or(Duration::from_secs(3600)));
             tokio::select! {
                 ev = events.next() => match ev {
                     Some(Ok(ev)) => {
@@ -343,6 +348,7 @@ async fn run() -> anyhow::Result<()> {
                 _ = glide.tick(), if app.motion() => app.on_tick(),
                 _ = art.tick(), if app.art_moving() && !app.motion() => app.dirty = true,
                 _ = tick.tick(), if app.animating() && !app.motion() => app.on_tick(),
+                _ = dirty_due, if dirty_in.is_some() => app.poll_dirty(),
                 _ = frame_due, if app.dirty => {}
                 _ = reap_due, if reap_in.is_some() => {}
                 _ = weather_due, if weather_in.is_some() => {
@@ -366,6 +372,7 @@ async fn run() -> anyhow::Result<()> {
 
     if !exit_after_first {
         app.save_all();
+        app.finish_pending_worktrees().await;
     }
     if enhanced {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);

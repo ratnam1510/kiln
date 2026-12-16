@@ -408,24 +408,21 @@ pub fn remove_memory_at(data_dir: &Path, scope: &Scope, key: &str) -> anyhow::Re
 }
 
 /// Compact `key: text` lines, at most [`MAX_PROMPT_BYTES`].
+/// Over the cap, keeps the newest lines that fit, in file order.
 pub fn format_for_prompt(entries: &[MemoryEntry]) -> String {
-    let mut out = String::new();
     let ell = '…'.len_utf8();
-    for entry in entries {
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for entry in entries.iter().rev() {
         let line = compact_line(&entry.key, &entry.text);
-        let sep = usize::from(!out.is_empty());
-        if out.len() + sep + line.len() <= MAX_PROMPT_BYTES {
-            if sep == 1 {
-                out.push('\n');
-            }
-            out.push_str(&line);
+        let sep = usize::from(!kept.is_empty());
+        if used + sep + line.len() <= MAX_PROMPT_BYTES {
+            used += sep + line.len();
+            kept.push(line);
             continue;
         }
-        let budget = MAX_PROMPT_BYTES.saturating_sub(out.len() + sep + ell);
+        let budget = MAX_PROMPT_BYTES.saturating_sub(used + sep + ell);
         if budget > 0 {
-            if sep == 1 {
-                out.push('\n');
-            }
             let mut piece = String::new();
             for ch in line.chars() {
                 if piece.len() + ch.len_utf8() > budget {
@@ -433,15 +430,15 @@ pub fn format_for_prompt(entries: &[MemoryEntry]) -> String {
                 }
                 piece.push(ch);
             }
-            out.push_str(&piece);
-            out.push('…');
-        } else if !out.is_empty() && out.len() + 1 + ell <= MAX_PROMPT_BYTES {
-            out.push('\n');
-            out.push('…');
+            piece.push('…');
+            kept.push(piece);
+        } else if !kept.is_empty() && used + 1 + ell <= MAX_PROMPT_BYTES {
+            kept.push("…".into());
         }
         break;
     }
-    out
+    kept.reverse();
+    kept.join("\n")
 }
 
 fn compact_line(key: &str, text: &str) -> String {
@@ -1249,6 +1246,24 @@ mod tests {
         assert!(rendered.contains('\u{2026}'));
         assert!(rendered.lines().count() < 200);
         assert!(format_for_prompt(&[]).is_empty());
+    }
+
+    #[test]
+    fn prompt_summary_keeps_newest_entries_when_older_lines_fill_the_cap() {
+        // compact_line already cuts each line to 240 bytes, so the oldest lines
+        // alone fill MAX_PROMPT_BYTES and a head-first walk never reaches the newest key.
+        let text = "x".repeat(400);
+        let mut entries: Vec<_> = (0..15)
+            .map(|i| MemoryEntry { key: format!("old{i:02}"), text: text.clone() })
+            .collect();
+        entries.push(MemoryEntry { key: "newest".into(), text: text });
+        let rendered = format_for_prompt(&entries);
+        assert!(rendered.len() <= MAX_PROMPT_BYTES, "{}", rendered.len());
+        assert!(rendered.contains("newest:"), "{rendered}");
+        assert!(!rendered.contains("old00:"), "{rendered}");
+        let older = rendered.find("old14:").expect("entry before newest still fits");
+        let newer = rendered.find("newest:").unwrap();
+        assert!(older < newer, "kept entries stay in file order");
     }
 
     #[test]

@@ -118,18 +118,18 @@ struct Preset {
 }
 
 const PRESETS: [Preset; 12] = [
-    Preset { name: "dusk", desc: "violet twilight and peach cloud rims", sky: [0x2A2656, 0x6858A6, 0xE69A7C, 0x463A74, 0xFFCB8C, 0xF2837A], sun_x: 0.52, cover: 0.62, stars: false, mood: Mood::Dusk },
-    Preset { name: "dawn", desc: "soft blue morning and rose mist", sky: [0x1C2A58, 0x5876B4, 0xF0B9A2, 0x4F5A8C, 0xFFE4C4, 0xF6A4B2], sun_x: 0.30, cover: 0.55, stars: false, mood: Mood::Dawn },
-    Preset { name: "ember", desc: "warm copper and glowing kiln embers", sky: [0x24162A, 0x642A46, 0xEE7438, 0x441E34, 0xFFB45E, 0xFF6848], sun_x: 0.68, cover: 0.64, stars: false, mood: Mood::Ember },
-    Preset { name: "storm", desc: "slate thunderheads, lightning and rain", sky: [0x141A28, 0x323E58, 0x8A90A8, 0x283044, 0xC6CEE2, 0x98A6C6], sun_x: 0.42, cover: 0.78, stars: false, mood: Mood::Storm },
-    Preset { name: "night", desc: "deep indigo sky, crescent moon and stars", sky: [0x0A0E1E, 0x18224A, 0x3C3C6C, 0x1A2042, 0x8A96C8, 0x6C7AB2], sun_x: 0.74, cover: 0.46, stars: true, mood: Mood::Night },
-    Preset { name: "aurora", desc: "polar night with swaying northern lights", sky: [0x07131E, 0x0E3A4A, 0x3CE6B0, 0x13263E, 0x56F2BE, 0x8A78FF], sun_x: 0.48, cover: 0.44, stars: true, mood: Mood::Aurora },
-    Preset { name: "peaks", desc: "crisp alpine twilight over layered ridges", sky: [0x182442, 0x3A5886, 0xC9D8EE, 0x283B5E, 0xE6EEF8, 0x9EBEE8], sun_x: 0.36, cover: 0.52, stars: false, mood: Mood::Landscape(Terrain::Peaks) },
-    Preset { name: "dunes", desc: "apricot desert sunset over rolling dunes", sky: [0x2C1820, 0x7A3C38, 0xF0A862, 0x4A2628, 0xFFD08C, 0xF48A5A], sun_x: 0.62, cover: 0.38, stars: false, mood: Mood::Landscape(Terrain::Dunes) },
-    Preset { name: "sea", desc: "coastal cobalt sky and sunlit rolling surf", sky: [0x0B1F3A, 0x18527C, 0x6ECED8, 0x14385A, 0xA8EEEC, 0x74C8EA], sun_x: 0.28, cover: 0.48, stars: false, mood: Mood::Landscape(Terrain::Sea) },
-    Preset { name: "beach", desc: "turquoise shallows and a curling tide line", sky: [0x224779, 0x4C91B2, 0xFFC998, 0x305879, 0xFFF3DC, 0xFFD2AD], sun_x: 0.28, cover: 0.34, stars: false, mood: Mood::Landscape(Terrain::Beach) },
-    Preset { name: "jungle", desc: "layered emerald canopy and towering palms", sky: [0x214A67, 0x4B8792, 0xB9DD98, 0x284E55, 0xE5F3B7, 0xFFD89C], sun_x: 0.32, cover: 0.42, stars: false, mood: Mood::Landscape(Terrain::Jungle) },
-    Preset { name: "city", desc: "stepped rooftops and windows that glow at night", sky: [0x282447, 0x594870, 0xED9D91, 0x3C365A, 0xFFCB9C, 0xFFC0AE], sun_x: 0.67, cover: 0.44, stars: false, mood: Mood::Landscape(Terrain::City) },
+    Preset { name: "dusk", desc: "violet field, peach only at the cloud rim", sky: [0x2C2458, 0x5A487E, 0xC47862, 0x3A305C, 0xF0C49A, 0xE07A68], sun_x: 0.38, cover: 0.42, stars: false, mood: Mood::Dusk },
+    Preset { name: "dawn", desc: "blue-gray morning and a thin warm line", sky: [0x101828, 0x2C4E78, 0xA8C0D0, 0x243E5C, 0xE8D4C0, 0xE8A888], sun_x: 0.22, cover: 0.16, stars: false, mood: Mood::Dawn },
+    Preset { name: "ember", desc: "warm copper and glowing kiln embers", sky: [0x24162A, 0x642A46, 0xEE7438, 0x441E34, 0xFFB45E, 0xFF6848], sun_x: 0.70, cover: 0.48, stars: false, mood: Mood::Ember },
+    Preset { name: "storm", desc: "a low slate ceiling, lightning and rain", sky: [0x0C1018, 0x1C2636, 0x4A566C, 0x141A26, 0x9AA6BA, 0xC8D2E2], sun_x: 0.38, cover: 0.90, stars: false, mood: Mood::Storm },
+    Preset { name: "night", desc: "a dark field, a crescent, and a few stars", sky: [0x070A14, 0x10182E, 0x1A2744, 0x101628, 0xC4D0EA, 0x7E90B8], sun_x: 0.78, cover: 0.20, stars: true, mood: Mood::Night },
+    Preset { name: "aurora", desc: "dark polar sky, curtains hanging in it", sky: [0x060E16, 0x0C1A28, 0x122030, 0x0C1824, 0xC9D6C4, 0x6FD4B4], sun_x: 0.30, cover: 0.14, stars: true, mood: Mood::Aurora },
+    Preset { name: "peaks", desc: "cold empty sky over a hard ridge", sky: [0x121C30, 0x2A4468, 0x8AA4C4, 0x1E334C, 0xE4EEF6, 0xB7C8DC], sun_x: 0.24, cover: 0.18, stars: false, mood: Mood::Landscape(Terrain::Peaks) },
+    Preset { name: "dunes", desc: "dust-colored sky, one hot edge on the sand", sky: [0x161820, 0x3A342C, 0x6E5848, 0x2A241E, 0xE4C49A, 0xE09058], sun_x: 0.66, cover: 0.12, stars: false, mood: Mood::Landscape(Terrain::Dunes) },
+    Preset { name: "sea", desc: "deep water-blue and a small glint", sky: [0x071422, 0x0E3A58, 0x1E7490, 0x0C3048, 0xC8E8E4, 0x5EB8C8], sun_x: 0.18, cover: 0.24, stars: false, mood: Mood::Landscape(Terrain::Sea) },
+    Preset { name: "beach", desc: "blue sky, the warmth kept for the sand", sky: [0x143050, 0x2A6490, 0x6AA4B4, 0x1E4C6C, 0xF3E0C8, 0xE8C4A0], sun_x: 0.30, cover: 0.14, stars: false, mood: Mood::Landscape(Terrain::Beach) },
+    Preset { name: "jungle", desc: "a dull gap of sky above the canopy", sky: [0x142830, 0x245058, 0x5E7868, 0x1C3C40, 0xD8E4C0, 0xE8C898], sun_x: 0.34, cover: 0.28, stars: false, mood: Mood::Landscape(Terrain::Jungle) },
+    Preset { name: "city", desc: "blue-black sky, the windows are the lamps", sky: [0x101218, 0x1A2030, 0x2E2A28, 0x161A24, 0xC4CCD8, 0xE4C49A], sun_x: 0.62, cover: 0.16, stars: false, mood: Mood::Landscape(Terrain::City) },
 ];
 
 pub fn is_landscape(v: u8) -> bool {
@@ -184,6 +184,23 @@ fn lerp_pal(a: [Rgb; 6], b: [Rgb; 6], t: f32) -> [Rgb; 6] {
 
 fn hex_pal(h: [u32; 6]) -> [Rgb; 6] {
     h.map(pix::rgb)
+}
+
+/// Where the small light sits, as a fraction of the horizon. Low is near the land.
+fn preset_sun_y(mood: Mood) -> f32 {
+    match mood {
+        Mood::Dawn => 0.82,
+        Mood::Dusk => 0.74,
+        Mood::Ember => 0.68,
+        Mood::Storm => 0.40,
+        Mood::Night | Mood::Aurora => 0.36,
+        Mood::Landscape(Terrain::Peaks) => 0.44,
+        Mood::Landscape(Terrain::Dunes) => 0.70,
+        Mood::Landscape(Terrain::Sea) => 0.40,
+        Mood::Landscape(Terrain::Beach) => 0.48,
+        Mood::Landscape(Terrain::Jungle) => 0.32,
+        Mood::Landscape(Terrain::City) => 0.50,
+    }
 }
 
 fn weather_palette(w: Weather) -> ([Rgb; 6], f32, (f32, f32), bool) {
@@ -338,12 +355,12 @@ impl Scene {
         let (mut sky, cover, sun_norm, stars) = if let Some(wx) = look.weather {
             weather_palette(wx)
         } else {
-            (pr.sky.map(pix::rgb), pr.cover, (pr.sun_x, 0.98), pr.stars)
+            (pr.sky.map(pix::rgb), pr.cover, (pr.sun_x, preset_sun_y(pr.mood)), pr.stars)
         };
         if !night {
-            // By day the same sky, lifted and softened.
+            // Day lifts the same hour a little. A hard wash toward white flattens it.
             for c in &mut sky {
-                *c = lerp(*c, [1.0, 1.0, 1.0], 0.5);
+                *c = lerp(*c, [1.0, 1.0, 1.0], 0.28);
             }
         }
         let hz = h * horizon;
@@ -378,21 +395,25 @@ impl Scene {
     fn sky_at(&self, y: f32) -> Rgb {
         let v = (y / self.horizon.max(1.0)).clamp(0.0, 1.3);
         let [top, mid, low, ..] = self.sky;
-        if v < 0.55 {
-            lerp(top, mid, ease(v / 0.55))
+        // Most of the field is one colour. The hour is a band near the land.
+        if v < 0.72 {
+            lerp(top, mid, ease((v / 0.72).powf(1.35)))
         } else {
-            lerp(mid, low, ease(((v - 0.55) / 0.45).min(1.0)))
+            lerp(mid, low, ease(((v - 0.72) / 0.28).min(1.0)))
         }
     }
 
     /// Cloud density of one layer at a pixel, 0..1.
     fn density(&self, l: &Layer, x: f32, y: f32) -> f32 {
         let v = y / self.h;
-        // Clouds thin out at the band's edges and frame the middle of the sky:
-        // denser toward the sides, a clearing over the centre.
         let band = ease(((v - l.band.0) / 0.25).min(1.0)) * ease(((l.band.1 - v) / 0.3).min(1.0));
-        let u = x / self.w - 0.5;
-        let frame = 0.72 + 0.55 * (u.abs() * 2.0).min(1.0).powf(1.4) - 0.25 * (-((v - 0.42) / 0.16).powi(2)).exp() * (1.0 - u.abs() * 2.0).max(0.0);
+        // A clear column at the light, cloud mass on the far side. Not a hole in the middle.
+        let sun_u = (self.sun.0 / self.w.max(1.0)).clamp(0.0, 1.0);
+        let away = (x / self.w.max(1.0) - sun_u).abs();
+        let lane = (-((x / self.w.max(1.0) - sun_u) / 0.16).powi(2)).exp();
+        // A full ceiling (a storm) stays shut. A clearer hour keeps a lane at the light.
+        let open = if self.cover > 0.75 { 0.08 } else { 0.55 };
+        let frame = ((0.55 + 0.95 * away) * (1.0 - open * lane)).clamp(0.2, 1.4);
         let t = 1.0 - self.cover;
         // billow() stays below 1, so where the envelope alone can't clear the cover
         // threshold there is no cloud: skip the noise (most of the clear sky).
@@ -407,20 +428,33 @@ impl Scene {
     fn pixel(&self, x: f32, y: f32) -> (Rgb, bool) {
         let [_, _, low, shadow, lit, rim] = self.sky;
         let mut col = self.sky_at(y);
-        // The sun: a soft disc of glow under the clouds.
+        // A short falloff. The light itself is a few cells, not a wash across the field.
         let (dx, dy) = ((x - self.sun.0) / self.w, (y - self.sun.1) / self.h);
         let d2 = dx * dx * 3.0 + dy * dy * 9.0;
-        let glow = (-d2 * 9.0).exp() * (0.55 + 0.45 * self.warm) + (-d2 * 1.6).exp() * 0.25;
+        let glow = (-d2 * 16.0).exp() * (0.32 + 0.22 * self.warm) + (-d2 * 3.2).exp() * 0.10;
         let glow_k = if let Some(wx) = self.weather {
             let sun_vis = (1.0 - wx.cloud_cover * 0.65) * (1.0 - wx.fog * 0.65);
             let day_k = ((wx.day_frac + 0.35) / 0.7).clamp(0.0, 1.0);
             (0.18 + 0.48 * day_k) * sun_vis
-        } else if matches!(self.mood, Mood::Night | Mood::Aurora) {
-            0.18
+        } else if matches!(self.mood, Mood::Night | Mood::Aurora | Mood::Storm | Mood::Landscape(Terrain::City)) {
+            0.12
         } else {
-            0.60
+            0.34
         };
         col = lerp(col, lerp(low, rim, 0.4), glow.min(1.0) * glow_k);
+        if self.weather.is_none() && !matches!(self.mood, Mood::Night | Mood::Aurora | Mood::Storm | Mood::Landscape(Terrain::City)) {
+            let sr = (self.h * 0.036).max(2.2);
+            let dist = ((x - self.sun.0).powi(2) + ((y - self.sun.1) * 0.92).powi(2)).sqrt();
+            if dist < sr * 2.2 {
+                let corona = (-((dist / sr) * 0.62).powi(2)).exp() * 0.36;
+                col = lerp(col, rim, corona);
+                if dist < sr * 0.72 {
+                    let edge = ((sr * 0.72 - dist) / 1.05).clamp(0.0, 1.0);
+                    let core = lerp(rim, [1.0, 0.97, 0.90], 0.8);
+                    col = lerp(col, core, ease(edge) * 0.92);
+                }
+            }
+        }
         if let Some(wx) = self.weather {
             if wx.day_frac > -0.04 && wx.cloud_cover < 0.74 && wx.fog < 0.65 && !wx.storm {
                 let vis = ((wx.day_frac + 0.04) / 0.25).clamp(0.0, 1.0) * (1.0 - wx.cloud_cover / 0.74) * (1.0 - wx.fog / 0.65);
@@ -459,19 +493,15 @@ impl Scene {
                 };
                 if aurora_vis > 0.0 {
                     let v = y / self.h;
-                    let band = (-((v - 0.31) / 0.22).powi(2)).exp();
                     let u = x / self.w.max(1.0);
-                    let wave = (u * 7.5 + self.drift * 0.45 + v * 3.2).sin() * 0.5 + 0.5;
-                    let wave2 = (u * 12.0 - self.drift * 0.30 + 1.4).sin() * 0.5 + 0.5;
-                    let curtain = (pix::noise(x / (self.w * 0.16).max(1.0) + self.drift * 0.14, v * 2.1, self.seed + 71) * 1.2 - 0.32).clamp(0.0, 1.0);
-                    let veil = band * curtain * (0.30 + 0.45 * wave + 0.25 * wave2);
-                    let aurora_pal = if self.weather.is_some() {
-                        (pix::rgb(0x3CE6B0), pix::rgb(0x8A78FF))
-                    } else {
-                        (low, rim)
-                    };
-                    let ribbon = lerp(aurora_pal.0, aurora_pal.1, wave * 0.65 + wave2 * 0.35);
-                    col = lerp(col, ribbon, (veil * 0.82 * aurora_vis).clamp(0.0, 0.82));
+                    let n = pix::noise(u * 16.0 + self.drift * 0.05, 0.4, self.seed + 71);
+                    let column = ((n - 0.62) / 0.2).clamp(0.0, 1.0);
+                    let top = 0.05 + (1.0 - n) * 0.14;
+                    let hang = ease((v - top) / 0.07) * (1.0 - ease(((v - 0.42) / 0.2).clamp(0.0, 1.0)));
+                    let veil = column * hang;
+                    let fold = (u * 14.0 + self.drift * 0.12).sin() * 0.5 + 0.5;
+                    let ribbon = lerp(pix::rgb(0x2EE6A8), pix::rgb(0x7A6CFF), fold);
+                    col = lerp(col, ribbon, (veil * 0.92 * aurora_vis).min(0.9));
                 }
             }
             Mood::Night if self.weather.is_none() => {
@@ -488,8 +518,10 @@ impl Scene {
                 }
             }
             Mood::Dawn => {
-                let mist = (-((y - self.horizon) / (self.h * 0.14).max(1.0)).powi(2)).exp();
-                col = lerp(col, lit, mist * if self.weather.is_some() { 0.24 } else { 0.32 });
+                let band = (self.h * 0.045).max(1.0);
+                let mist = (-((y - self.horizon) / band).powi(2)).exp();
+                let k = if self.weather.is_some() { 0.16 } else { 0.62 };
+                col = lerp(col, rim, mist * k);
             }
             Mood::Ember => {
                 let hearth = (-((y - self.horizon * 1.05) / (self.h * 0.18).max(1.0)).powi(2)).exp();
@@ -618,7 +650,7 @@ impl Scene {
                 let d = v - tide;
                 let foam = ease(1.0 - d.abs() * 48.0) * (0.68 + 0.32 * crest);
                 let surf = if d > 0.0 {
-                    lerp(self.terrain_color(0x997960), self.terrain_color(0xE5B680), ease(d * 15.0))
+                    lerp(self.terrain_color(0xC48A58), self.terrain_color(0xE8C49A), ease(d * 15.0))
                 } else {
                     lerp(water, self.terrain_color(0x47BAAD), ease(1.0 + d * 9.0) * 0.86)
                 };
@@ -1181,4 +1213,5 @@ mod tests {
         }
         assert!(lit_count > 50, "expected lit city windows, saw {lit_count}");
     }
+
 }

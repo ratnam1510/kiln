@@ -68,6 +68,22 @@ Everything is clickable too. Right-click a room to fork, archive or delete it.
 
 ## More
 
-The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, full access, Python mode, orchestrator mode, standing agents, loops, compare, commands, and how the renderer stays smooth.
+The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, full access, Python mode, orchestrator mode, standing agents, loops, commands, and how the renderer stays smooth.
+
+## Changelog
+
+Newest first. The full notes are in [CHANGELOG.md](CHANGELOG.md), and each install is on the [releases](https://github.com/ratnam1510/kiln/releases) page.
+
+**[0.1.5](https://github.com/ratnam1510/kiln/releases/tag/v0.1.5)** · Dedicated worktrees by default with process-aware teardown and restore, dead-session transcript recovery, independent side-chat management, slab-safe selection copy, unified model/new-chat picker, and right-panel file previews (video, CSV editor, zoomed PDFs, Office/HTML docs, context menu, and file copy/paste).
+
+**[0.1.4](https://github.com/ratnam1510/kiln/releases/tag/v0.1.4)** · Steer into a turn that is already running, for every agent. A command that fails and then passes is kept, and the next turn is told. Workspace tabs, Git Graph, a landscape for each room, and research rooms.
+
+**[0.1.3](https://github.com/ratnam1510/kiln/releases/tag/v0.1.3)** · Workspace panels, image paste, and a kiln kernel. The harness learns from work the room already did. Chrome, computer use, and video sit in the room.
+
+**[0.1.2](https://github.com/ratnam1510/kiln/releases/tag/v0.1.2)** · Spend prices each request at the published list rate. A side chat keeps the name it was given. Every provider has an effort level.
+
+**[0.1.1](https://github.com/ratnam1510/kiln/releases/tag/v0.1.1)** · Animated landscapes, and kiln can update itself. Conversation folders, including chats already in the project. The sidebar remembers when you last wrote.
+
+**[0.1.0](https://github.com/ratnam1510/kiln/releases/tag/v0.1.0)** · The first release you install with Homebrew.
 
 <sub>[MIT](LICENSE). PDFs are read with [PDFium](https://pdfium.googlesource.com/pdfium/) (BSD/Apache, fetched once on first use) and page-layout code adapted from [leaf](https://github.com/DeepanshuMishraa/leaf) (MIT, © Deepanshu Mishra).</sub>

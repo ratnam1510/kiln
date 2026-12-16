@@ -1076,6 +1076,32 @@ impl HeadlessContext {
     }
 }
 
+/// Keep the end of `s`. A long room's latest messages are the ones a failed
+/// resume still needs.
+fn clip_tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = s.len() - max;
+    while cut < s.len() && !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!("\u{2026}{}", &s[cut..])
+}
+
+/// Room text for a resume that fails. No session means there is nothing to resume.
+fn session_recover(session: Option<&str>, title: &str, kind: &str, blocks: &[Block]) -> Option<String> {
+    if !session.is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    Some(clip_tail(&crate::import::markdown(title, kind, blocks), 12_000))
+}
+
+fn turn_lost_session(error: Option<&str>, exited: Option<&str>) -> bool {
+    error.is_some_and(crate::app::session_gone)
+        || exited.is_some_and(|w| w != "stopped" && crate::app::session_gone(w))
+}
+
 fn build_spec(
     kind: Kind,
     cwd: PathBuf,
@@ -1085,6 +1111,7 @@ fn build_spec(
     room_id: ThreadId,
     meta: Option<&ThreadMeta>,
     handoff: Option<String>,
+    recover: Option<String>,
     store: Option<&Store>,
 ) -> Spec {
     let python = meta.is_some_and(|m| m.python);
@@ -1148,6 +1175,7 @@ fn build_spec(
         native,
         research: false,
         discover: false,
+        recover,
     }
 }
 
@@ -1532,6 +1560,7 @@ async fn run_prompt(
         room_id,
         None,
         None,
+        None,
         store.as_ref(),
     );
     let (data_dir, user_kiln) = kiln_dirs();
@@ -1591,6 +1620,7 @@ async fn run_goal(
         opts.auto,
         sock_path.as_deref(),
         room_id,
+        None,
         None,
         None,
         store.as_ref(),
@@ -1804,6 +1834,7 @@ async fn run_standing(opts: &RunOpts, target: StandingTarget, mut store: Store) 
             meta.id,
             Some(&meta),
             handoff,
+            session_recover(meta.session.as_deref(), &meta.title, meta.kind.name(), &blocks),
             Some(&store),
         );
         let (data_dir, user_kiln) = kiln_dirs();
@@ -1844,6 +1875,11 @@ async fn run_standing(opts: &RunOpts, target: StandingTarget, mut store: Store) 
                     meta.tokens = meta.tokens.max(tok);
                 }
                 blocks.extend(turn.blocks);
+                if turn_lost_session(turn.error.as_deref(), turn.exited.as_deref()) {
+                    meta.session = None;
+                    let text = clip_tail(&crate::import::markdown(&meta.title, meta.kind.name(), &blocks), 24_000);
+                    let _ = store.save_handoff(meta.id, &text);
+                }
 
                 let posted = ctx.posted_card
                     || ctx.cards.iter().any(|c| {
@@ -1908,6 +1944,43 @@ mod tests {
 
     fn sv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn session_recover_is_the_room_tail_only_when_a_session_exists() {
+        assert!(session_recover(None, "t", "claude", &[]).is_none());
+        assert!(session_recover(Some(""), "t", "claude", &[]).is_none());
+        let blocks = vec![
+            Block::User("hello".into()),
+            Block::Tool {
+                id: "1".into(),
+                title: "bash".into(),
+                detail: "echo".into(),
+                state: ToolState::Ok,
+                output: "from the tool".into(),
+            },
+        ];
+        let text = session_recover(Some("abc"), "Room", "claude", &blocks).unwrap();
+        assert!(text.contains("hello"), "{text}");
+        assert!(text.contains("from the tool"), "{text}");
+        let blocks = vec![Block::User("z".repeat(13_000))];
+        let text = session_recover(Some("abc"), "Room", "claude", &blocks).unwrap();
+        assert!(text.starts_with('\u{2026}'), "{text}");
+        assert!(text.len() <= 12_003, "{}", text.len());
+        assert!(text.contains('z'));
+    }
+
+    #[test]
+    fn standing_drops_a_session_only_when_resume_target_is_gone() {
+        assert!(turn_lost_session(Some("No conversation found with session ID abc"), None));
+        assert!(!turn_lost_session(Some("not signed in"), None));
+        assert!(!turn_lost_session(Some("thread not found"), None));
+        assert!(!turn_lost_session(Some("could not resume the download"), None));
+        assert!(!turn_lost_session(None, Some("stopped")));
+        assert!(turn_lost_session(
+            None,
+            Some("exited (exit status: 1): No conversation found with session ID abc"),
+        ));
     }
 
     #[test]

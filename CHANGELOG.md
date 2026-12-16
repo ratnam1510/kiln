@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.5
+
+- `/new`, side chats, `/fork`, and delegated helpers each start in their own `kiln/t{id}` worktree (including rooms opened from the `/new` model picker). `/new shared` and `/side shared` (or `here`) keep the open checkout. Pane headers show `⑂ branch · dirty` and refresh every few seconds even when idle.
+- Closing or archiving a room waits for its agent, Python kernel, and `bash` processes to exit before removing clean worktrees and deleting merged branches (`git branch -d`). Dirty trees and unmerged branches are kept. Restoring an archived room reattaches its checkouts (including side chats) and coordinates with any in-flight removal so a quick restore never loses its directory.
+- When a provider session is gone, kiln drops the dead id and starts a new session carrying the room transcript (for interactive rooms, ACP, Codex, and headless standing runs). Successful ACP resumes no longer repeat the standing prompt.
+- Transcripts, `/handoff`, model-switch context, and Markdown/JSON exports keep tool output (clipped at 2000 characters). Prompt memory keeps the newest entries that fit in 2048 bytes. `pending_note` and `from_side` survive restarts (SQLite schema v15).
+- Right-clicking a side-chat tab archives or deletes only that side chat. Side chats start with the room's last question and answer and report back when they finish.
+- Drag-selecting across a message's `▄`/`▀` slab caps keeps only the dragged columns and omits the bar characters when copying.
+- The Files tab and right-hand file panel add high-res terminal video playback (with `/video` picker popup), clickable chat file links, an inline CSV table editor with `Cmd+C` cell and drag-selection copy, multi-page PDF previews with zoom, pan, and smooth scroll, and rich previews for DOCX, PPTX, XLSX, EPUB, HTML, and fitted images.
+- Right-clicking files or folders opens a context menu (`Reveal in Finder` / Explorer / folder, open in side panel or full screen, open externally, copy path, and safe copy/paste into folders). Open file tabs stay attached to each chat.
+- Model selection and `+ New chat` share a unified picker with a provider rail, keyboard and mouse navigation, and pending effort choices that apply cleanly on confirm.
+- The twelve sky presets use distinct hour palettes, tighter horizon bands, and sharper aurora curtains.
+
 ## 0.1.4
 
 - Ctrl-enter, and the steer button, deliver what you typed into the turn that is already running. This works for Claude, Codex, and every ACP agent (agy, opencode, and the rest). Enter still queues. Alt-enter and shift-enter still insert a newline.
@@ -26,3 +39,30 @@
 - Chat renders Markdown tables.
 - The README logo animates, in light and dark.
 - Cityscape buildings and windows stay aligned as the view moves.
+
+## 0.1.3
+
+- Workspace panels sit beside the chat: files, a live diff, and the room's own tools.
+- Paste an image, or drop a file, and it attaches to the message.
+- Weather follows a city you name.
+- The harness learns from work the room already did.
+- `/octopus` is the kiln kernel. It admits tool calls for that room.
+- Chrome, computer use, and video are in the room.
+
+## 0.1.2
+
+- Spend prices each request at the published list rate, the way that request was billed.
+- A side chat keeps the name an agent chooses.
+- Every provider has an effort level.
+
+## 0.1.1
+
+- Landscapes animate, and kiln can update itself from inside the app.
+- Chats can live in folders, including chats already in the project.
+- The sidebar remembers when you last wrote, and that order survives a restart.
+- An empty room you never used closes when you switch, close, start another, or quit.
+- ACP agents have thinking levels. Opening the model list does not raise a login window. A new room can pick its model from the chip.
+
+## 0.1.0
+
+- The first release you install with Homebrew.

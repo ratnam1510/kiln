@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
 use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Window};
 
-pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+pub async fn run(spec: Spec, rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -119,6 +119,12 @@ pub async fn run(spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> a
         cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
     }
     let mut p = Proc::start(cmd)?;
+    let res = run_proc(&mut p, rx, emit).await;
+    p.shutdown().await;
+    res
+}
+
+async fn run_proc(p: &mut Proc, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     p.send(&json!({"type":"control_request","request_id":"kiln-init","request":{"subtype":"initialize"}}))
         .await?;
 

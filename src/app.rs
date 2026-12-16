@@ -56,8 +56,33 @@ pub enum Hit {
     FileEntry(PathBuf),
     FileRefresh,
     FileClosePreview,
+    FileCopyContents(PathBuf),
+    FileOptions(PathBuf),
     FilePdfPage(isize),
+    FilePdfZoom(i8),
+    FileDocPage(isize),
     FilePdfInstall,
+    FileVideoToggle,
+    FileVideoLoop,
+    FileVideoSeek { x: u16, w: u16, duration: f64 },
+    ChatLink { room: usize, block: usize, line: usize, width: u16, col: u16 },
+    ChatFile { room: usize, text: String },
+    FileSideOpen(PathBuf),
+    FileSideOpenFull(PathBuf),
+    FileSideToggleRaw,
+    FileSideToggleWrap,
+    FileSideToggleFull,
+    FileSideClose,
+    FileSideEdit,
+    FileSideSave,
+    FileSideCancelEdit,
+    FileSideAddRow,
+    FileSideDelRow,
+    FileSideExternal,
+    FileSideCsvCell { row: usize, col: usize },
+    FileSideTextClick { row: usize, offset: usize, col: u16 },
+    FileSideFocus,
+    FileAct(usize),
     RefreshChanges,
     DiffFile(usize),
     DiffClosePreview,
@@ -165,6 +190,10 @@ pub enum Hit {
     Unattach(usize),
     PreviewImage(String),
     CloseImagePopup,
+    CloseVideo,
+    PopupVideoToggle,
+    PopupVideoLoop,
+    PopupVideoSeek { x: u16, w: u16, duration: f64 },
     /// Take room's last queued message back into the composer.
     Unqueue(usize),
     /// The sidebar's + New: open or close the agent buttons.
@@ -335,6 +364,8 @@ pub struct Thread {
     /// lines from those bytes, scan position, inside a fence, last safe cut).
     stream: Option<StreamCache>,
     pub tx: Option<UnboundedSender<Cmd>>,
+    /// Signals when spawned provider tasks for this room have fully reaped their child processes.
+    proc_waiters: Vec<tokio::sync::watch::Receiver<bool>>,
     pub busy: bool,
     pub starting: bool,
     pub approvals: VecDeque<ApprovalReq>,
@@ -406,6 +437,11 @@ pub struct Thread {
     diff_again: bool,
     /// A file the first message should point at (an ACP fork's earlier conversation).
     pub pending_note: Option<String>,
+    /// Side-chat replies waiting for this room's next message.
+    from_side: Vec<String>,
+    /// Checkout has uncommitted changes. Refreshed in the background.
+    pub dirty: bool,
+    dirty_at: Option<Instant>,
     /// Started by another agent through agent_start: the request number.
     pub delegated: Option<u64>,
     /// A scheduled standing run began at this block (dropped if it finds nothing).
@@ -414,6 +450,8 @@ pub struct Thread {
     pub draft: String,
     pub draft_cur: usize,
     pub draft_attach: Vec<String>,
+    /// File tab and dock membership while this chat is in the background.
+    parked_file: Option<(Box<SideFile>, bool)>,
     /// The agent's own checklist, latest version.
     pub plan: Vec<(String, u8)>,
     /// Commands the agent left running: (key to stop it, command, since).
@@ -462,7 +500,7 @@ impl Thread {
         Thread {
             hero: false, glide_at: None,
             open: Default::default(), open_all: false, fold_sig: Vec::new(),
-            generation: 0, handoff: None,
+            generation: 0, handoff: None, parked_file: None,
             meta,
             turns: blocks.iter().filter(|b| matches!(b, Block::User(_))).count(),
             blocks,
@@ -474,6 +512,7 @@ impl Thread {
             cached: 0,
             stream: None,
             tx: None,
+            proc_waiters: Vec::new(),
             busy: false,
             starting: false,
             approvals: VecDeque::new(),
@@ -520,6 +559,9 @@ impl Thread {
             diffing: false,
             diff_again: false,
             pending_note: None,
+            from_side: Vec::new(),
+            dirty: false,
+            dirty_at: None,
             delegated: None,
             run_from: None,
             draft: String::new(),
@@ -804,6 +846,7 @@ pub enum View {
         error: Option<String>,
     },
     GitGraph(Box<GitGraphState>),
+    File,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -898,6 +941,7 @@ pub enum WorkspaceTab {
     GitGraph,
     Changes,
     Files,
+    File,
 }
 
 impl WorkspaceTab {
@@ -910,6 +954,7 @@ pub enum DockTab {
     Lane(ThreadId),
     Todo,
     Docs,
+    File,
     Usage,
     Worktrees,
 }
@@ -922,6 +967,55 @@ pub struct RoomMenu {
     pub sel: usize,
     /// Delete asks twice: the second press removes it for good.
     pub confirm: bool,
+}
+
+pub struct FileMenu {
+    room: Option<ThreadId>,
+    pub path: PathBuf,
+    pub line: Option<usize>,
+    pub paste_dir: Option<PathBuf>,
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+}
+
+pub fn file_menu_actions(is_dir: bool, can_paste: bool) -> &'static [(&'static str, char, &'static str)] {
+    const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Reveal in Explorer"
+    } else {
+        "Show in folder"
+    };
+    const FILE_ACTS: [(&str, char, &str); 8] = [
+        (REVEAL_LABEL, 'r', "reveal"),
+        ("Open in side panel", 's', "side"),
+        ("Open full screen", 'f', "full"),
+        ("Open externally", 'o', "open"),
+        ("Copy file", 'c', "file"),
+        ("Copy contents", 'y', "contents"),
+        ("Copy path", 'p', "copy"),
+        ("Paste into folder", 'v', "paste"),
+    ];
+    const DIR_ACTS: [(&str, char, &str); 4] = [
+        (REVEAL_LABEL, 'r', "reveal"),
+        ("Open folder", 'o', "open"),
+        ("Copy path", 'p', "copy"),
+        ("Paste into folder", 'v', "paste"),
+    ];
+    let acts: &[_] = if is_dir { &DIR_ACTS } else { &FILE_ACTS };
+    &acts[..acts.len() - usize::from(!can_paste)]
+}
+
+pub fn reveal_command(path: &Path) -> (&'static str, Vec<std::ffi::OsString>) {
+    if cfg!(target_os = "macos") {
+        ("open", vec!["-R".into(), path.as_os_str().to_owned()])
+    } else if cfg!(target_os = "windows") {
+        ("explorer", vec![format!("/select,{}", path.display()).into()])
+    } else {
+        let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+        ("xdg-open", vec![dir.as_os_str().to_owned()])
+    }
 }
 
 /// What the room menu offers: label, key, action.
@@ -1071,6 +1165,80 @@ impl Drop for OpenDoc {
     }
 }
 
+pub struct SideFile {
+    from_files: bool,
+    owner: Option<ThreadId>,
+    pub path: PathBuf,
+    pub rel: String,
+    pub preview: Option<Result<crate::explorer::Preview, String>>,
+    pub layout: Option<crate::explorer::PreviewLayout>,
+    pub scroll: usize,
+    pub shown_scroll: f32,
+    pub pan_x: usize,
+    pub shown_pan_x: f32,
+    pub pdf_zoom: f32,
+    pub pdf_max_pan: (usize, usize),
+    pub area: Option<Rect>,
+    pub caret: Option<(u16, u16)>,
+    pub target_line: Option<usize>,
+    pub csv: Option<CsvView>,
+    pub csv_wrap: bool,
+    pub raw_mode: bool,
+    pub full: bool,
+    pub edit: Option<TextEdit>,
+    pub dirty: bool,
+    pub discard_armed: bool,
+    pub focus: bool,
+    pub serial: u64,
+}
+
+impl SideFile {
+    pub fn video_playing(&self) -> bool {
+        matches!(&self.preview, Some(Ok(crate::explorer::Preview::Video(play))) if play.is_active())
+    }
+
+    pub fn video_mut(&mut self) -> Option<&mut crate::video::Play> {
+        match &mut self.preview {
+            Some(Ok(crate::explorer::Preview::Video(play))) => Some(play),
+            _ => None,
+        }
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.edit.is_some() || self.csv.as_ref().is_some_and(|c| c.editing.is_some())
+    }
+
+    pub fn preview_is_pdf(&self) -> bool {
+        matches!(&self.preview, Some(Ok(crate::explorer::Preview::Pdf { .. } | crate::explorer::Preview::PdfDoc(_))))
+    }
+}
+
+pub struct CsvView {
+    pub sheet: crate::csv::Sheet,
+    pub sel_row: usize,
+    pub sel_col: usize,
+    pub col_offset: usize,
+    pub col_widths: Vec<usize>,
+    pub editing: Option<CellEdit>,
+    pub confirm_del: Option<usize>,
+}
+
+pub struct CellEdit {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+    pub cursor: usize,
+}
+
+pub struct TextEdit {
+    pub lines: Vec<String>,
+    pub row: usize,
+    pub col: usize,
+    pub scroll: usize,
+    pub crlf: bool,
+    pub trailing_nl: bool,
+}
+
 pub struct Comparison {
     pub stage: usize,
     serial: u64,
@@ -1108,6 +1276,64 @@ pub enum LoginRequest {
     AgyAccount,
 }
 
+struct DoneGuard(Option<tokio::sync::watch::Sender<bool>>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleasePhase {
+    Waiting,
+    Cancelled,
+    Removing,
+    Done,
+}
+
+struct ReleaseState {
+    cancel: std::sync::atomic::AtomicBool,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    git_mu: std::sync::Mutex<ReleasePhase>,
+    removing_cv: std::sync::Condvar,
+}
+
+struct WorktreeRelease {
+    serial: u64,
+    state: std::sync::Arc<ReleaseState>,
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+impl WorktreeRelease {
+    fn cancel_and_wait_if_removing(&self) {
+        self.state.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.state.cancel_tx.send(true);
+        let mut phase = self.state.git_mu.lock().unwrap_or_else(|e| e.into_inner());
+        match *phase {
+            ReleasePhase::Waiting => {
+                *phase = ReleasePhase::Cancelled;
+            }
+            ReleasePhase::Removing => {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while *phase == ReleasePhase::Removing {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (next, res) = self.state.removing_cv.wait_timeout(phase, rem).unwrap_or_else(|e| e.into_inner());
+                    phase = next;
+                    if res.timed_out() && *phase == ReleasePhase::Removing {
+                        break;
+                    }
+                }
+            }
+            ReleasePhase::Cancelled | ReleasePhase::Done => {}
+        }
+    }
+}
+
 pub struct App {
     pub comparisons: HashMap<ThreadId, Comparison>,
     comparison_serial: u64,
@@ -1134,11 +1360,18 @@ pub struct App {
     next_py: u64,
     /// kiln's own tool calls waiting on the person: (room, tool, args, reply).
     tool_wait: HashMap<u64, (ThreadId, String, serde_json::Value, crate::kernel::Reply)>,
-    /// Running `kiln` bash tool calls: key -> (room, root_id, cancellable handle).
-    bash_procs: HashMap<String, (ThreadId, ThreadId, std::sync::Arc<crate::tools::BashCancel>)>,
+    /// Running `kiln` bash tool calls: key -> (room, root_id, cancellable handle, done signal).
+    bash_procs: HashMap<String, (ThreadId, ThreadId, std::sync::Arc<crate::tools::BashCancel>, tokio::sync::watch::Receiver<bool>)>,
     /// Active bash tool call key -> bound (room, block index, tool_id) so concurrent calls stay separated.
     bash_routes: HashMap<String, (ThreadId, usize, String)>,
     next_proc: u64,
+    /// Exit/abort signals for background tasks (checks, comparisons) keyed by room.
+    task_waiters: HashMap<ThreadId, Vec<tokio::sync::watch::Receiver<bool>>>,
+    /// In-flight room-close worktree removals, keyed by worktree path.
+    releasing_worktrees: HashMap<PathBuf, WorktreeRelease>,
+    release_serial: u64,
+    #[cfg(test)]
+    test_worktrees_dir: Option<PathBuf>,
     /// (room, agent) pairs the user said may always help without asking. Not saved.
     trusted: std::collections::HashSet<(ThreadId, String)>,
     store: Option<Store>,
@@ -1161,9 +1394,11 @@ pub struct App {
     pub sheet_hidden: bool,
     /// Right-click menu on a room.
     pub room_menu: Option<RoomMenu>,
+    pub file_menu: Option<FileMenu>,
     pub branch_menu: Option<BranchMenu>,
     pub branches_dropdown: Option<BranchesDropdown>,
     pub image_popup: Option<ImagePopup>,
+    pub pdf_drag: Option<(u16, u16, usize, usize)>,
     /// The Open list in the side panel has the keyboard (letters pick, ↑↓ enter).
     pub dock_keys: bool,
     pub dock_sel: usize,
@@ -1221,6 +1456,9 @@ pub struct App {
     pub todos: Vec<crate::todo::Todo>,
     pub docs: Docs,
     pub explorer: crate::explorer::Explorer,
+    file_transfers: Option<UnboundedSender<crate::file_transfer::Request>>,
+    pub side_file: Option<SideFile>,
+    side_file_serial: u64,
     todo_db: Option<rusqlite::Connection>,
     /// Folder → project (git root), so frames never walk the disk twice.
     proj: HashMap<PathBuf, String>,
@@ -1300,6 +1538,8 @@ pub struct App {
     scene_fade: Option<SceneFade>,
     /// A video playing over the room. Esc stops it.
     pub video: Option<crate::video::Play>,
+    pub video_area: Option<Rect>,
+    video_cache: std::cell::RefCell<Option<(PathBuf, Instant, Vec<(String, u64)>)>>,
     pub split_percent: u16,
     resizing: Option<(u16, u16)>,
     /// A scrollbar being dragged: (room, track top, track height, max scroll).
@@ -1344,8 +1584,12 @@ impl App {
                         m.done = Some(false); // was running when kiln last quit
                     }
                     let stopped = m.stopped;
+                    let id = m.id;
                     let mut t = Thread::new(m, Vec::new(), false);
                     t.stopped = stopped;
+                    let (note, sides) = s.notes(id);
+                    t.pending_note = note;
+                    t.from_side = sides;
                     t.updated = updated;
                     // Room clocks continue from when the thread last changed, not from launch.
                     let ago = Duration::from_secs(now.saturating_sub(updated));
@@ -1396,6 +1640,11 @@ impl App {
             bash_procs: HashMap::new(),
             bash_routes: HashMap::new(),
             next_proc: 0,
+            task_waiters: HashMap::new(),
+            releasing_worktrees: HashMap::new(),
+            release_serial: 0,
+            #[cfg(test)]
+            test_worktrees_dir: None,
             trusted: Default::default(),
             store,
             cwd,
@@ -1458,6 +1707,9 @@ impl App {
             todos: Vec::new(),
             docs: Docs::default(),
             explorer: Default::default(),
+            file_transfers: None,
+            side_file: None,
+            side_file_serial: 0,
             todo_db: crate::todo::open(&crate::store::data_dir()).ok(),
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -1474,9 +1726,13 @@ impl App {
             side_hidden: false,
             sheet_hidden: true,
             room_menu: None,
+            file_menu: None,
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
+            pdf_drag: None,
+            video_area: None,
+            video_cache: std::cell::RefCell::new(None),
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -1966,7 +2222,9 @@ impl App {
             || (self.motion_ok && self.update_stage.is_some())
             || (self.motion_ok && self.scene_fade.is_some())
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
-            || self.video.as_ref().is_some_and(|v| !v.ended && v.err.is_none())
+            || self.video.as_ref().is_some_and(|v| v.is_active())
+            || (matches!(self.view, View::Files) && self.explorer.video_playing())
+            || (matches!(self.view, View::File) && self.side_file.as_ref().is_some_and(SideFile::video_playing))
     }
 
     /// Restarting into your rooms: the fire is rekindled while the room comes up.
@@ -1986,8 +2244,18 @@ impl App {
         live.min(rest.max(Duration::from_secs_f32(crate::entrance::DURATION))).as_secs_f32()
     }
 
+    fn side_file_gliding(&self) -> bool {
+        self.side_file.as_ref().is_some_and(|sf| {
+            sf.preview_is_pdf()
+                && ((sf.shown_scroll - sf.scroll as f32).abs() > 0.01
+                    || (sf.shown_pan_x - sf.pan_x as f32).abs() > 0.01)
+        })
+    }
+
     pub fn motion(&self) -> bool {
-        (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180)) || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
+        (self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(180))
+            || self.threads.iter().any(|t| (t.shown - t.scroll as f32).abs() > 0.01)
+            || self.side_file_gliding()
     }
 
     /// Once a second while the run sheet shows them: the newest line each of the focused
@@ -2023,7 +2291,244 @@ impl App {
         }
     }
 
+    /// Branch and dirty flag for the panes on screen. Git status stays off this thread.
+    pub fn poll_dirty(&mut self) {
+        let now = Instant::now();
+        let show: Vec<usize> = (0..self.threads.len()).filter(|&j| self.on_screen(j)).collect();
+        for i in show {
+            let Some(t) = self.threads.get_mut(i) else { continue };
+            if t.dirty_at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(4)) {
+                continue;
+            }
+            let cwd = t.meta.cwd.clone();
+            t.dirty_at = Some(now);
+            if git::root(&cwd).is_none() {
+                if t.dirty {
+                    t.dirty = false;
+                    self.dirty = true;
+                }
+                continue;
+            }
+            let id = t.meta.id;
+            let out = self.out.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = out.send(Msg::Dirty(id, git::is_dirty(&cwd)));
+                });
+            }
+        }
+    }
+
+    /// When the next on-screen branch should refresh its dirty flag.
+    /// `None` when nothing on screen has a branch. A missing stamp is due now,
+    /// so an idle pane still updates without the animation tick.
+    pub fn dirty_poll_in(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut soonest: Option<Duration> = None;
+        for (j, t) in self.threads.iter().enumerate() {
+            if t.meta.branch.is_none() || !self.on_screen(j) {
+                continue;
+            }
+            let wait = match t.dirty_at {
+                None => Duration::ZERO,
+                Some(at) => Duration::from_secs(4).saturating_sub(now.saturating_duration_since(at)),
+            };
+            soonest = Some(match soonest {
+                Some(s) if s < wait => s,
+                _ => wait,
+            });
+        }
+        soonest
+    }
+
+    fn worktrees_dir(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = &self.test_worktrees_dir {
+            return dir.clone();
+        }
+        crate::store::data_dir().join("worktrees")
+    }
+
+    /// Checkout `kiln/t{id}` under the data dir. Not a repo is quiet when `quiet`.
+    /// A failed `git worktree add` always says so, and leaves `cwd` where it was.
+    fn place_worktree(&mut self, cwd: &mut PathBuf, branch: &mut Option<String>, id: u64, quiet: bool) -> bool {
+        let Some(root) = git::root(cwd) else {
+            if !quiet {
+                self.say("not a git repo; worktree skipped");
+            }
+            return false;
+        };
+        let base = self.worktrees_dir();
+        match git::add_worktree(&root, &format!("t{id}"), &base) {
+            Ok((path, name)) => {
+                *cwd = path;
+                *branch = Some(name);
+                true
+            }
+            Err(e) => {
+                self.say(format!("worktree failed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Collect exit waiters for all background processes/tasks owned by `t`.
+    fn take_thread_waiters(&mut self, mut t: Thread) -> Vec<tokio::sync::watch::Receiver<bool>> {
+        let id = t.meta.id;
+        drop(t.tx.take());
+        let mut waiters: Vec<_> = t.proc_waiters.drain(..).filter(|w| !*w.borrow()).collect();
+        if let Some(k) = self.kernels.remove(&id) {
+            let w = k.exit_waiter();
+            drop(k);
+            if !*w.borrow() {
+                waiters.push(w);
+            }
+        }
+        waiters.extend(self.cancel_bash_for(id).into_iter().filter(|w| !*w.borrow()));
+        if let Some((_, check)) = self.checks.remove(&id) {
+            check.abort();
+        }
+        if let Some((_, job)) = self.evolve_jobs.remove(&id) {
+            job.abort();
+        }
+        if let Some(ws) = self.task_waiters.remove(&id) {
+            waiters.extend(ws.into_iter().filter(|w| !*w.borrow()));
+        }
+        waiters
+    }
+
+    /// Drop a kiln worktree when nobody still has it open. Dirty trees and the
+    /// main checkout stay. An unmerged branch stays too (`git branch -d`).
+    /// A clean archive records the repo so restore can put the checkout back.
+    /// Waits for the room's exiting processes before removing, and coordinates
+    /// with `restore_room` so a quick restore never loses its checkout.
+    fn release_worktree(
+        &mut self,
+        cwd: &Path,
+        branch: Option<&str>,
+        remember: bool,
+        waiters: Vec<tokio::sync::watch::Receiver<bool>>,
+    ) {
+        let base = self.worktrees_dir();
+        if !cwd.starts_with(&base) || self.threads.iter().any(|t| t.meta.cwd == cwd) {
+            return;
+        }
+        let cwd = cwd.to_path_buf();
+        let branch = branch.map(str::to_string);
+        let out = self.out.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let prev_done = self.releasing_worktrees.remove(&cwd).map(|r| r.done);
+            self.release_serial += 1;
+            let serial = self.release_serial;
+            let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+            let state = std::sync::Arc::new(ReleaseState {
+                cancel: std::sync::atomic::AtomicBool::new(false),
+                cancel_tx,
+                git_mu: std::sync::Mutex::new(ReleasePhase::Waiting),
+                removing_cv: std::sync::Condvar::new(),
+            });
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+            self.releasing_worktrees.insert(
+                cwd.clone(),
+                WorktreeRelease {
+                    serial,
+                    state: state.clone(),
+                    done: done_rx,
+                },
+            );
+            handle.spawn(async move {
+                let _done = DoneGuard(Some(done_tx));
+                if let Some(mut prev) = prev_done {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), wait_done(&mut prev)).await;
+                }
+                await_waiters_or_cancel(waiters, &mut cancel_rx, Duration::from_secs(5)).await;
+                {
+                    let mut phase = state.git_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.cancel.load(std::sync::atomic::Ordering::SeqCst) || *phase != ReleasePhase::Waiting {
+                        *phase = ReleasePhase::Cancelled;
+                        let _ = out.send(Msg::WorktreeReleased {
+                            serial,
+                            path: cwd,
+                            note: None,
+                            cancelled: true,
+                        });
+                        return;
+                    }
+                    *phase = ReleasePhase::Removing;
+                }
+                let cwd_bg = cwd.clone();
+                let state_bg = state.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let note = release_checkout_until(&cwd_bg, branch.as_deref(), remember, || {
+                        state_bg.cancel.load(std::sync::atomic::Ordering::SeqCst)
+                    });
+                    let mut phase = state_bg.git_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *phase = ReleasePhase::Done;
+                    state_bg.removing_cv.notify_all();
+                    note
+                })
+                .await;
+                let note = match res {
+                    Ok(n) => n,
+                    Err(e) => Some(format!("kept worktree: {e}")),
+                };
+                if res_phase_still_removing(&state) {
+                    let mut phase = state.git_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    *phase = ReleasePhase::Done;
+                    state.removing_cv.notify_all();
+                }
+                let cancelled = state.cancel.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = out.send(Msg::WorktreeReleased {
+                    serial,
+                    path: cwd,
+                    note,
+                    cancelled,
+                });
+            });
+        } else if let Some(note) = release_checkout(&cwd, branch.as_deref(), remember) {
+            self.say(note);
+        }
+    }
+
+    /// Wait briefly on shutdown for any in-flight room-close worktree removals.
+    pub async fn finish_pending_worktrees(&mut self) {
+        let pending: Vec<WorktreeRelease> = self.releasing_worktrees.drain().map(|(_, r)| r).collect();
+        if pending.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for mut rel in pending {
+                wait_done(&mut rel.done).await;
+            }
+        })
+        .await;
+    }
+
+    /// The provider session is gone. The next message starts a new one and
+    /// carries this room's transcript, instead of resuming a dead id forever.
+    fn drop_dead_session(&mut self, i: usize) {
+        let (id, context) = {
+            let Some(t) = self.threads.get_mut(i) else { return };
+            if t.meta.session.is_none() {
+                return;
+            }
+            let context = transcript(t, 24_000);
+            t.meta.session = None;
+            t.resumable = false;
+            t.handoff = Some(context.clone());
+            t.push(Block::Notice(
+                "that session is gone; the next message starts a new one with this room's transcript".into(),
+            ));
+            (t.meta.id, context)
+        };
+        if let Some(store) = self.store.as_ref() {
+            let _ = store.save_handoff(id, &context);
+        }
+        self.save(i);
+    }
+
     pub fn on_tick(&mut self) {
+        self.poll_dirty();
         self.dirty |= self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(200);
         // Exponential glide on wall time (τ ≈ 55 ms): the same feel at 120 fps or
         // when a frame comes late under load. Snaps when under a line away.
@@ -2041,6 +2546,21 @@ impl App {
             }
             if t.scroll == 0 {
                 t.newer = 0;
+            }
+        }
+        if let Some(sf) = self.side_file.as_mut().filter(|sf| sf.preview_is_pdf()) {
+            let kf = 1.0 - (-dt / 0.042).exp();
+            let dy = sf.scroll as f32 - sf.shown_scroll;
+            if dy.abs() > 0.01 {
+                sf.shown_scroll = if dy.abs() < 0.25 { sf.scroll as f32 } else { sf.shown_scroll + dy * kf };
+                self.dirty = true;
+                moving = true;
+            }
+            let dx = sf.pan_x as f32 - sf.shown_pan_x;
+            if dx.abs() > 0.01 {
+                sf.shown_pan_x = if dx.abs() < 0.25 { sf.pan_x as f32 } else { sf.shown_pan_x + dx * kf };
+                self.dirty = true;
+                moving = true;
             }
         }
         self.glide_at = moving.then_some(now);
@@ -2192,11 +2712,23 @@ impl App {
             verify_cmd: cfg_args.verify_cmd,
             ..Default::default()
         };
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let worker = if cfg == crate::harness::Config::default() {
-            tokio::spawn(run.execute()).abort_handle()
+            tokio::spawn(async move {
+                let _done = DoneGuard(Some(done_tx));
+                run.execute().await
+            })
+            .abort_handle()
         } else {
-            tokio::spawn(run.execute_with(cfg)).abort_handle()
+            tokio::spawn(async move {
+                let _done = DoneGuard(Some(done_tx));
+                run.execute_with(cfg).await
+            })
+            .abort_handle()
         };
+        let slot = self.task_waiters.entry(id).or_default();
+        slot.retain(|w| !*w.borrow());
+        slot.push(done_rx);
         self.comparisons.insert(
             id,
             Comparison {
@@ -2783,6 +3315,7 @@ impl App {
             View::GitGraph(_) => Some(WorkspaceTab::GitGraph),
             View::Diff { .. } => Some(WorkspaceTab::Changes),
             View::Files => Some(WorkspaceTab::Files),
+            View::File if self.side_file.as_ref().is_some_and(|sf| sf.full) => Some(WorkspaceTab::File),
             _ => None,
         }
     }
@@ -2832,6 +3365,15 @@ impl App {
             WorkspaceTab::GitGraph => self.open_git_graph(),
             WorkspaceTab::Changes => self.open_changes(),
             WorkspaceTab::Files => self.open_files(),
+            WorkspaceTab::File => self.open_file_fullscreen(),
+        }
+    }
+
+    fn open_file_fullscreen(&mut self) {
+        if let Some(sf) = &mut self.side_file {
+            sf.full = true;
+            sf.focus = true;
+            self.replace_workspace_view(View::File);
         }
     }
 
@@ -2854,10 +3396,1012 @@ impl App {
         self.explorer.activate(path, under, &self.out);
     }
 
-    fn files_key(&mut self, k: KeyEvent) -> bool {
-        if !matches!(self.view, View::Files)
-            || k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    pub fn open_file_side(&mut self, path: PathBuf, line: Option<usize>) {
+        self.open_file_mode(path, line, false);
+    }
+
+    pub fn open_file_mode(&mut self, path: PathBuf, line: Option<usize>, full: bool) {
+        let from_files = matches!(self.view, View::Files);
+        if self.side_file.as_ref().is_some_and(|sf| sf.dirty || sf.is_editing()) {
+            if self.side_file.as_ref().is_some_and(|sf| sf.path == path) {
+                self.open_file_fullscreen();
+            } else {
+                self.say("Finish editing the open file before opening another");
+            }
+            return;
+        }
+        if from_files {
+            match crate::explorer::contained(&self.explorer.root, &path) {
+                Ok(file) if file.is_file() => {}
+                Ok(_) => return self.say("Select a regular file to open"),
+                Err(e) => return self.say(format!("Could not open file: {e}")),
+            }
+        }
+        self.launcher = false;
+        self.split = None;
+        if full {
+            self.replace_workspace_view(View::File);
+        } else {
+            self.view = View::File;
+            self.note_dock(DockTab::File);
+        }
+        let root = self.workspace_dir().to_path_buf();
+        let rel = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+        self.side_file_serial += 1;
+        let serial = self.side_file_serial;
+        self.side_file = Some(SideFile {
+            from_files,
+            owner: self.focused().map(|t| t.meta.id),
+            path: path.clone(),
+            rel,
+            preview: None,
+            layout: None,
+            scroll: 0,
+            shown_scroll: 0.0,
+            pan_x: 0,
+            shown_pan_x: 0.0,
+            pdf_zoom: 1.0,
+            pdf_max_pan: (0, 0),
+            area: None,
+            caret: None,
+            target_line: line,
+            csv: None,
+            csv_wrap: true,
+            raw_mode: false,
+            full,
+            edit: None,
+            dirty: false,
+            discard_armed: false,
+            focus: true,
+            serial,
+        });
+        self.spawn_side_file_load(serial, path, 0);
+    }
+
+    fn sync_file_tab(&mut self) {
+        let owner = self.focused().map(|t| t.meta.id);
+        if self.side_file.as_ref().is_some_and(|sf| sf.owner != owner) {
+            let file = self.side_file.take().unwrap();
+            let docked = self.dock_tabs.contains(&DockTab::File);
+            self.dock_tabs.retain(|tab| *tab != DockTab::File);
+            self.dock_at = self.dock_at.min(self.dock_tabs.len().saturating_sub(1));
+            if let Some(i) = file.owner.and_then(|id| self.idx(id)) {
+                self.threads[i].parked_file = Some((Box::new(file), docked));
+            }
+            self.pdf_drag = None;
+            self.file_menu = None;
+            if matches!(self.view, View::File) {
+                self.view = View::Chat;
+            }
+        }
+        if let Some((file, docked)) = self.threads.get_mut(self.focus).and_then(|t| t.parked_file.take()) {
+            self.side_file = Some(*file);
+            if docked {
+                self.note_dock(DockTab::File);
+            }
+            self.spawn_side_file_pdf_prefetch();
+        }
+    }
+
+    fn file_by_serial(&mut self, serial: u64) -> Option<&mut SideFile> {
+        self.side_file.iter_mut().chain(
+            self.threads.iter_mut().filter_map(|t| t.parked_file.as_mut().map(|(file, _)| file.as_mut()))
+        ).find(|sf| sf.serial == serial)
+    }
+
+    fn spawn_side_file_load(&self, serial: u64, path: PathBuf, page: usize) {
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [0; 3],
+        };
+        let out = self.out.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(move || {
+                let result = crate::explorer::read_side_file_preview(&path, page, under);
+                let _ = out.send(Msg::SideFile(serial, result));
+            });
+        } else {
+            let result = crate::explorer::read_side_file_preview(&path, page, under);
+            let _ = out.send(Msg::SideFile(serial, result));
+        }
+    }
+
+    fn resolve_file_ref(&self, room: usize, raw: &str) -> Option<(PathBuf, Option<usize>)> {
+        let (rel, line) = parse_file_ref(raw)?;
+        let p = Path::new(&rel);
+        if p.is_absolute() {
+            return p.is_file().then(|| (p.to_path_buf(), line));
+        }
+        if let Some(t) = self.threads.get(room) {
+            let cand = t.meta.cwd.join(p);
+            if cand.is_file() {
+                return Some((cand, line));
+            }
+        }
+        let cand = self.cwd.join(p);
+        cand.is_file().then_some((cand, line))
+    }
+
+    fn open_chat_link(&mut self, room: usize, block: usize, line: usize, width: u16, col: u16) {
+        let url = self.threads.get(room).and_then(|t| match t.blocks.get(block) {
+            Some(Block::Assistant(s)) | Some(Block::User(s)) | Some(Block::Notice(s)) => {
+                crate::md::link_at(s, width as usize, &self.pal, line, col)
+            }
+            _ => None,
+        });
+        let Some(url) = url else { return };
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let _ = std::process::Command::new(opener)
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            return;
+        }
+        if let Some((path, target_line)) = self.resolve_file_ref(room, &url) {
+            if room != self.focus {
+                self.set_focus(room);
+            }
+            self.open_file_side(path, target_line);
+        } else {
+            self.say(format!("file not found: {url}"));
+        }
+    }
+
+    fn open_chat_file(&mut self, room: usize, text: &str) {
+        if let Some((path, target_line)) = self.resolve_file_ref(room, text) {
+            if room != self.focus {
+                self.set_focus(room);
+            }
+            self.open_file_side(path, target_line);
+        }
+    }
+
+    fn side_file_enter_edit(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        sf.focus = true;
+        sf.discard_armed = false;
+        let truncated = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Text(t))) if t.truncated);
+        if truncated {
+            self.say("file is over 256 KB preview limit · read-only");
+            return;
+        }
+        if !sf.raw_mode && let Some(csv) = &mut sf.csv {
+            if csv.sheet.rows.is_empty() {
+                csv.sheet.rows.push(vec![String::new()]);
+                csv.sel_row = 0;
+                csv.sel_col = 0;
+            }
+            let r = csv.sel_row.min(csv.sheet.rows.len() - 1);
+            let cols = csv.sheet.col_count().max(1);
+            let c = csv.sel_col.min(cols - 1);
+            let val = csv.sheet.rows[r].get(c).cloned().unwrap_or_default();
+            let cursor = val.len();
+            csv.editing = Some(CellEdit { row: r, col: c, text: val, cursor });
+            csv.confirm_del = None;
+            return;
+        }
+        if sf.edit.is_some() {
+            return;
+        }
+        let text = match &sf.preview {
+            Some(Ok(crate::explorer::Preview::Text(text))) => text,
+            Some(Ok(crate::explorer::Preview::Doc(doc))) if sf.raw_mode => match &doc.raw {
+                Some(text) if !text.truncated => text,
+                Some(_) => {
+                    self.say("file is over 256 KB preview limit · read-only");
+                    return;
+                }
+                None => return,
+            },
+            _ => return,
+        };
+        let crlf = text.contents.contains("\r\n");
+        let trailing_nl = text.contents.ends_with('\n');
+        let normalized = text.contents.replace("\r\n", "\n");
+        let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
+        if trailing_nl && lines.last().is_some_and(String::is_empty) && lines.len() > 1 {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        let row = sf.scroll.min(lines.len().saturating_sub(1));
+        sf.edit = Some(TextEdit { lines, row, col: 0, scroll: sf.scroll, crlf, trailing_nl });
+        sf.dirty = false;
+    }
+
+    fn side_file_save_text(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(edit) = &sf.edit else { return };
+        let sep = if edit.crlf { "\r\n" } else { "\n" };
+        let mut out = edit.lines.join(sep);
+        if edit.trailing_nl && !out.is_empty() {
+            out.push_str(sep);
+        }
+        if let Err(e) = std::fs::write(&sf.path, &out) {
+            self.say(format!("save failed: {e}"));
+            return;
+        }
+        let delim = crate::csv::delim_of(&sf.path);
+        sf.csv = delim.map(|d| {
+            let sheet = crate::csv::Sheet::parse(&out, d);
+            let sel_row = usize::from(sheet.rows.len() > 1);
+            CsvView {
+                sheet,
+                sel_row,
+                sel_col: 0,
+                col_offset: 0,
+                col_widths: Vec::new(),
+                editing: None,
+                confirm_del: None,
+            }
+        });
+        self.explorer.saved_text(&sf.path, &out);
+        sf.preview = Some(Ok(crate::explorer::Preview::Text(crate::explorer::Text {
+            contents: out,
+            truncated: false,
+        })));
+        sf.layout = None;
+        sf.scroll = edit.scroll;
+        sf.edit = None;
+        sf.dirty = false;
+        sf.discard_armed = false;
+        let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        self.say(format!("saved {name}"));
+    }
+
+    fn side_file_write_csv(&mut self, msg: &str) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(csv) = &sf.csv else { return };
+        let out = csv.sheet.serialize();
+        if let Err(e) = std::fs::write(&sf.path, &out) {
+            self.say(format!("save failed: {e}"));
+            return;
+        }
+        self.explorer.saved_text(&sf.path, &out);
+        sf.preview = Some(Ok(crate::explorer::Preview::Text(crate::explorer::Text {
+            contents: out,
+            truncated: false,
+        })));
+        sf.layout = None;
+        self.say(msg.to_string());
+    }
+
+    fn side_file_csv_commit(&mut self, step: isize) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(csv) = &mut sf.csv else { return };
+        let Some(ed) = csv.editing.take() else { return };
+        if let Some(row) = csv.sheet.rows.get_mut(ed.row) && ed.col < row.len() {
+            row[ed.col] = ed.text;
+        }
+        let rows = csv.sheet.rows.len();
+        let cols = csv.sheet.col_count();
+        let mut next_open = None;
+        if step != 0 && rows > 0 && cols > 0 {
+            let total = rows * cols;
+            let cur = ed.row * cols + ed.col;
+            let next = if step > 0 { (cur + 1) % total } else { (cur + total - 1) % total };
+            let nr = next / cols;
+            let nc = next % cols;
+            csv.sel_row = nr;
+            csv.sel_col = nc;
+            let val = csv.sheet.rows[nr][nc].clone();
+            let cursor = val.len();
+            next_open = Some(CellEdit { row: nr, col: nc, text: val, cursor });
+        }
+        let name = sf.path.file_name().and_then(|n| n.to_str()).unwrap_or("csv").to_string();
+        self.side_file_write_csv(&format!("saved {name}"));
+        if let Some(sf) = self.side_file.as_mut() && let Some(csv) = &mut sf.csv {
+            csv.editing = next_open;
+        }
+    }
+
+    fn side_file_add_row(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let truncated = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Text(t))) if t.truncated);
+        if truncated {
+            return self.say("file is over 256 KB preview limit · read-only");
+        }
+        let Some(csv) = &mut sf.csv else { return };
+        let cols = csv.sheet.col_count().max(1);
+        csv.sheet.rows.push(vec![String::new(); cols]);
+        let r = csv.sheet.rows.len() - 1;
+        csv.sel_row = r;
+        csv.sel_col = 0;
+        csv.confirm_del = None;
+        csv.editing = Some(CellEdit { row: r, col: 0, text: String::new(), cursor: 0 });
+        self.side_file_write_csv("added row");
+    }
+
+    fn side_file_del_row(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let truncated = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Text(t))) if t.truncated);
+        if truncated {
+            return self.say("file is over 256 KB preview limit · read-only");
+        }
+        let Some(csv) = &mut sf.csv else { return };
+        if csv.sheet.rows.len() <= 1 || csv.sel_row == 0 {
+            return self.say("cannot delete header row");
+        }
+        if csv.confirm_del != Some(csv.sel_row) {
+            let row_num = csv.sel_row;
+            csv.confirm_del = Some(row_num);
+            return self.say(format!("press − row again to delete row {row_num}"));
+        }
+        let r = csv.sel_row;
+        csv.confirm_del = None;
+        csv.editing = None;
+        csv.sheet.rows.remove(r);
+        csv.sel_row = r.min(csv.sheet.rows.len().saturating_sub(1));
+        self.side_file_write_csv(&format!("deleted row {r}"));
+    }
+
+    fn side_file_paste(&mut self, s: &str) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        if let Some(csv) = &mut sf.csv && let Some(ed) = &mut csv.editing {
+            let clean = s.replace(['\r', '\n'], " ");
+            let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+            ed.text.insert_str(at, &clean);
+            ed.cursor = at + clean.len();
+            return;
+        }
+        if let Some(edit) = &mut sf.edit {
+            let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+            let mut parts = normalized.split('\n');
+            if let Some(first) = parts.next() {
+                let at = floor_char(&edit.lines[edit.row], edit.col);
+                let tail = edit.lines[edit.row][at..].to_string();
+                edit.lines[edit.row].truncate(at);
+                edit.lines[edit.row].push_str(first);
+                let rest: Vec<&str> = parts.collect();
+                if rest.is_empty() {
+                    edit.col = edit.lines[edit.row].len();
+                    edit.lines[edit.row].push_str(&tail);
+                } else {
+                    for (idx, part) in rest.iter().enumerate() {
+                        edit.row += 1;
+                        let mut line = (*part).to_string();
+                        let col = line.len();
+                        if idx + 1 == rest.len() {
+                            line.push_str(&tail);
+                            edit.col = col;
+                        }
+                        edit.lines.insert(edit.row, line);
+                    }
+                }
+                sf.dirty = true;
+                sf.discard_armed = false;
+            }
+        }
+    }
+
+    fn side_file_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::File) {
+            return false;
+        }
+        let Some(sf) = self.side_file.as_mut() else { return false };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let sup = k.modifiers.contains(KeyModifiers::SUPER);
+
+        if let Some(csv) = &mut sf.csv && !sf.raw_mode && csv.editing.is_some() {
+            if ctrl || alt || sup {
+                return false;
+            }
+            match k.code {
+                KeyCode::Esc => {
+                    csv.editing = None;
+                    return true;
+                }
+                KeyCode::Enter => {
+                    self.side_file_csv_commit(0);
+                    return true;
+                }
+                KeyCode::Tab => {
+                    self.side_file_csv_commit(1);
+                    return true;
+                }
+                KeyCode::BackTab => {
+                    self.side_file_csv_commit(-1);
+                    return true;
+                }
+                KeyCode::Left => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    if let Some(prev) = ed.text[..at].chars().next_back() {
+                        ed.cursor = at - prev.len_utf8();
+                    }
+                    return true;
+                }
+                KeyCode::Right => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    if let Some(next) = ed.text[at..].chars().next() {
+                        ed.cursor = at + next.len_utf8();
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    csv.editing.as_mut().unwrap().cursor = 0;
+                    return true;
+                }
+                KeyCode::End => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    ed.cursor = ed.text.len();
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    if let Some(prev) = ed.text[..at].chars().next_back() {
+                        let from = at - prev.len_utf8();
+                        ed.text.replace_range(from..at, "");
+                        ed.cursor = from;
+                    }
+                    return true;
+                }
+                KeyCode::Delete => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    if let Some(next) = ed.text[at..].chars().next() {
+                        ed.text.replace_range(at..at + next.len_utf8(), "");
+                    }
+                    return true;
+                }
+                KeyCode::Char(c) => {
+                    let ed = csv.editing.as_mut().unwrap();
+                    let at = floor_char(&ed.text, ed.cursor.min(ed.text.len()));
+                    ed.text.insert(at, c);
+                    ed.cursor = at + c.len_utf8();
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+
+        if let Some(edit) = &mut sf.edit {
+            if (ctrl || sup) && matches!(k.code, KeyCode::Char('s' | 'S')) {
+                self.side_file_save_text();
+                return true;
+            }
+            if ctrl || alt || sup {
+                return false;
+            }
+            match k.code {
+                KeyCode::Esc => {
+                    if !sf.dirty || sf.discard_armed {
+                        sf.edit = None;
+                        sf.dirty = false;
+                        sf.discard_armed = false;
+                    } else {
+                        sf.discard_armed = true;
+                        self.say("unsaved changes · ctrl-s saves · esc again discards");
+                    }
+                    return true;
+                }
+                KeyCode::Up => {
+                    edit.row = edit.row.saturating_sub(1);
+                    edit.col = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    return true;
+                }
+                KeyCode::Down => {
+                    edit.row = (edit.row + 1).min(edit.lines.len().saturating_sub(1));
+                    edit.col = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    return true;
+                }
+                KeyCode::Left => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    if let Some(prev) = edit.lines[edit.row][..at].chars().next_back() {
+                        edit.col = at - prev.len_utf8();
+                    } else if edit.row > 0 {
+                        edit.row -= 1;
+                        edit.col = edit.lines[edit.row].len();
+                    }
+                    return true;
+                }
+                KeyCode::Right => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    if let Some(next) = edit.lines[edit.row][at..].chars().next() {
+                        edit.col = at + next.len_utf8();
+                    } else if edit.row + 1 < edit.lines.len() {
+                        edit.row += 1;
+                        edit.col = 0;
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    edit.col = 0;
+                    return true;
+                }
+                KeyCode::End => {
+                    edit.col = edit.lines[edit.row].len();
+                    return true;
+                }
+                KeyCode::PageUp => {
+                    let page = sf.area.map_or(10, |r| r.height.saturating_sub(2).max(1)) as usize;
+                    edit.row = edit.row.saturating_sub(page);
+                    edit.col = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    return true;
+                }
+                KeyCode::PageDown => {
+                    let page = sf.area.map_or(10, |r| r.height.saturating_sub(2).max(1)) as usize;
+                    edit.row = (edit.row + page).min(edit.lines.len().saturating_sub(1));
+                    edit.col = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    return true;
+                }
+                KeyCode::Enter => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    let tail = edit.lines[edit.row].split_off(at);
+                    edit.row += 1;
+                    edit.lines.insert(edit.row, tail);
+                    edit.col = 0;
+                    sf.dirty = true;
+                    sf.discard_armed = false;
+                    return true;
+                }
+                KeyCode::Tab => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    edit.lines[edit.row].insert_str(at, "  ");
+                    edit.col = at + 2;
+                    sf.dirty = true;
+                    sf.discard_armed = false;
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    if let Some(prev) = edit.lines[edit.row][..at].chars().next_back() {
+                        let from = at - prev.len_utf8();
+                        edit.lines[edit.row].replace_range(from..at, "");
+                        edit.col = from;
+                        sf.dirty = true;
+                        sf.discard_armed = false;
+                    } else if edit.row > 0 {
+                        let cur = edit.lines.remove(edit.row);
+                        edit.row -= 1;
+                        edit.col = edit.lines[edit.row].len();
+                        edit.lines[edit.row].push_str(&cur);
+                        sf.dirty = true;
+                        sf.discard_armed = false;
+                    }
+                    return true;
+                }
+                KeyCode::Delete => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    if let Some(next) = edit.lines[edit.row][at..].chars().next() {
+                        edit.lines[edit.row].replace_range(at..at + next.len_utf8(), "");
+                        sf.dirty = true;
+                        sf.discard_armed = false;
+                    } else if edit.row + 1 < edit.lines.len() {
+                        let next = edit.lines.remove(edit.row + 1);
+                        edit.lines[edit.row].push_str(&next);
+                        sf.dirty = true;
+                        sf.discard_armed = false;
+                    }
+                    return true;
+                }
+                KeyCode::Char(c) => {
+                    let at = floor_char(&edit.lines[edit.row], edit.col.min(edit.lines[edit.row].len()));
+                    edit.lines[edit.row].insert(at, c);
+                    edit.col = at + c.len_utf8();
+                    sf.dirty = true;
+                    sf.discard_armed = false;
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+
+        if ctrl && !alt && !sup {
+            match k.code {
+                KeyCode::Char('e' | 'E') => {
+                    self.side_file_enter_edit();
+                    return true;
+                }
+                KeyCode::Char('r' | 'R') if sf.csv.is_some() => {
+                    sf.raw_mode = !sf.raw_mode;
+                    return true;
+                }
+                KeyCode::Char('+' | '=') if sf.preview_is_pdf() => {
+                    self.side_file_zoom(1);
+                    return true;
+                }
+                KeyCode::Char('-' | '_') if sf.preview_is_pdf() => {
+                    self.side_file_zoom(-1);
+                    return true;
+                }
+                KeyCode::Char('0') if sf.preview_is_pdf() => {
+                    self.side_file_zoom(0);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        if k.code == KeyCode::Esc && k.modifiers.is_empty() && sf.from_files && sf.full
+            && !sf.csv.as_ref().is_some_and(|csv| csv.confirm_del.is_some())
         {
+            self.open_files();
+            return true;
+        }
+        if !self.input.is_empty() && !sf.full || ctrl || alt || sup {
+            return false;
+        }
+        let page = sf.area.map_or(self.body_h, |r| r.height).saturating_sub(3).max(1) as usize;
+        let full = sf.full;
+        if let Some(play) = sf.video_mut() {
+            match k.code {
+                KeyCode::Char(' ') => {
+                    play.toggle_pause();
+                    return true;
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    play.seek_by(if k.code == KeyCode::Left { -5.0 } else { 5.0 });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if sf.preview_is_pdf() {
+            let step_y = 2usize;
+            let step_x = 4usize;
+            let zoomed_wide = sf.pdf_zoom > 1.01 || sf.pdf_max_pan.0 > 0;
+            match k.code {
+                KeyCode::Char('+' | '=') => {
+                    self.side_file_zoom(1);
+                    return true;
+                }
+                KeyCode::Char('-' | '_') => {
+                    self.side_file_zoom(-1);
+                    return true;
+                }
+                KeyCode::Char('0') => {
+                    self.side_file_zoom(0);
+                    return true;
+                }
+                KeyCode::Char('[') | KeyCode::Char('p') => {
+                    self.side_file_pdf_page(-1);
+                    return true;
+                }
+                KeyCode::Char(']') | KeyCode::Char('n') => {
+                    self.side_file_pdf_page(1);
+                    return true;
+                }
+                KeyCode::Left if !zoomed_wide => {
+                    self.side_file_pdf_page(-1);
+                    return true;
+                }
+                KeyCode::Right if !zoomed_wide => {
+                    self.side_file_pdf_page(1);
+                    return true;
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    sf.pan_x = sf.pan_x.saturating_sub(step_x);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    sf.pan_x = (sf.pan_x + step_x).min(sf.pdf_max_pan.0);
+                    return true;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    sf.scroll = sf.scroll.saturating_sub(step_y);
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    sf.scroll = (sf.scroll + step_y).min(sf.pdf_max_pan.1);
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::PageUp => {
+                    sf.scroll = sf.scroll.saturating_sub(page);
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    sf.scroll = (sf.scroll + page).min(sf.pdf_max_pan.1);
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::Home => {
+                    sf.scroll = 0;
+                    sf.pan_x = 0;
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                KeyCode::End => {
+                    sf.scroll = sf.pdf_max_pan.1;
+                    self.spawn_side_file_pdf_prefetch();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if !sf.raw_mode && let Some(csv) = &mut sf.csv {
+            let rows = csv.sheet.rows.len();
+            let cols = csv.sheet.col_count().max(1);
+            match k.code {
+                KeyCode::Up => {
+                    csv.confirm_del = None;
+                    csv.sel_row = csv.sel_row.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Down => {
+                    csv.confirm_del = None;
+                    if rows > 0 {
+                        csv.sel_row = (csv.sel_row + 1).min(rows - 1);
+                    }
+                    return true;
+                }
+                KeyCode::Left | KeyCode::BackTab => {
+                    csv.confirm_del = None;
+                    csv.sel_col = csv.sel_col.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Right | KeyCode::Tab => {
+                    csv.confirm_del = None;
+                    csv.sel_col = (csv.sel_col + 1).min(cols - 1);
+                    return true;
+                }
+                KeyCode::PageUp => {
+                    csv.confirm_del = None;
+                    csv.sel_row = csv.sel_row.saturating_sub(page);
+                    return true;
+                }
+                KeyCode::PageDown => {
+                    csv.confirm_del = None;
+                    if rows > 0 {
+                        csv.sel_row = (csv.sel_row + page).min(rows - 1);
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    csv.confirm_del = None;
+                    csv.sel_row = usize::from(rows > 1);
+                    csv.sel_col = 0;
+                    return true;
+                }
+                KeyCode::End => {
+                    csv.confirm_del = None;
+                    csv.sel_row = rows.saturating_sub(1);
+                    return true;
+                }
+                KeyCode::Enter => {
+                    self.side_file_enter_edit();
+                    return true;
+                }
+                KeyCode::Delete => {
+                    self.side_file_del_row();
+                    return true;
+                }
+                KeyCode::Char('e') if full => {
+                    self.side_file_enter_edit();
+                    return true;
+                }
+                KeyCode::Char('w') if full => {
+                    sf.csv_wrap = !sf.csv_wrap;
+                    return true;
+                }
+                KeyCode::Char('r') if full => {
+                    sf.raw_mode = !sf.raw_mode;
+                    return true;
+                }
+                KeyCode::Char('+') if full => {
+                    self.side_file_add_row();
+                    return true;
+                }
+                KeyCode::Esc => {
+                    if csv.confirm_del.take().is_none() {
+                        self.toggle_dock();
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        let has_raw_toggle = sf.csv.is_some()
+            || matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Doc(d))) if d.raw.is_some());
+        let is_pdf = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Pdf { .. } | crate::explorer::Preview::PdfDoc(_))));
+        let needs_pdf_engine = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::PdfNeedsEngine { installing: false })));
+        let is_paged_doc = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Doc(d))) if d.doc.pages.len() > 1 && !sf.raw_mode);
+        match k.code {
+            KeyCode::Up => sf.scroll = sf.scroll.saturating_sub(1),
+            KeyCode::Down => sf.scroll += 1,
+            KeyCode::PageUp => sf.scroll = sf.scroll.saturating_sub(page),
+            KeyCode::PageDown | KeyCode::Char(' ') => sf.scroll += page,
+            KeyCode::Home => sf.scroll = 0,
+            KeyCode::End => sf.scroll = usize::MAX / 2,
+            KeyCode::Left | KeyCode::Char('[') | KeyCode::Char('p') if is_pdf => self.side_file_pdf_page(-1),
+            KeyCode::Right | KeyCode::Char(']') | KeyCode::Char('n') if is_pdf => self.side_file_pdf_page(1),
+            KeyCode::Left | KeyCode::Char('[') | KeyCode::Char('p') if is_paged_doc => self.side_file_doc_page(-1),
+            KeyCode::Right | KeyCode::Char(']') | KeyCode::Char('n') if is_paged_doc => self.side_file_doc_page(1),
+            KeyCode::Enter if needs_pdf_engine => self.side_file_install_pdf(),
+            KeyCode::Enter => self.side_file_enter_edit(),
+            KeyCode::Char('e') if full => self.side_file_enter_edit(),
+            KeyCode::Char('r') if full && has_raw_toggle => sf.raw_mode = !sf.raw_mode,
+            KeyCode::Char('w') if full && sf.csv.is_some() => sf.csv_wrap = !sf.csv_wrap,
+            KeyCode::Esc => self.toggle_dock(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn side_file_doc_page(&mut self, delta: isize) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(Ok(crate::explorer::Preview::Doc(doc))) = &mut sf.preview else { return };
+        let total = doc.doc.pages.len();
+        if total <= 1 {
+            return;
+        }
+        let next = doc.index.saturating_add_signed(delta).min(total - 1);
+        if next != doc.index {
+            doc.set_page(next);
+            sf.scroll = 0;
+        }
+    }
+
+    fn side_file_zoom(&mut self, delta: i8) {
+        const ZOOMS: &[f32] = &[0.25, 0.35, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
+        let Some(sf) = self.side_file.as_mut() else { return };
+        if !sf.preview_is_pdf() {
+            return;
+        }
+        let old = sf.pdf_zoom;
+        let next = if delta == 0 {
+            1.0
+        } else if delta > 0 {
+            ZOOMS.iter().copied().find(|&z| z > old + 0.01).unwrap_or(4.0)
+        } else {
+            ZOOMS.iter().copied().rfind(|&z| z < old - 0.01).unwrap_or(0.25)
+        };
+        if (next - old).abs() < 0.001 {
+            return;
+        }
+        let is_book = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::PdfDoc(_))));
+        sf.pdf_zoom = next;
+        if let Some(area) = sf.area {
+            let ratio = next / old.max(0.1);
+            let vw = area.width as f32;
+            let vh = area.height as f32;
+            if next <= 1.01 {
+                sf.pan_x = 0;
+                if is_book {
+                    let cy = (sf.scroll as f32 + vh * 0.5) * ratio - vh * 0.5;
+                    sf.scroll = cy.max(0.0).round() as usize;
+                } else {
+                    sf.scroll = 0;
+                }
+            } else {
+                let cx = (sf.pan_x as f32 + vw * 0.5) * ratio - vw * 0.5;
+                let cy = (sf.scroll as f32 + vh * 0.5) * ratio - vh * 0.5;
+                sf.pan_x = cx.max(0.0).round() as usize;
+                sf.scroll = cy.max(0.0).round() as usize;
+            }
+            sf.shown_pan_x = sf.pan_x as f32;
+            sf.shown_scroll = sf.scroll as f32;
+        } else if next <= 1.01 {
+            sf.pan_x = 0;
+            sf.shown_pan_x = 0.0;
+            if !is_book {
+                sf.scroll = 0;
+                sf.shown_scroll = 0.0;
+            }
+        }
+    }
+
+    pub fn spawn_side_file_pdf_prefetch(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = &mut sf.preview else { return };
+        if !book.loading.is_empty() {
+            return;
+        }
+        let pages = book.missing_around(book.current_page, 24);
+        if pages.is_empty() {
+            return;
+        }
+        for &p in &pages {
+            book.loading.insert(p);
+        }
+        let path = sf.path.clone();
+        let serial = sf.serial;
+        let out = self.out.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::spawn_blocking(move || {
+                crate::docpdf::render_pages_batch(&path, &pages, |page, res| {
+                    let _ = out.send(Msg::SideFilePdfPage {
+                        serial,
+                        page,
+                        result: res.map(crate::explorer::Picture::new),
+                    });
+                });
+            });
+        } else {
+            crate::docpdf::render_pages_batch(&path, &pages, |page, res| {
+                let _ = out.send(Msg::SideFilePdfPage {
+                    serial,
+                    page,
+                    result: res.map(crate::explorer::Picture::new),
+                });
+            });
+        }
+    }
+
+    fn side_file_pdf_page(&mut self, delta: isize) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        if let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = &mut sf.preview {
+            let pages = book.pages();
+            if pages == 0 {
+                return;
+            }
+            let target = book.current_page.saturating_add_signed(delta).min(pages - 1);
+            if let Some(area) = sf.area {
+                let (layout, total_h, _) = book.layout(area.width, area.height, sf.pdf_zoom);
+                if let Some(&(y_start, _, _)) = layout.get(target) {
+                    sf.scroll = y_start.min(total_h.saturating_sub(area.height as usize));
+                }
+            }
+            book.current_page = target;
+            self.spawn_side_file_pdf_prefetch();
+            return;
+        }
+        let Some(Ok(crate::explorer::Preview::Pdf { index, pages, .. })) = &sf.preview else { return };
+        let page = index.saturating_add_signed(delta).min(pages.saturating_sub(1));
+        if page != *index {
+            let path = sf.path.clone();
+            sf.preview = None;
+            sf.scroll = 0;
+            sf.shown_scroll = 0.0;
+            sf.pan_x = 0;
+            sf.shown_pan_x = 0.0;
+            sf.pdf_max_pan = (0, 0);
+            self.side_file_serial += 1;
+            let serial = self.side_file_serial;
+            sf.serial = serial;
+            self.spawn_side_file_load(serial, path, page);
+        }
+    }
+
+    fn side_file_install_pdf(&mut self) {
+        let Some(sf) = self.side_file.as_mut() else { return };
+        let Some(Ok(crate::explorer::Preview::PdfNeedsEngine { installing: false })) = sf.preview else { return };
+        sf.preview = Some(Ok(crate::explorer::Preview::PdfNeedsEngine { installing: true }));
+        let path = sf.path.clone();
+        let serial = sf.serial;
+        let out = self.out.clone();
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [255; 3],
+        };
+        tokio::task::spawn_blocking(move || {
+            let result = crate::pdfium::install().and_then(|_| crate::explorer::read_side_file_preview(&path, 0, under));
+            let _ = out.send(Msg::SideFile(serial, result));
+        });
+    }
+
+    fn files_key(&mut self, k: KeyEvent) -> bool {
+        if !matches!(self.view, View::Files) {
+            return false;
+        }
+        if matches!(k.modifiers, KeyModifiers::CONTROL | KeyModifiers::SUPER) {
+            match k.code {
+                KeyCode::Char('c') => {
+                    if let Some(path) = self.explorer.selected.clone() {
+                        self.file_transfer(crate::file_transfer::Request::Copy(path));
+                    } else {
+                        self.say("Select a file to copy");
+                    }
+                    return true;
+                }
+                KeyCode::Char('v') => {
+                    self.paste_files(self.paste_dir(self.explorer.selected.as_deref()), None);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
             return false;
         }
         if k.code == KeyCode::Esc {
@@ -2868,11 +4412,37 @@ impl App {
             }
             return true;
         }
-        if matches!(k.code, KeyCode::Left | KeyCode::Right)
-            && self.explorer.preview_path.as_deref().and_then(crate::doc::kind_of) == Some(crate::doc::Kind::Pdf)
-        {
-            self.explorer.pdf_page(if k.code == KeyCode::Left { -1 } else { 1 }, &self.out);
-            return true;
+        if matches!(k.code, KeyCode::Left | KeyCode::Right) {
+            let delta = if k.code == KeyCode::Left { -1 } else { 1 };
+            if matches!(&self.explorer.preview, Some(Ok(crate::explorer::Preview::Pdf { .. }))) {
+                self.explorer.pdf_page(delta, &self.out);
+                return true;
+            }
+            if matches!(&self.explorer.preview, Some(Ok(crate::explorer::Preview::Doc(d))) if d.doc.pages.len() > 1) {
+                self.explorer.doc_page(delta);
+                return true;
+            }
+        }
+        if let Some(play) = self.explorer.video_mut() {
+            match k.code {
+                KeyCode::Char(' ') => {
+                    play.toggle_pause();
+                    return true;
+                }
+                KeyCode::Char('r') => {
+                    play.seek_to(0.0);
+                    return true;
+                }
+                KeyCode::Char('l') => {
+                    play.toggle_loop();
+                    return true;
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    play.seek_by(if k.code == KeyCode::Left { -5.0 } else { 5.0 });
+                    return true;
+                }
+                _ => {}
+            }
         }
         if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
             let page = self.explorer.preview_area.or(self.explorer.tree_area).map_or(1, |r| r.height.max(1));
@@ -2889,7 +4459,10 @@ impl App {
             KeyCode::Enter | KeyCode::Right => {
                 if let Some((entry, _)) = rows.get(index) {
                     let path = entry.path.clone();
-                    if k.code == KeyCode::Enter || !self.explorer.expanded.contains(&path) {
+                    if k.code == KeyCode::Enter && entry.kind == crate::explorer::Kind::File {
+                        self.open_file_mode(path, None, true);
+                        return true;
+                    } else if k.code == KeyCode::Enter || !self.explorer.expanded.contains(&path) {
                         self.open_file_preview(path);
                     } else if rows.get(index + 1).is_some_and(|(_, depth)| *depth > rows[index].1) {
                         self.explorer.selected = Some(rows[index + 1].0.path.clone());
@@ -3431,10 +5004,15 @@ impl App {
                 let (id, dir, cmd, out) = (t.meta.id, t.meta.cwd.clone(), cmd.clone(), self.out.clone());
                 self.check_serial += 1;
                 let serial = self.check_serial;
+                let (done_tx, done_rx) = tokio::sync::watch::channel(false);
                 let h = tokio::spawn(async move {
+                    let _done = DoneGuard(Some(done_tx));
                     let (ok, tail) = crate::drive::run_check(dir, cmd).await;
                     let _ = out.send(Msg::Check(id, serial, ok, tail));
                 });
+                let slot = self.task_waiters.entry(id).or_default();
+                slot.retain(|w| !*w.borrow());
+                slot.push(done_rx);
                 if let Some((_, old)) = self.checks.insert(id, (serial, h.abort_handle())) { old.abort(); }
                 self.dirty = true;
             }
@@ -4256,23 +5834,26 @@ impl App {
         }
     }
 
-    fn cancel_bash_for(&mut self, room: ThreadId) {
+    fn cancel_bash_for(&mut self, room: ThreadId) -> Vec<tokio::sync::watch::Receiver<bool>> {
         let keys: Vec<String> = self
             .bash_procs
             .iter()
-            .filter(|(_, (r, _, _))| *r == room)
+            .filter(|(_, (r, _, _, _))| *r == room)
             .map(|(k, _)| k.clone())
             .collect();
+        let mut waiters = Vec::new();
         for key in keys {
             self.bash_routes.remove(&key);
-            if let Some((_, root_id, cancel)) = self.bash_procs.remove(&key) {
+            if let Some((_, root_id, cancel, done)) = self.bash_procs.remove(&key) {
                 cancel.cancel();
+                waiters.push(done);
                 if let Some(r) = self.idx(root_id) {
                     self.threads[r].procs.retain(|p| p.0 != key);
                     self.threads[r].proc_tail.remove(&key);
                 }
             }
         }
+        waiters
     }
 
     /// Deterministically bind a running `kiln-bash-*` call `key` to its matching running Bash block
@@ -4362,14 +5943,16 @@ impl App {
             let detail = crate::provider::preview(&args);
             let label = crate::provider::one_line(&cmd, 200);
             let cancel = std::sync::Arc::new(crate::tools::BashCancel::new());
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
             self.threads[root].procs.push((key.clone(), label, Instant::now()));
-            self.bash_procs.insert(key.clone(), (room, root_id, cancel.clone()));
+            self.bash_procs.insert(key.clone(), (room, root_id, cancel.clone(), done_rx));
             self.resolve_bash_block(room, &key, &detail);
             self.dirty = true;
             let out_tx = self.out.clone();
             let admission_bg = admission.clone();
             let name_bg = name.clone();
             tokio::task::spawn_blocking(move || {
+                let _done = DoneGuard(Some(done_tx));
                 let res = crate::tools::bash_streaming(
                     &cmd,
                     &cwd,
@@ -4714,17 +6297,91 @@ impl App {
         self.flash = Some((s.into(), Instant::now()));
     }
 
-    fn open_video(&mut self, raw: &str) {
+    fn resolve_video_path(&self, raw: &str) -> PathBuf {
         let raw = raw.trim().trim_matches('"');
-        let path = if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(rest) = raw.strip_prefix("~/") {
             dirs::home_dir().unwrap_or_default().join(rest)
         } else {
             let p = PathBuf::from(raw);
-            if p.is_absolute() { p } else { self.cwd.join(p) }
+            if p.is_absolute() { p } else { self.workspace_dir().join(p) }
+        }
+    }
+
+    fn workspace_videos(&self) -> Vec<(String, u64)> {
+        let root = self.workspace_dir().to_path_buf();
+        if let Some((cached_root, at, list)) = self.video_cache.borrow().as_ref() {
+            if cached_root == &root && at.elapsed() < Duration::from_secs(3) {
+                return list.clone();
+            }
+        }
+        let list = crate::video::discover_videos(&root);
+        *self.video_cache.borrow_mut() = Some((root, Instant::now(), list.clone()));
+        list
+    }
+
+    fn fmt_video_size(bytes: u64) -> String {
+        if bytes >= 1_000_000_000 {
+            format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+        } else if bytes >= 1_000_000 {
+            format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+        } else if bytes >= 1_000 {
+            format!("{} KB", bytes / 1_000)
+        } else {
+            format!("{bytes} B")
+        }
+    }
+
+    fn video_choices(&self, query: &str) -> Vec<Item> {
+        let q = query.trim().trim_matches('"');
+        let items: Vec<Item> = self
+            .workspace_videos()
+            .into_iter()
+            .map(|(rel, bytes)| {
+                let ext = Path::new(&rel).extension().and_then(|e| e.to_str()).unwrap_or("video").to_ascii_lowercase();
+                let detail = format!("{} · {ext}", Self::fmt_video_size(bytes));
+                let cmd = format!("video \"{rel}\"");
+                Item::new(rel, detail, Act::Run(cmd)).hint("play")
+            })
+            .collect();
+        let mut filtered = menu::filter(items, q);
+        if !q.is_empty() {
+            let resolved = self.resolve_video_path(q);
+            if resolved.is_file() {
+                let exact = filtered.first().is_some_and(|i| i.label.eq_ignore_ascii_case(q) || self.resolve_video_path(&i.label) == resolved);
+                if !exact {
+                    filtered.insert(0, Item::new(q, "open path in popup", Act::Run(format!("video \"{q}\""))).hint("play"));
+                }
+            }
+        }
+        filtered
+    }
+
+    fn video_data(&self, m: &Menu) -> MenuData {
+        let mut items = self.video_choices(&m.query);
+        let q = m.query.trim().trim_matches('"');
+        let has_videos = !items.is_empty();
+        if !has_videos && !q.is_empty() {
+            items.push(Item::new(format!("Open {q}"), "play path in popup", Act::Run(format!("video \"{q}\""))).hint("play"));
+        }
+        let placeholder = if has_videos || !q.is_empty() {
+            "Search videos in this folder or type a path…"
+        } else {
+            "No videos in this folder · type a path to play…"
         };
+        MenuData {
+            items,
+            placeholder: placeholder.into(),
+            keys: vec![("↵".into(), "play".into()), ("↑↓".into(), "move".into()), ("esc".into(), "close".into())],
+            ..Default::default()
+        }
+    }
+
+    fn open_video(&mut self, raw: &str) {
+        let path = self.resolve_video_path(raw);
         match crate::video::Play::open(&path) {
             Ok(play) => {
-                self.say(format!("playing {} \u{00b7} esc stops", play.title));
+                self.say(format!("playing {} \u{00b7} space pauses \u{00b7} esc closes", play.title));
+                self.video_area = None;
                 self.video = Some(play);
             }
             Err(e) => self.say(e),
@@ -4736,6 +6393,10 @@ impl App {
         if let (Some(store), Some(t)) = (self.store.as_mut(), self.threads.get_mut(i)) {
             let from = if t.loaded { Some(t.dirty_from.min(t.blocks.len())) } else { None };
             if store.save_at(&t.meta, &t.blocks, from, t.updated).is_ok() {
+                let id = t.meta.id;
+                let note = t.pending_note.clone();
+                let sides = t.from_side.clone();
+                let _ = store.save_notes(id, note.as_deref(), &sides);
                 t.dirty_from = usize::MAX;
                 self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
             }
@@ -4829,6 +6490,30 @@ impl App {
         match msg {
             Msg::Attachment(result) => self.finish_attachment(result),
             Msg::Explorer(update) => self.explorer.update(update),
+            Msg::FileTransfer(update) => match update {
+                crate::file_transfer::Update::Notice(text) => self.say(text),
+                crate::file_transfer::Update::Pasted { root, dir, files, error } => {
+                    if let Some(last) = files.last() {
+                        if root == self.explorer.root {
+                            if matches!(self.view, View::Files)
+                                && self.paste_dir(self.explorer.selected.as_deref()) == dir
+                            {
+                                if dir != root { self.explorer.expanded.insert(dir.clone()); }
+                                self.explorer.selected = Some(last.clone());
+                            }
+                            self.explorer.read_folder(dir.clone(), &self.out);
+                        }
+                        let pasted = if files.len() == 1 { crate::file_transfer::name(last) } else { format!("{} files", files.len()) };
+                        let folder = dir.strip_prefix(&root).ok().filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| root.file_name().map(Path::new).unwrap_or(&root));
+                        let mut message = format!("Pasted {pasted} into {}", folder.display());
+                        if let Some(e) = error { message.push_str(&format!(" · {e}")); }
+                        self.say(message);
+                    } else if let Some(e) = error {
+                        self.say(e);
+                    }
+                }
+            },
             Msg::Connection(serial, name, status) => {
                 if serial == self.auth_serial {
                     let selected = self.welcome && self.connection.and_then(|i| self.installed.get(i)).is_some_and(|(n,_)| n == &name);
@@ -4855,9 +6540,10 @@ impl App {
             Msg::Catalog(agent, models) => {
                 self.discovering.remove(&agent);
                 if !models.is_empty() {
+                    let picked = self.model_selection();
                     self.catalog.insert(agent, models);
                     write_json("models.json", &self.catalog);
-                    self.fix_effort();
+                    self.restore_model_selection(picked);
                 }
             }
             Msg::Agent(id, ev) => self.on_agent(id, ev),
@@ -4905,6 +6591,14 @@ impl App {
                 } else {
                     self.imports = found;
                     self.open_menu(MenuKind::Import);
+                }
+            }
+            Msg::Dirty(id, dirty) => {
+                if let Some(t) = self.idx(id).and_then(|i| self.threads.get_mut(i)) {
+                    if t.dirty != dirty {
+                        t.dirty = dirty;
+                        self.dirty = true;
+                    }
                 }
             }
             Msg::Worktrees(res) => {
@@ -4979,6 +6673,19 @@ impl App {
                     }
                 }
                 self.refresh_worktrees();
+            }
+            Msg::WorktreeReleased { serial, path, note, cancelled } => {
+                if self.releasing_worktrees.get(&path).is_some_and(|r| r.serial == serial) {
+                    self.releasing_worktrees.remove(&path);
+                }
+                if !cancelled {
+                    if let Some(note) = note {
+                        self.say(note);
+                    }
+                    if matches!(self.view, View::Worktrees { .. }) {
+                        self.refresh_worktrees();
+                    }
+                }
             }
             Msg::GitGraph { repo, all_branches, hidden, res } => {
                 let should_load = if let View::GitGraph(st) = &mut self.view {
@@ -5266,6 +6973,72 @@ impl App {
                     }
                 }
             }
+            Msg::FileContents(Ok(text)) => {
+                copy_text(&text);
+                self.say("copied file contents");
+            }
+            Msg::FileContents(Err(e)) => self.say(format!("couldn't copy file contents: {e}")),
+            Msg::SideFile(serial, result) => {
+                if let Some(sf) = self.file_by_serial(serial) {
+                    sf.layout = None;
+                    sf.edit = None;
+                    sf.dirty = false;
+                    sf.discard_armed = false;
+                    sf.csv = match (&result, crate::csv::delim_of(&sf.path)) {
+                        (Ok(crate::explorer::Preview::Text(text)), Some(delim)) => {
+                            let sheet = crate::csv::Sheet::parse(&text.contents, delim);
+                            let sel_row = usize::from(sheet.rows.len() > 1);
+                            Some(CsvView {
+                                sheet,
+                                sel_row,
+                                sel_col: 0,
+                                col_offset: 0,
+                                col_widths: Vec::new(),
+                                editing: None,
+                                confirm_del: None,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let (Ok(crate::explorer::Preview::Text(text)), Some(line)) = (&result, sf.target_line) {
+                        if let Some(csv) = &mut sf.csv {
+                            let max_r = csv.sheet.rows.len().saturating_sub(1);
+                            csv.sel_row = line.saturating_sub(1).min(max_r);
+                            sf.scroll = csv.sel_row.saturating_sub(2);
+                        } else {
+                            let total = text.contents.lines().count();
+                            sf.scroll = line.saturating_sub(1).min(total.saturating_sub(1));
+                        }
+                    }
+                    sf.preview = Some(result);
+                    sf.shown_scroll = sf.scroll as f32;
+                    sf.shown_pan_x = sf.pan_x as f32;
+                    self.spawn_side_file_pdf_prefetch();
+                    self.dirty = true;
+                }
+            }
+            Msg::SideFilePdfPage { serial, page, result } => {
+                if let Some(sf) = self.file_by_serial(serial)
+                    && let Some(Ok(crate::explorer::Preview::PdfDoc(book))) = &mut sf.preview
+                {
+                    book.loading.remove(&page);
+                    match result {
+                        Ok(pic) if page < book.pictures.len() => {
+                            book.pictures[page] = Some(pic);
+                            book.errors.remove(&page);
+                            book.trim_far(book.current_page, 28);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            book.errors.insert(page, e);
+                        }
+                    }
+                    if book.loading.is_empty() {
+                        self.spawn_side_file_pdf_prefetch();
+                    }
+                    self.dirty = true;
+                }
+            }
             Msg::GitDone(id, res) => {
                 let flash = match &res {
                     Ok(s) => s.lines().next().unwrap_or("done").to_string(),
@@ -5412,6 +7185,7 @@ impl App {
                     t.push(Block::Notice("interrupted".into()));
                 }
                 t.busy = false;
+                t.dirty_at = None;
                 t.since = Instant::now();
                 t.updated = unix_now();
                 let sent = t.sent_at.take();
@@ -5482,6 +7256,7 @@ impl App {
                     }
                 }
                 t.turn_tokens = t.meta.tokens;
+                let reply_from = t.turn_from;
                 t.turn_from = t.blocks.len();
                 let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
                 self.save(i);
@@ -5489,6 +7264,7 @@ impl App {
                 self.delegate_done(i, if stopped { "stopped" } else { "done" });
                 if !stopped {
                     self.maybe_auto_evolve(i);
+                    self.report_side(i, reply_from);
                 }
                 if let Some((text, images)) = next {
                     self.send_prompt(i, text, images);
@@ -5510,16 +7286,21 @@ impl App {
                 let name = t.meta.kind.name().to_string();
                 t.models = m.clone();
                 if self.catalog.get(&name) != Some(&m) {
+                    let picked = self.model_selection();
                     self.catalog.insert(name, m);
                     write_json("models.json", &self.catalog);
-                    self.fix_effort();
+                    self.restore_model_selection(picked);
                 }
             }
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
             AgentEvent::Error(e) => {
+                let lost = session_gone(&e);
                 if !t.interrupting {
                     t.failed = true;
                     t.push(Block::Error(e));
+                }
+                if lost {
+                    self.drop_dead_session(i);
                 }
             }
             AgentEvent::Plan(steps) => t.plan = steps,
@@ -5540,12 +7321,16 @@ impl App {
                 t.approvals.clear();
                 let was = t.delegated;
                 if why != "stopped" {
+                    let lost = session_gone(&why);
                     t.failed = true;
                     t.push(Block::Error(format!("{} {why}", t.meta.kind.name())));
                     // A crashed agent should not be woken again and again by its loop or goal.
                     if let Some(d) = t.meta.drive.as_mut().filter(|d| !d.paused()) {
                         d.set_paused(true);
                         t.push(Block::Notice("agent exited; loop/goal paused".into()));
+                    }
+                    if lost {
+                        self.drop_dead_session(i);
                     }
                 }
                 if was.is_some() {
@@ -5813,6 +7598,7 @@ impl App {
             native: !research && t.meta.native,
             research,
             discover: false,
+            recover: t.meta.session.as_ref().filter(|s| !s.is_empty()).map(|_| transcript(t, 12_000)),
         };
         if research {
             return spec;
@@ -5866,12 +7652,16 @@ impl App {
         }
         crate::perf::mark("spawn", t.meta.id);
         t.generation += 1;
+        t.proc_waiters.retain(|w| !*w.borrow());
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        t.proc_waiters.push(done_rx);
         let (id, generation, out) = (t.meta.id, t.generation, self.out.clone());
         let (relay, mut events) = tokio::sync::mpsc::unbounded_channel();
         t.tx = Some(provider::spawn(id, spec, relay));
         tokio::spawn(async move {
+            let _done = DoneGuard(Some(done_tx));
             while let Some(Msg::Agent(_, event)) = events.recv().await {
-                if out.send(Msg::Routed(id, generation, event)).is_err() { break; }
+                let _ = out.send(Msg::Routed(id, generation, event));
             }
         });
     }
@@ -6016,16 +7806,7 @@ impl App {
         let mut cwd = cwd.unwrap_or_else(|| self.cwd.clone());
         let mut branch = git::root(&cwd).and_then(|_| git::branch(&cwd));
         if worktree {
-            match git::root(&cwd) {
-                Some(root) => match git::add_worktree(&root, &format!("t{id}")) {
-                    Ok((path, b)) => {
-                        cwd = path;
-                        branch = Some(b);
-                    }
-                    Err(e) => self.say(format!("worktree failed: {e}")),
-                },
-                None => self.say("not a git repo; worktree skipped"),
-            }
+            self.place_worktree(&mut cwd, &mut branch, id, false);
         }
         let meta = ThreadMeta {
             id,
@@ -6070,8 +7851,7 @@ impl App {
             t.push(Block::Notice("routing through billion-context; Claude Remote Control is unavailable in this mode".into()));
         }
         self.threads.push(t);
-        let i = self.threads.len() - 1;
-        self.set_focus(i);
+        self.focus_thread(self.threads.len() - 1, true);
         self.focus
     }
 
@@ -6110,6 +7890,8 @@ impl App {
             || !t.procs.is_empty()
             || !t.approvals.is_empty()
             || t.renamed
+            || t.parked_file.is_some()
+            || self.side_file.as_ref().is_some_and(|sf| sf.owner == Some(t.meta.id))
             || t.meta.drive.is_some()
             || t.meta.standing.is_some()
             || t.handoff.is_some()
@@ -6129,14 +7911,9 @@ impl App {
         let id = self.threads[root].meta.id;
         self.cancel_comparison(root);
         let t = self.threads.remove(root);
-        self.kernels.remove(&t.meta.id);
-        self.cancel_bash_for(t.meta.id);
-        if let Some((_, check)) = self.checks.remove(&t.meta.id) {
-            check.abort();
-        }
-        if let Some((_, job)) = self.evolve_jobs.remove(&t.meta.id) {
-            job.abort();
-        }
+        let cwd = t.meta.cwd.clone();
+        let branch = t.meta.branch.clone();
+        let waiters = self.take_thread_waiters(t);
         if let Some(s) = self.store.as_mut() {
             let _ = s.delete(id);
         }
@@ -6148,7 +7925,9 @@ impl App {
             self.focus -= 1;
         } else if self.focus == root {
             self.focus = self.top().last().copied().unwrap_or(0);
+            self.sync_file_tab();
         }
+        self.release_worktree(&cwd, branch.as_deref(), false, waiters);
     }
 
     fn prune_focused_unused_room(&mut self) {
@@ -6175,6 +7954,10 @@ impl App {
     }
 
     fn set_focus(&mut self, i: usize) {
+        self.focus_thread(i, false);
+    }
+
+    fn focus_thread(&mut self, i: usize, keep_panel: bool) {
         if i < self.threads.len() {
             let changed = i != self.focus;
             let (old_root_id, old_cwd) = if changed {
@@ -6198,7 +7981,7 @@ impl App {
                 self.left = Some(new_root_id);
                 self.split = Some(id);
                 self.launcher = false;
-            } else if self.launcher {
+            } else if self.launcher || (keep_panel && self.split.is_some()) {
                 self.left = Some(id);
             } else if self.left != Some(id) && self.split != Some(id) && self.workspace_tab().is_some() {
                 // Another room, and the panel was a chat beside the one we left.
@@ -6216,6 +7999,7 @@ impl App {
             }
             let i = self.idx(id).unwrap_or(0);
             self.focus = i;
+            self.sync_file_tab();
             if changed {
                 self.side_scroll = None;
                 self.unstash(i);
@@ -6239,6 +8023,12 @@ impl App {
             if i != root_now {
                 let lane = self.threads[i].meta.id;
                 self.note_dock(DockTab::Lane(lane));
+            }
+            if changed {
+                let show: Vec<usize> = (0..self.threads.len()).filter(|&j| self.on_screen(j)).collect();
+                for j in show {
+                    self.threads[j].dirty_at = None;
+                }
             }
         }
     }
@@ -6330,6 +8120,7 @@ impl App {
                 }
                 Action::None
             }
+            View::File => Action::None,
         };
         match action {
             Action::None => {}
@@ -6419,8 +8210,8 @@ impl App {
         }
         self.launcher = false;
         match c {
-            's' => self.open_lane(false, None, None),
-            'k' => self.open_lane(true, None, None),
+            's' => self.open_lane(false, None, None, false),
+            'k' => self.open_lane(true, None, None, false),
             'c' => self.open_changes(),
             'g' => self.open_git_graph(),
             'f' => self.open_files(),
@@ -6493,16 +8284,20 @@ impl App {
             }
         }
         gone.sort_unstable_by(|a, b| b.cmp(a));
+        let mut trees: Vec<(PathBuf, Option<String>, Vec<tokio::sync::watch::Receiver<bool>>)> = Vec::new();
         for j in gone {
             self.cancel_comparison(j);
             let t = self.threads.remove(j);
-            self.kernels.remove(&t.meta.id);
-            self.cancel_bash_for(t.meta.id);
-            if let Some((_, check)) = self.checks.remove(&t.meta.id) {
-                check.abort();
-            }
-            if let Some((_, job)) = self.evolve_jobs.remove(&t.meta.id) {
-                job.abort();
+            let cwd = t.meta.cwd.clone();
+            let branch = t.meta.branch.clone();
+            let waiters = self.take_thread_waiters(t);
+            if let Some(existing) = trees.iter_mut().find(|(p, _, _)| *p == cwd) {
+                if existing.1.is_none() {
+                    existing.1 = branch;
+                }
+                existing.2.extend(waiters);
+            } else {
+                trees.push((cwd, branch, waiters));
             }
         }
         if let Some(s) = self.store.as_mut() {
@@ -6518,6 +8313,7 @@ impl App {
         }
         // Stay where you were; if that was the room that went, land on the next newest.
         self.focus = keep.and_then(|k| self.idx(k)).or_else(|| self.top().last().copied()).unwrap_or(0);
+        self.sync_file_tab();
         self.view = View::Chat;
         if self.threads.is_empty() {
             self.welcome = true;
@@ -6528,6 +8324,9 @@ impl App {
             self.unstash(self.focus);
         }
         self.say(if archive { format!("archived {title} · /archived brings it back") } else { format!("deleted {title}") });
+        for (cwd, branch, waiters) in trees {
+            self.release_worktree(&cwd, branch.as_deref(), archive, waiters);
+        }
     }
 
     /// Archive or delete one side chat. The room it hangs off stays open.
@@ -6536,19 +8335,14 @@ impl App {
         let id = t.meta.id;
         let parent = t.meta.parent;
         let title = t.meta.title.clone();
+        let cwd = t.meta.cwd.clone();
+        let branch = t.meta.branch.clone();
         if archive {
             self.save(i);
         }
         self.cancel_comparison(i);
         let t = self.threads.remove(i);
-        self.kernels.remove(&t.meta.id);
-        self.cancel_bash_for(t.meta.id);
-        if let Some((_, check)) = self.checks.remove(&t.meta.id) {
-            check.abort();
-        }
-        if let Some((_, job)) = self.evolve_jobs.remove(&t.meta.id) {
-            job.abort();
-        }
+        let waiters = self.take_thread_waiters(t);
         if let Some(s) = self.store.as_mut() {
             let _ = if archive { s.set_archived(id, true) } else { s.delete(id) };
         }
@@ -6560,6 +8354,7 @@ impl App {
             self.close_panel();
         }
         self.focus = parent.and_then(|p| self.idx(p)).or_else(|| self.top().last().copied()).unwrap_or(0);
+        self.sync_file_tab();
         self.view = View::Chat;
         if self.threads.is_empty() {
             self.welcome = true;
@@ -6570,6 +8365,7 @@ impl App {
             self.unstash(self.focus);
         }
         self.say(if archive { format!("archived {title} \u{00b7} /archived brings it back") } else { format!("deleted {title}") });
+        self.release_worktree(&cwd, branch.as_deref(), archive, waiters);
     }
 
     /// Bring an archived room or side chat back and open it.
@@ -6579,6 +8375,24 @@ impl App {
         let _ = s.set_archived(id, false);
         self.search_store_epoch = self.search_store_epoch.wrapping_add(1);
         self.load_room_into_memory(parent.unwrap_or(id));
+        let reattach_ids: Vec<ThreadId> = if parent.is_none() {
+            self.threads
+                .iter()
+                .filter(|t| t.meta.id == id || t.meta.parent == Some(id))
+                .map(|t| t.meta.id)
+                .collect()
+        } else {
+            vec![id]
+        };
+        let mut focus_note: Option<String> = None;
+        for tid in reattach_ids {
+            if let Some(idx) = self.idx(tid) {
+                let n = self.reattach_worktree(idx);
+                if tid == id {
+                    focus_note = n;
+                }
+            }
+        }
         if let Some(i) = self.idx(id) {
             self.welcome = false;
             self.view = View::Chat;
@@ -6587,7 +8401,53 @@ impl App {
             self.threads[i].updated = unix_now();
             self.save(i);
             let title = self.threads[i].meta.title.clone();
-            self.say(format!("restored {title}"));
+            self.say(match focus_note {
+                Some(n) => format!("restored {title} \u{00b7} {n}"),
+                None => format!("restored {title}"),
+            });
+        }
+    }
+
+    /// Archive removed a clean kiln worktree. Put that checkout back on its branch,
+    /// cancelling or waiting on any in-flight background removal first.
+    fn reattach_worktree(&mut self, i: usize) -> Option<String> {
+        let cwd = self.threads[i].meta.cwd.clone();
+        let branch = self.threads[i].meta.branch.clone();
+        let base = self.worktrees_dir();
+        if !cwd.starts_with(&base) {
+            return None;
+        }
+        if let Some(rel) = self.releasing_worktrees.remove(&cwd) {
+            rel.cancel_and_wait_if_removing();
+        }
+        if cwd.exists() {
+            git::forget_origin(&cwd);
+            if let Some(b) = git::branch(&cwd) {
+                if self.threads[i].meta.branch.as_deref() != Some(b.as_str()) {
+                    self.threads[i].meta.branch = Some(b);
+                    self.save(i);
+                }
+            }
+            self.threads[i].dirty_at = None;
+            return None;
+        }
+        let Some(repo) = git::read_origin(&cwd).filter(|p| p.exists()) else {
+            return Some("checkout is gone".into());
+        };
+        let Some(branch) = branch.filter(|b| !b.is_empty()) else {
+            return Some("checkout is gone".into());
+        };
+        match git::attach_worktree(&repo, &cwd, &branch) {
+            Ok(note) => {
+                git::forget_origin(&cwd);
+                if let Some(b) = git::branch(&cwd) {
+                    self.threads[i].meta.branch = Some(b);
+                }
+                self.threads[i].dirty_at = None;
+                self.save(i);
+                Some(note)
+            }
+            Err(e) => Some(format!("checkout is gone: {e}")),
         }
     }
 
@@ -6599,8 +8459,12 @@ impl App {
             self.next_id = self.next_id.max(m.id + 1);
             if self.idx(m.id).is_none() {
                 let stopped = m.stopped;
+                let id = m.id;
                 let mut t = Thread::new(m, Vec::new(), false);
                 t.stopped = stopped;
+                let (note, sides) = s.notes(id);
+                t.pending_note = note;
+                t.from_side = sides;
                 t.updated = updated;
                 let ago = Duration::from_secs(now.saturating_sub(updated));
                 t.since = Instant::now().checked_sub(ago).unwrap_or(t.since);
@@ -6616,7 +8480,7 @@ impl App {
         let root = &self.threads[self.root_of(i)].meta;
         let title = root.title.clone();
         let folder = root.folder;
-        match self.open_lane_at(i, true, None, None, true) {
+        match self.open_lane_at(i, true, None, None, true, false) {
             Ok(j) => {
                 let t = &mut self.threads[j];
                 t.meta.parent = None;
@@ -6673,7 +8537,12 @@ impl App {
                 self.ensure_loaded(i);
                 self.copy_last();
             }
-            "folder" => self.open_folders(Folders::Move(self.threads[i].meta.id)),
+            "folder" => {
+                if self.threads[i].meta.parent.is_some() {
+                    return self.say("a side chat stays in its room");
+                }
+                self.open_folders(Folders::Move(self.threads[i].meta.id));
+            }
             "archive" => self.remove_room(i, true),
             "delete" => self.remove_room(i, false),
             _ => {}
@@ -6691,6 +8560,203 @@ impl App {
             KeyCode::Char(c) => {
                 if let Some(p) = ROOM_ACTIONS.iter().position(|a| a.1 == c) {
                     self.room_act(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_external_path(&mut self, path: &Path) {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let ok = std::process::Command::new(opener)
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        self.say(if ok { format!("opened {name} in its app") } else { format!("couldn't open {name}: no {opener}") });
+    }
+
+    fn paste_dir(&self, target: Option<&Path>) -> PathBuf {
+        let tree = &self.explorer;
+        let Some(path) = target else { return tree.root.clone() };
+        if path == tree.root || tree.rows().iter().any(|(e, _)| e.path == path && e.kind == crate::explorer::Kind::Folder) {
+            path.to_owned()
+        } else {
+            path.parent().unwrap_or(&tree.root).to_owned()
+        }
+    }
+
+    fn file_transfer(&mut self, request: crate::file_transfer::Request) {
+        let tx = self.file_transfers.get_or_insert_with(|| crate::file_transfer::start(self.out.clone()));
+        if tx.send(request).is_err() {
+            self.file_transfers = None;
+            self.say("File transfer worker stopped · try again");
+        }
+    }
+
+    fn paste_files(&mut self, dir: PathBuf, paths: Option<Vec<PathBuf>>) {
+        self.file_transfer(crate::file_transfer::Request::Paste { root: self.explorer.root.clone(), dir, paths });
+    }
+
+    fn copy_file_contents(&mut self, path: PathBuf) {
+        let out = self.out.clone();
+        std::thread::spawn(move || {
+            let result = crate::explorer::contents_to_copy(&path);
+            let _ = out.send(Msg::FileContents(result));
+        });
+    }
+
+    pub fn reveal_in_finder(&mut self, path: &Path) {
+        let (prog, args) = reveal_command(path);
+        let ok = std::process::Command::new(prog)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+        self.say(if ok { format!("revealed {name} in Finder") } else { format!("couldn't reveal {name}: no {prog}") });
+    }
+
+    fn file_target_at(&self, col: u16, row: u16) -> Option<(PathBuf, Option<usize>)> {
+        let hit = |r: &Rect| col >= r.x && col < r.right() && row >= r.y && row < r.bottom();
+        for (r, h) in self.hits.iter().rev() {
+            if !hit(r) {
+                continue;
+            }
+            match h {
+                Hit::FileEntry(p) | Hit::FileSideOpen(p) | Hit::FileSideOpenFull(p) | Hit::FileOptions(p) | Hit::FileCopyContents(p) => {
+                    return Some((p.clone(), None));
+                }
+                Hit::ChatFile { room, text } => {
+                    if let Some(res) = self.resolve_file_ref(*room, text) {
+                        return Some(res);
+                    }
+                }
+                Hit::ChatLink { room, block, line, width, col: span_col } => {
+                    let url = self.threads.get(*room).and_then(|t| match t.blocks.get(*block) {
+                        Some(Block::Assistant(s)) | Some(Block::User(s)) | Some(Block::Notice(s)) => {
+                            crate::md::link_at(s, *width as usize, &self.pal, *line, *span_col)
+                        }
+                        _ => None,
+                    });
+                    if let Some(url) = url.filter(|u| !u.starts_with("http://") && !u.starts_with("https://"))
+                        && let Some(res) = self.resolve_file_ref(*room, &url)
+                    {
+                        return Some(res);
+                    }
+                }
+                Hit::Run(cmd) if cmd.starts_with("file ") => {
+                    let rel = cmd.trim_start_matches("file ");
+                    let cand = self.workspace_dir().join(rel);
+                    if cand.exists() {
+                        return Some((cand, None));
+                    }
+                }
+                Hit::DiffFile(k) => {
+                    if let View::Diff { text, .. } = &self.view {
+                        let targets = diff_targets(text);
+                        if let Some(f) = targets.get(*k).filter(|t| t.kind == DiffKind::File) {
+                            return Some((self.workspace_dir().join(&f.path), None));
+                        }
+                    }
+                }
+                Hit::GraphFile(idx) => {
+                    if let View::GitGraph(st) = &self.view
+                        && let Some(f) = st.detail.as_ref().and_then(|d| d.files.get(*idx))
+                        && let Some(repo) = &st.repo
+                    {
+                        return Some((repo.join(&f.path), None));
+                    }
+                }
+                Hit::Doc(k) => {
+                    if let Some(e) = self.docs.entries.as_ref().and_then(|e| e.get(*k)) {
+                        return Some((e.path.clone(), None));
+                    }
+                }
+                Hit::PreviewImage(p) => {
+                    let path = PathBuf::from(p);
+                    if path.exists() {
+                        return Some((path, None));
+                    }
+                }
+                Hit::WorkspaceTab(WorkspaceTab::File)
+                | Hit::FileSideFocus
+                | Hit::FileSideCsvCell { .. }
+                | Hit::FileSideTextClick { .. }
+                | Hit::FilePdfPage(_)
+                | Hit::FilePdfZoom(_)
+                | Hit::FileSideExternal => {
+                    if let Some(sf) = &self.side_file {
+                        return Some((sf.path.clone(), None));
+                    }
+                }
+                Hit::DockTab(i) => {
+                    if self.dock_tabs.get(*i).is_some_and(|t| matches!(t, DockTab::File))
+                        && let Some(sf) = &self.side_file
+                    {
+                        return Some((sf.path.clone(), None));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matches!(self.view, View::Files)
+            && self.explorer.preview_area.is_some_and(|r| hit(&r))
+            && let Some(p) = &self.explorer.preview_path
+        {
+            return Some((p.clone(), None));
+        }
+        None
+    }
+
+    pub fn file_act(&mut self, k: usize) {
+        let Some(m) = self.file_menu.take() else { return };
+        let acts = file_menu_actions(m.path.is_dir(), m.paste_dir.is_some());
+        let Some(&(_, _, what)) = acts.get(k) else { return };
+        if matches!(what, "side" | "full")
+            && let Some(i) = m.room.and_then(|id| self.idx(id)).filter(|&i| i != self.focus)
+        {
+            self.set_focus(i);
+        }
+        match what {
+            "reveal" => self.reveal_in_finder(&m.path),
+            "contents" => self.copy_file_contents(m.path),
+            "file" => self.file_transfer(crate::file_transfer::Request::Copy(m.path)),
+            "paste" => { if let Some(dir) = m.paste_dir { self.paste_files(dir, None); } }
+            "side" => self.open_file_side(m.path, m.line),
+            "full" => self.open_file_mode(m.path, m.line, true),
+            "open" => self.open_external_path(&m.path),
+            "copy" => {
+                copy_text(&m.path.display().to_string());
+                let name = m.path.file_name().and_then(|n| n.to_str()).unwrap_or("path");
+                self.say(format!("copied path ({name})"));
+            }
+            _ => {}
+        }
+    }
+
+    fn file_menu_key(&mut self, k: KeyEvent) {
+        let Some(m) = self.file_menu.as_ref() else { return };
+        let acts = file_menu_actions(m.path.is_dir(), m.paste_dir.is_some());
+        let n = acts.len();
+        let Some(m) = self.file_menu.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => self.file_menu = None,
+            KeyCode::Up | KeyCode::BackTab => m.sel = (m.sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => m.sel = (m.sel + 1) % n,
+            KeyCode::Enter => {
+                let s = m.sel;
+                self.file_act(s);
+            }
+            KeyCode::Char(c) => {
+                let c = c.to_ascii_lowercase();
+                if let Some(p) = acts.iter().position(|a| a.1 == c) {
+                    self.file_act(p);
                 }
             }
             _ => {}
@@ -6754,6 +8820,7 @@ impl App {
             DockTab::Lane(id) => matches!(self.view, View::Chat) && self.split == Some(*id),
             DockTab::Todo => matches!(self.view, View::Todo { .. }),
             DockTab::Docs => matches!(self.view, View::Docs { .. }),
+            DockTab::File => matches!(self.view, View::File),
             DockTab::Usage => matches!(self.view, View::Usage { .. }),
             DockTab::Worktrees => matches!(self.view, View::Worktrees { .. }),
         }
@@ -6777,6 +8844,14 @@ impl App {
             }
             DockTab::Todo => self.open_todo(),
             DockTab::Docs => self.open_docs(),
+            DockTab::File => {
+                self.launcher = false;
+                if self.side_file.is_some() {
+                    self.view = View::File;
+                } else {
+                    self.open_files();
+                }
+            }
             DockTab::Usage => self.open_usage(),
             DockTab::Worktrees => self.open_worktrees(),
         }
@@ -6814,11 +8889,7 @@ impl App {
         let KeyCode::Char(c) = k.code else { return false };
         let c = c.to_ascii_lowercase();
         match c {
-            // A new room on the agent you're with.
-            'n' if cmd => match self.focused().map(|t| t.meta.kind.name().to_string()) {
-                Some(agent) => self.slash(&format!("new {agent}")),
-                None => self.slash("new"),
-            },
+            'n' if cmd => self.open_new_chat_picker(),
             'w' if cmd => {
                 if self.dock_open() && self.dock_keys {
                     self.toggle_dock();
@@ -6882,11 +8953,11 @@ impl App {
         true
     }
 
-    fn open_lane(&mut self, fork: bool, with: Option<Kind>, title: Option<String>) {
+    fn open_lane(&mut self, fork: bool, with: Option<Kind>, title: Option<String>, shared: bool) {
         if self.threads.get(self.focus).is_none() {
             return self.say("start a room first");
         }
-        match self.open_lane_at(self.focus, fork, with, None, true) {
+        match self.open_lane_at(self.focus, fork, with, None, true, shared) {
             Ok(j) => {
                 if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
                     self.rename_lane(j, &title);
@@ -6919,7 +8990,7 @@ impl App {
 
     /// A side chat (or fork) beside room `at`. Without `take_focus` (an agent asked for it
     /// mid-turn) it only takes the keyboard if the user is on that room with nothing typed.
-    fn open_lane_at(&mut self, at: usize, fork: bool, with: Option<Kind>, draft: Option<String>, take_focus: bool) -> Result<usize, String> {
+    fn open_lane_at(&mut self, at: usize, fork: bool, with: Option<Kind>, draft: Option<String>, take_focus: bool, shared: bool) -> Result<usize, String> {
         let t = &self.threads[at];
         let root = self.root_of(at);
         let src = if t.meta.lane.is_some() { root } else { at };
@@ -7001,6 +9072,7 @@ impl App {
             true,
         );
         t.meta.branch = self.threads[root].meta.branch.clone();
+        let own = !shared && self.place_worktree(&mut t.meta.cwd, &mut t.meta.branch, id, true);
         if fork {
             t.set_blocks(blocks);
             t.dirty_from = 0;
@@ -7011,9 +9083,16 @@ impl App {
             }
             t.push(Block::Notice("forked here; the room above is untouched".into()));
         }
-        t.push(Block::Notice("shares the room's folder: edits here land in the same files".into()));
+        t.push(Block::Notice(if own {
+            "own worktree: edits here stay off the room's checkout".into()
+        } else {
+            "shares the room's folder: edits here land in the same files".into()
+        }));
         self.threads.push(t);
         let i = self.threads.len() - 1;
+        if !fork {
+            self.note_room_on_side(i);
+        }
         if let Some(d) = draft.filter(|d| !d.trim().is_empty()) {
             self.threads[i].draft_cur = d.len();
             self.threads[i].draft = d;
@@ -7227,7 +9306,7 @@ impl App {
                     },
                     None => None,
                 };
-                match self.open_lane_at(i, fork, with, draft.clone(), false) {
+                match self.open_lane_at(i, fork, with, draft.clone(), false, false) {
                     Ok(j) => {
                         if let Some(title) = a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                             self.rename_lane(j, title);
@@ -7451,10 +9530,14 @@ impl App {
             Vec::new(),
             true,
         );
+        let own = self.place_worktree(&mut t.meta.cwd, &mut t.meta.branch, id, true);
         t.delegated = Some(n);
         t.renamed = true;
         let on = model.as_ref().map(|m| format!(" · on {m}")).unwrap_or_default();
-        t.push(Block::Notice(format!("{asker} asked for this{on} · shares the room's folder")));
+        t.push(Block::Notice(format!(
+            "{asker} asked for this{on} · {}",
+            if own { "own worktree" } else { "shares the room's folder" }
+        )));
         self.threads.push(t);
         let i = self.threads.len() - 1;
         if let Some(d) = self.delegs.get_mut(&n) {
@@ -8446,7 +10529,7 @@ impl App {
                 if t.busy || t.starting || self.threads[r].busy || self.threads[r].starting {
                     busy = true;
                 }
-                if t.tx.is_some() {
+                if t.tx.is_some() || self.kernels.contains_key(&t.meta.id) {
                     live = true;
                 }
             }
@@ -8547,26 +10630,68 @@ impl App {
             *error = None;
             *busy = true;
         }
-        if has_live_proc {
-            let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            let wt_canon = canon(&item.wt.path);
-            for t in &mut self.threads {
-                let in_wt = canon(&t.meta.cwd) == wt_canon
-                    || matches!(item.owner, WorktreeOwner::Active { id, .. } if t.meta.id == id || t.meta.parent == Some(id));
-                if in_wt && t.tx.is_some() {
+        let mut waiters = Vec::new();
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let wt_canon = canon(&item.wt.path);
+        let mut kill_ids = Vec::new();
+        for t in &mut self.threads {
+            let in_wt = canon(&t.meta.cwd) == wt_canon
+                || matches!(item.owner, WorktreeOwner::Active { id, .. } if t.meta.id == id || t.meta.parent == Some(id));
+            if in_wt {
+                if t.tx.is_some() {
                     t.tx = None;
                     t.starting = false;
                     t.asleep = true;
                 }
+                waiters.extend(t.proc_waiters.drain(..).filter(|w| !*w.borrow()));
+                kill_ids.push(t.meta.id);
+            }
+        }
+        for tid in kill_ids {
+            if let Some(k) = self.kernels.remove(&tid) {
+                let w = k.exit_waiter();
+                drop(k);
+                if !*w.borrow() {
+                    waiters.push(w);
+                }
+            }
+            waiters.extend(self.cancel_bash_for(tid).into_iter().filter(|w| !*w.borrow()));
+            if let Some((_, check)) = self.checks.remove(&tid) {
+                check.abort();
+            }
+            if let Some((_, job)) = self.evolve_jobs.remove(&tid) {
+                job.abort();
+            }
+            if let Some(ws) = self.task_waiters.remove(&tid) {
+                waiters.extend(ws.into_iter().filter(|w| !*w.borrow()));
             }
         }
         let path = item.wt.path;
+        let prev_release = self.releasing_worktrees.remove(&path).map(|r| r.done);
         let branch = item.wt.branch;
         let force = item.wt.dirty;
         let delete_branch = item.wt.ahead == 0;
         let out = self.out.clone();
-        tokio::task::spawn_blocking(move || {
-            let res = git::remove_worktree(&repo, &path, branch.as_deref(), force, delete_branch);
+        tokio::spawn(async move {
+            if let Some(mut prev) = prev_release {
+                let _ = tokio::time::timeout(Duration::from_secs(5), wait_done(&mut prev)).await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                for mut w in waiters {
+                    wait_done(&mut w).await;
+                }
+            })
+            .await;
+            let path_bg = path.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let res = git::remove_worktree(&repo, &path_bg, branch.as_deref(), force, delete_branch);
+                if res.is_ok() {
+                    git::forget_origin(&path_bg);
+                }
+                res
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
             let _ = out.send(Msg::WorktreeDone { removed: Some(path), res });
         });
     }
@@ -8581,6 +10706,9 @@ impl App {
                 let mut skipped = 0usize;
                 for item in list.iter() {
                     if matches!(item.owner, WorktreeOwner::Orphaned) {
+                        if self.releasing_worktrees.contains_key(&item.wt.path) {
+                            continue;
+                        }
                         if !item.wt.dirty && item.wt.ahead == 0 {
                             targets.push((item.wt.path.clone(), item.wt.branch.clone()));
                         } else {
@@ -8603,6 +10731,7 @@ impl App {
                 let mut count = 0usize;
                 for (path, branch) in targets {
                     git::remove_worktree(&repo, &path, branch.as_deref(), false, true)?;
+                    git::forget_origin(&path);
                     count += 1;
                 }
                 if count == 0 && skipped == 0 {
@@ -9394,11 +11523,14 @@ impl App {
     pub fn hovered_control(&self) -> Option<Rect> {
         let (x, y) = self.pointer?;
         let inside = |r: &Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
-        if let Some((r, _)) = self.menu_rows.iter().find(|(r, _)| inside(r)) {
+        if let Some((r, _)) = self.menu_rows.iter().find(|(r, k)| *k < menu::MODEL_LIST && inside(r)) {
             return Some(*r);
         }
         if self.image_popup.is_some() {
             return self.hits.iter().rev().find(|(r, h)| inside(r) && matches!(h, Hit::CloseImagePopup)).map(|(r, _)| *r);
+        }
+        if self.video.is_some() {
+            return self.hits.iter().rev().find(|(r, h)| inside(r) && matches!(h, Hit::CloseVideo | Hit::PopupVideoToggle | Hit::PopupVideoLoop)).map(|(r, _)| *r);
         }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
@@ -9406,7 +11538,7 @@ impl App {
     }
 
     pub fn on_event(&mut self, ev: Event) {
-        let input = matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Down(_) | crossterm::event::MouseEventKind::ScrollUp | crossterm::event::MouseEventKind::ScrollDown, .. }));
+        let input = matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Down(_) | crossterm::event::MouseEventKind::ScrollUp | crossterm::event::MouseEventKind::ScrollDown | crossterm::event::MouseEventKind::ScrollLeft | crossterm::event::MouseEventKind::ScrollRight, .. }));
         if input {
             // Any key or click lands the entrance at once; nothing waits on art.
             if self.entering() {
@@ -9431,6 +11563,9 @@ impl App {
             Event::Paste(s) if self.todo_box && matches!(self.view, View::Todo { .. }) => {
                 self.todo_insert(&s);
             }
+            Event::Paste(s) if matches!(self.view, View::File) && self.side_file.as_ref().is_some_and(SideFile::is_editing) => {
+                self.side_file_paste(&s);
+            }
             Event::Paste(s) if self.branch_menu.as_ref().is_some_and(|m| matches!(m.mode, BranchMenuMode::Rename { .. } | BranchMenuMode::Archive { .. })) => {
                 let clean = s.trim().replace(['\r', '\n'], "");
                 if let Some(m) = self.branch_menu.as_mut() {
@@ -9448,8 +11583,24 @@ impl App {
                     }
                 }
             }
+            Event::Paste(s) if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Model) => {
+                let m = self.menu.as_mut().unwrap();
+                m.query.push_str(&s.replace(['\r', '\n'], " "));
+                m.sel = 0;
+                m.top = 0;
+                m.effort = None;
+                m.reveal_selection = true;
+                self.fix_effort();
+            }
             Event::Paste(s) if self.workspace_view_open() => {
-                if let View::GitGraph(st) = &mut self.view && st.searching {
+                if matches!(self.view, View::Files) && self.menu.is_none() && self.file_menu.is_none() {
+                    let dir = self.paste_dir(self.explorer.selected.as_deref());
+                    if s.is_empty() {
+                        self.paste_files(dir, None);
+                    } else if let Some(paths) = dropped_paths(&s) {
+                        self.paste_files(dir, Some(paths.into_iter().map(PathBuf::from).collect()));
+                    }
+                } else if let View::GitGraph(st) = &mut self.view && st.searching {
                     st.query.push_str(&s.replace(['\r', '\n'], " "));
                     st.sel = 0;
                     st.list_scroll = 0;
@@ -9466,16 +11617,6 @@ impl App {
                 if m.kind == MouseEventKind::Moved {
                     let old = self.hovered_control();
                     self.pointer = Some((m.column, m.row));
-                    if self.menu.as_ref().is_some_and(|menu| menu.kind == MenuKind::Model) {
-                        if let Some((_, row)) = self.menu_rows.iter().find(|(r,k)| *k < menu::TAB && r.contains(ratatui::layout::Position::new(m.column,m.row))) {
-                            let row = *row;
-                            if self.menu.as_ref().is_some_and(|m| m.sel != row) {
-                                self.menu.as_mut().unwrap().sel = row;
-                                self.fix_effort();
-                                self.dirty = true;
-                            }
-                        }
-                    }
                     if old != self.hovered_control() { self.hover_since = Instant::now(); self.dirty = true; }
                     return;
                 }
@@ -9499,15 +11640,51 @@ impl App {
                     self.dirty = true;
                     return;
                 }
+                if self.video.is_some() {
+                    match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let target = self.hits.iter().rev().find(|(r, h)| {
+                                hit(r) && matches!(h, Hit::CloseVideo | Hit::PopupVideoToggle | Hit::PopupVideoLoop | Hit::PopupVideoSeek { .. })
+                            }).map(|p| p.1.clone());
+                            if let Some(h) = target {
+                                self.click(h, m.column, m.row);
+                            } else if self.video_area.is_some_and(|r| !hit(&r)) {
+                                self.video = None;
+                                self.video_area = None;
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Right) => {
+                            if self.video_area.is_some_and(|r| !hit(&r)) {
+                                self.video = None;
+                                self.video_area = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return;
+                }
                 let on_menu = self.menu_rows.iter().find(|(r, _)| hit(r)).map(|p| p.1);
                 match (m.kind, on_menu) {
-                    (MouseEventKind::Drag(MouseButton::Left), Some(k)) if k >= menu::EFFORT => {
+                    (MouseEventKind::Drag(MouseButton::Left), Some(k)) if (menu::EFFORT..menu::CLOSE).contains(&k) => {
                         self.menu_click(k);
                         self.dirty = true;
                         return;
                     }
                     (MouseEventKind::Down(MouseButton::Left), Some(k)) => {
                         self.menu_click(k);
+                        self.dirty = true;
+                        return;
+                    }
+                    (MouseEventKind::ScrollUp | MouseEventKind::ScrollDown, _) if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Model) => {
+                        let step = if m.kind == MouseEventKind::ScrollUp { -3 } else { 3 };
+                        let m = self.menu.as_mut().unwrap();
+                        if on_menu.is_some_and(|k| (menu::TAB..menu::EFFORT).contains(&k) || k == menu::MODEL_PROVIDERS) {
+                            m.provider_top = m.provider_top.saturating_add_signed(step);
+                        } else if on_menu.is_some_and(|k| k < menu::TAB || k == menu::MODEL_LIST) {
+                            m.top = m.top.saturating_add_signed(step);
+                            m.reveal_selection = false;
+                        }
                         self.dirty = true;
                         return;
                     }
@@ -9530,8 +11707,35 @@ impl App {
                     _ => {}
                 }
                 match m.kind {
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight => {
                         self.clear_selection();
+                        if matches!(self.view, View::File)
+                            && self.side_file.as_ref().is_some_and(|sf| sf.preview_is_pdf() && sf.area.is_some_and(|r| hit(&r)))
+                        {
+                            if m.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+                                && matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+                            {
+                                self.side_file_zoom(if m.kind == MouseEventKind::ScrollUp { 1 } else { -1 });
+                            } else if matches!(m.kind, MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight)
+                                || m.modifiers.contains(KeyModifiers::SHIFT)
+                            {
+                                let dx = if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft) { -4isize } else { 4 };
+                                if let Some(sf) = self.side_file.as_mut() {
+                                    sf.pan_x = sf.pan_x.saturating_add_signed(dx).min(sf.pdf_max_pan.0);
+                                }
+                            } else if let Some(sf) = self.side_file.as_mut() {
+                                let dy = if m.kind == MouseEventKind::ScrollUp { -2isize } else { 2 };
+                                sf.scroll = sf.scroll.saturating_add_signed(dy).min(sf.pdf_max_pan.1);
+                            }
+                            self.spawn_side_file_pdf_prefetch();
+                            return;
+                        }
+                        if matches!(m.kind, MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight) {
+                            return;
+                        }
                         let d = if m.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
                         if let Some(dd) = self.branches_dropdown.as_mut()
                             && dd.area.as_ref().is_some_and(hit)
@@ -9560,8 +11764,14 @@ impl App {
                                 return;
                             }
                         }
+                        if matches!(self.view, View::File)
+                            && self.side_file.as_ref().and_then(|sf| sf.area).is_some_and(|r| hit(&r))
+                        {
+                            self.scroll(d);
+                            return;
+                        }
                         match self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1) {
-                            Some(i) if matches!(self.view, View::Chat | View::Diff { .. } | View::Files)
+                            Some(i) if matches!(self.view, View::Chat | View::Diff { .. } | View::Files | View::File)
                                 || self.panel().is_some_and(|p| p.0 != i) => {
                                 if let Some(t) = self.threads.get_mut(i) {
                                     t.scroll = (t.scroll as isize + d).max(0) as usize;
@@ -9573,6 +11783,19 @@ impl App {
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some((sx, sy, px0, py0)) = self.pdf_drag {
+                            if let Some(sf) = self.side_file.as_mut() {
+                                let dx = sx as isize - m.column as isize;
+                                let dy = sy as isize - m.row as isize;
+                                sf.pan_x = px0.saturating_add_signed(dx).min(sf.pdf_max_pan.0);
+                                sf.scroll = py0.saturating_add_signed(dy).min(sf.pdf_max_pan.1);
+                                sf.shown_pan_x = sf.pan_x as f32;
+                                sf.shown_scroll = sf.scroll as f32;
+                                self.dirty = true;
+                            }
+                            self.spawn_side_file_pdf_prefetch();
+                            return;
+                        }
                         if let Some(d) = self.doc_drag.as_mut() {
                             d.at = (m.column, m.row);
                             d.moved |= d.from.0.abs_diff(m.column) + d.from.1.abs_diff(m.row) * 2 >= 3;
@@ -9608,6 +11831,7 @@ impl App {
                         self.drag = None;
                         self.resizing = None;
                         self.doc_bar = None;
+                        self.pdf_drag = None;
                         if let Some(d) = self.doc_drag.take() {
                             let over = self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone());
                             if !d.moved {
@@ -9641,6 +11865,24 @@ impl App {
                         if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
                             return;
                         }
+                        let tree = matches!(self.view, View::Files) && self.explorer.tree_area.is_some_and(|r| hit(&r));
+                        let target = self.file_target_at(m.column, m.row)
+                            .or_else(|| tree.then(|| (self.explorer.root.clone(), None)));
+                        if let Some((path, line)) = target {
+                            self.room_menu = None;
+                            self.branch_menu = None;
+                            self.branches_dropdown = None;
+                            let room = self.panes.iter().find(|(r, _)| hit(r))
+                                .and_then(|(_, i)| self.threads.get(*i)).map(|t| t.meta.id);
+                            let paste_dir = tree.then(|| self.paste_dir(Some(&path)));
+                            if tree {
+                                self.explorer.selected = (path != self.explorer.root).then(|| path.clone());
+                            }
+                            self.file_menu = Some(FileMenu { room, path, line, paste_dir, x: m.column, y: m.row, sel: 0 });
+                            self.dirty = true;
+                            return;
+                        }
+                        self.file_menu = None;
                         if matches!(self.view, View::GitGraph(_))
                             && let Some(gref) = self.hits.iter().rev().find_map(|(r, h)| match h {
                                 Hit::GraphRef(gref) if hit(r) => Some(gref.clone()),
@@ -9652,18 +11894,29 @@ impl App {
                         }
                         self.branch_menu = None;
                         self.branches_dropdown = None;
-                        let room = self.rooms.iter().find(|(r, _)| hit(r)).map(|p| p.1)
-                            .or_else(|| self.hits.iter().rev().find_map(|(r, h)| match h {
+                        // A lane tab sits inside the pane rect. The tab is the click;
+                        // the pane body is only the fallback when nothing smaller was hit.
+                        let room = self.hits.iter().rev().find_map(|(r, h)| match h {
                                 Hit::Focus(i) if hit(r) => Some(*i),
                                 _ => None,
-                            }));
+                            })
+                            .or_else(|| self.rooms.iter().find(|(r, _)| hit(r)).map(|p| p.1))
+                            .or_else(|| self.panes.iter().find(|(r, _)| hit(r)).map(|p| p.1));
                         self.room_menu = match room {
                             Some(i) if i < self.threads.len() => {
-                                let r = self.root_of(i);
-                                Some(RoomMenu { room: self.threads[r].meta.id, x: m.column, y: m.row, sel: 0, confirm: false })
+                                Some(RoomMenu { room: self.threads[i].meta.id, x: m.column, y: m.row, sel: 0, confirm: false })
                             }
                             _ => None,
                         };
+                    }
+                    MouseEventKind::Down(MouseButton::Left) if self.file_menu.is_some() => {
+                        match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
+                            Some(Hit::FileAct(k)) => {
+                                self.file_act(k);
+                                return;
+                            }
+                            _ => self.file_menu = None,
+                        }
                     }
                     MouseEventKind::Down(MouseButton::Left) if self.branch_menu.is_some() => {
                         match self.hits.iter().rev().find(|(r, _)| hit(r)).map(|p| p.1.clone()) {
@@ -9704,7 +11957,30 @@ impl App {
                         if matches!(target, Some(Hit::TodoBox)) {
                             self.todo_box = true;
                         }
-                        let defer_click = matches!(target, Some(Hit::Code { .. } | Hit::Fold { .. } | Hit::DiffSel(_)));
+                        if matches!(target, Some(Hit::FileSideFocus | Hit::FileSideCsvCell { .. } | Hit::FileSideTextClick { .. })) {
+                            if let Some(sf) = &mut self.side_file {
+                                sf.focus = true;
+                            }
+                        }
+                        if matches!(target, Some(Hit::FileSideFocus))
+                            && matches!(self.view, View::File)
+                            && self.side_file.as_ref().is_some_and(|sf| sf.preview_is_pdf() && sf.area.is_some_and(|r| hit(&r)))
+                        {
+                            let sf = self.side_file.as_ref().unwrap();
+                            self.pdf_drag = Some((m.column, m.row, sf.pan_x, sf.scroll));
+                            self.clear_selection();
+                            return;
+                        }
+                        let defer_click = matches!(target, Some(
+                            Hit::Code { .. }
+                            | Hit::Fold { .. }
+                            | Hit::DiffSel(_)
+                            | Hit::ChatLink { .. }
+                            | Hit::ChatFile { .. }
+                            | Hit::FileSideFocus
+                            | Hit::FileSideCsvCell { .. }
+                            | Hit::FileSideTextClick { .. }
+                        ));
                         let selecting = target.is_none() || defer_click || matches!(target, Some(Hit::Composer { .. } | Hit::TodoBox));
                         if selecting {
                             let pos = ratatui::layout::Position::new(m.column, m.row);
@@ -9922,6 +12198,15 @@ impl App {
                 }
             }
             View::Files => self.explorer.top = self.explorer.top.saturating_add_signed(-d),
+            View::File => {
+                if let Some(sf) = &mut self.side_file {
+                    if let Some(edit) = &mut sf.edit {
+                        edit.scroll = edit.scroll.saturating_add_signed(-d);
+                    } else {
+                        sf.scroll = sf.scroll.saturating_add_signed(-d);
+                    }
+                }
+            }
             View::Docs { scroll, .. } => match &mut self.docs.open {
                 Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
                 None => *scroll = (*scroll as isize - d).max(0) as usize,
@@ -9967,11 +12252,32 @@ impl App {
             }
             return;
         }
+        if let Some(play) = self.video.as_mut() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.video = None;
+                    self.video_area = None;
+                }
+                KeyCode::Char(' ') => play.toggle_pause(),
+                KeyCode::Char('r') => play.seek_to(0.0),
+                KeyCode::Char('l') => play.toggle_loop(),
+                KeyCode::Left => play.seek_by(-5.0),
+                KeyCode::Right => play.seek_by(5.0),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.quit = true;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.copy_key(k) {
             return;
         }
         if self.room_menu.is_some() {
             return self.room_menu_key(k);
+        }
+        if self.file_menu.is_some() {
+            return self.file_menu_key(k);
         }
         if self.branch_menu.is_some() {
             return self.branch_menu_key(k);
@@ -9979,7 +12285,7 @@ impl App {
         if self.branches_dropdown.is_some() {
             return self.branches_dropdown_key(k);
         }
-        if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_))) {
+        if self.menu.as_ref().is_some_and(|m| matches!(m.kind, MenuKind::Folders(_) | MenuKind::Model)) {
             return self.menu_key(k);
         }
         if self.app_key(k) {
@@ -10026,7 +12332,10 @@ impl App {
         if self.menu.is_none() && ctrl && matches!(k.code, KeyCode::Tab | KeyCode::BackTab)
             && !self.threads.is_empty()
         {
-            let tabs = WorkspaceTab::ALL;
+            let mut tabs = WorkspaceTab::ALL.to_vec();
+            if self.side_file.is_some() {
+                tabs.push(WorkspaceTab::File);
+            }
             let current = self.workspace_tab().and_then(|tab| tabs.iter().position(|&t| t == tab));
             let back = k.code == KeyCode::BackTab || k.modifiers.contains(KeyModifiers::SHIFT);
             let next = current.map_or(0, |i| (i + if back { tabs.len() - 1 } else { 1 }) % tabs.len());
@@ -10036,7 +12345,7 @@ impl App {
         if self.workspace_view_open() {
             if self.menu.is_some() {
                 self.menu_key(k);
-            } else if !(self.files_key(k) || self.diff_key(k) || self.graph_key(k)) && ctrl {
+            } else if !(self.files_key(k) || self.diff_key(k) || self.graph_key(k) || self.side_file_key(k)) && ctrl {
                 match k.code {
                     KeyCode::Char('k') => self.open_menu(MenuKind::Palette),
                     KeyCode::Char('f') => self.open_search(None),
@@ -10073,6 +12382,9 @@ impl App {
                 return;
             }
             if self.docs_key(k) {
+                return;
+            }
+            if self.side_file_key(k) {
                 return;
             }
             if self.worktrees_key(k) {
@@ -10251,6 +12563,13 @@ impl App {
         self.installed.iter().filter(|(_, ok)| *ok).map(|(n, _)| n.clone()).collect()
     }
 
+    fn model_providers(&self) -> Vec<String> {
+        let mut agents = self.ready_agents();
+        agents.sort_unstable();
+        agents.dedup();
+        agents
+    }
+
     fn agent_hue(&self, name: &str) -> ratatui::style::Color {
         match self.parse_kind(name) {
             Some(k) => self.pal.hue(&k),
@@ -10275,7 +12594,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, research: false, discover: true };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, research: false, discover: true, recover: None };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -10595,11 +12914,9 @@ impl App {
     }
 
     fn open_menu(&mut self, kind: MenuKind) {
-        let mut m = Menu::new(kind);
+        let m = Menu::new(kind);
         if kind == MenuKind::Model {
             self.discover_models();
-            m.tab = 0;
-            m.effort = self.focused().and_then(|t| t.meta.effort.clone());
         } else if kind == MenuKind::Search {
             self.welcome = false;
         }
@@ -10607,19 +12924,77 @@ impl App {
         if kind == MenuKind::Search {
             self.ensure_search_fresh("");
         }
-        self.fix_effort();
+        if kind == MenuKind::Model {
+            let (agent, model) = self.focused().map(|t| {
+                (t.meta.kind.name().to_string(), t.meta.model.clone().unwrap_or_default())
+            }).unwrap_or_else(|| (self.default_kind().name().to_string(), String::new()));
+            self.restore_model_selection(Some((agent, model)));
+        }
     }
 
     fn open_model_menu_for(&mut self, agent: &str) {
         self.open_menu(MenuKind::Model);
-        let tab = self.ready_agents().iter().position(|a| a == agent).map(|pos| pos + 1);
-        let effort = self.focused().and_then(|t| t.meta.effort.clone());
-        if let (Some(m), Some(tab)) = (self.menu.as_mut(), tab) {
-            m.tab = tab;
-            m.sel = 0;
-            m.top = 0;
-            m.effort = effort;
+        let tab = self.model_providers().iter().position(|a| a == agent).map(|pos| pos + 1);
+        if let Some(tab) = tab {
+            self.select_model_provider(tab);
         }
+    }
+
+    fn open_welcome(&mut self) {
+        self.prune_focused_unused_room();
+        self.welcome = true;
+        self.connection = None;
+        self.pending_connection = None;
+        self.menu = None;
+        self.welcome_at = Instant::now();
+        self.refresh_connections();
+    }
+
+    fn open_new_chat_picker(&mut self) {
+        if self.ready_agents().is_empty() {
+            self.open_welcome();
+            return;
+        }
+        if self.panel().is_none() {
+            self.prune_focused_unused_room();
+        }
+        self.welcome = false;
+        self.open_menu(MenuKind::Model);
+        self.menu.as_mut().unwrap().new_chat = true;
+    }
+
+    fn select_model_provider(&mut self, tab: usize) {
+        let picked = self.model_selection();
+        if let Some(m) = self.menu.as_mut() {
+            if m.tab == tab { return; }
+            m.tab = tab;
+            m.top = 0;
+            m.reveal_selection = true;
+        }
+        self.restore_model_selection(picked);
+    }
+
+    fn model_selection(&self) -> Option<(String, String)> {
+        let m = self.menu.as_ref().filter(|m| m.kind == MenuKind::Model)?;
+        match &self.model_data(m).items.get(m.sel)?.act {
+            Act::Model(agent, id) => Some((agent.clone(), id.clone())),
+            _ => None,
+        }
+    }
+
+    fn restore_model_selection(&mut self, previous: Option<(String, String)>) {
+        let Some(m) = self.menu.as_ref().filter(|m| m.kind == MenuKind::Model) else { return };
+        let items = self.model_data(m).items;
+        let exact = previous.as_ref().and_then(|(agent, id)| {
+            items.iter().position(|it| matches!(&it.act, Act::Model(a, m) if a == agent && m == id))
+        });
+        let index = exact.or_else(|| previous.as_ref().and_then(|(agent, _)| {
+            items.iter().position(|it| matches!(&it.act, Act::Model(a, _) if a == agent))
+        })).unwrap_or(0);
+        let m = self.menu.as_mut().unwrap();
+        m.reveal_selection |= m.sel != index;
+        m.sel = index;
+        if exact.is_none() { m.effort = None; }
         self.fix_effort();
     }
 
@@ -10657,14 +13032,16 @@ impl App {
             return;
         }
         let Some((agent, info)) = self.picked() else { return };
-        let cur = self.focused().filter(|t| t.meta.kind.name() == agent).and_then(|t| t.meta.effort.clone());
+        let cur = self.focused()
+            .filter(|t| t.meta.kind.name() == agent && t.meta.model.as_deref().unwrap_or("") == info.id)
+            .and_then(|t| t.meta.effort.clone());
         let levels = self.picker_efforts(&agent, &info.id);
         let Some(m) = self.menu.as_mut() else { return };
         if levels.is_empty() {
             m.effort = None;
         } else if !m.effort.as_ref().is_some_and(|e| levels.iter().any(|x| x == e)) {
             m.effort = cur.filter(|e| levels.iter().any(|x| x == e))
-                .or(info.default_effort.clone())
+                .or(info.default_effort.filter(|e| levels.contains(e)))
                 .or_else(|| levels.iter().find(|e| *e == "medium").cloned())
                 .or_else(|| levels.first().cloned());
         }
@@ -10679,60 +13056,56 @@ impl App {
             MenuKind::Import => self.import_data(m),
             MenuKind::Archived => self.archived_data(m),
             MenuKind::Search => self.search_data(m),
+            MenuKind::Video => self.video_data(m),
             MenuKind::Folders(page) => self.folder_data(page, &m.query),
         }
     }
 
     fn model_data(&self, m: &Menu) -> MenuData {
-        let agents = self.ready_agents();
-        let mut tabs = vec![("All".to_string(), self.pal.beacon)];
+        let agents = self.model_providers();
+        let mut tabs = vec![("All providers".to_string(), self.pal.beacon)];
         tabs.extend(agents.iter().map(|a| (a.clone(), self.agent_hue(a))));
         let focus = self.focused();
         let cur_agent = focus.map(|t| t.meta.kind.name().to_string());
         let cur_model = focus.and_then(|t| t.meta.model.clone());
-        let row = |agent: &str, x: &ModelInfo, show_agent: bool| {
-            let star = self.stars.contains(&format!("{agent}/{}", x.id));
-            let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
-            let mut it = Item::new(label, x.desc.clone(), Act::Model(agent.to_string(), x.id.clone()));
-            if cur_agent.as_deref() == Some(agent) && cur_model.as_deref() == Some(x.id.as_str()) {
-                it.hint = "current".into();
-            } else if show_agent {
-                it.hint = agent.to_string();
-            }
-            if show_agent {
-                it = it.dot(self.agent_hue(agent));
-            }
-            it.star = star;
-            it
-        };
-        let (items, agent) = if m.tab == 0 {
-            let items = agents.iter().flat_map(|agent| {
-                match self.catalog.get(agent).filter(|models| !models.is_empty()) {
-                    Some(models) => models.iter().map(|model| row(agent, model, true)).collect(),
-                    None => vec![Item::new(format!("{agent} · provider default"),
-                        if self.discovering.contains(agent) { "loading models…" } else { "provider has not supplied a model list" },
-                        Act::Model(agent.clone(), String::new())).dot(self.agent_hue(agent))],
+        let agent = m.tab.checked_sub(1).and_then(|i| agents.get(i));
+        let query = m.query.trim();
+        let mut items = Vec::new();
+        for provider in agents.iter().filter(|a| agent.is_none_or(|only| *a == only)) {
+            let row = |x: &ModelInfo| {
+                let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
+                let mut it = Item::new(label, x.desc.clone(), Act::Model(provider.clone(), x.id.clone())).dot(self.agent_hue(provider));
+                if cur_agent.as_ref() == Some(provider) && cur_model.as_deref() == Some(x.id.as_str()) {
+                    it.hint = "current".into();
                 }
-            }).collect();
-            (items, None)
-        } else {
-            let agent = agents.get(m.tab - 1).cloned().unwrap_or_default();
-            let mut items: Vec<Item> = self.catalog.get(&agent).into_iter().flatten().map(|x| row(&agent, x, false)).collect();
-            if items.is_empty() {
-                items.push(Item::new("default model", "provider default · loading available models", Act::Model(agent.clone(), String::new())));
+                it.star = self.stars.contains(&format!("{provider}/{}", x.id));
+                it
+            };
+            let models = self.catalog.get(provider).map(Vec::as_slice).unwrap_or(&[]);
+            let mut group: Vec<_> = models.iter().map(row).collect();
+            if let Some(id) = cur_model.as_ref().filter(|id| cur_agent.as_ref() == Some(provider) && !models.iter().any(|x| &x.id == *id)) {
+                group.insert(0, row(&ModelInfo::bare(id)));
             }
-            (items, Some(agent))
-        };
-        let mut items = menu::filter(items, &m.query);
-        if items.is_empty() && !m.query.trim().is_empty() {
-            if let Some(agent) = &agent {
-                items.push(Item::new(format!("Use model ID {}", m.query.trim()), "provider validates this ID",
-                    Act::Model(agent.clone(), m.query.trim().into())));
+            if group.is_empty() {
+                let status = if self.discovering.contains(provider) { "loading models…" } else { "provider has not supplied a model list" };
+                group.push(Item::new("Provider default", status, Act::Model(provider.clone(), String::new())).dot(self.agent_hue(provider)));
+            }
+            let q = if m.tab == 0 && menu::score(provider, query).is_some_and(|s| s < 100) { "" } else { query };
+            if q.is_empty() {
+                items.extend(group);
+            } else {
+                items.extend(menu::filter(group, q));
+            }
+        }
+        if items.is_empty() && !query.is_empty() {
+            if let Some(agent) = agent {
+                items.push(Item::new(format!("Use model ID {query}"), "provider validates this ID",
+                    Act::Model(agent.clone(), query.into())));
             }
         }
         let sel_agent = match items.get(m.sel).map(|i| &i.act) {
             Some(Act::Model(a, _)) => Some(a.clone()),
-            _ => agent.clone(),
+            _ => agent.cloned(),
         };
         let efforts = match items.get(m.sel).map(|i| &i.act) {
             Some(Act::Model(a, id)) => self.picker_efforts(a, id),
@@ -10794,7 +13167,7 @@ impl App {
             ("Durable memory", "view project and user memory entries", "/memory", Act::Run("memory list".into())),
             ("Octopus mode", "kiln's kernel: triggers that fire, workers with a ceiling, goals that verify", "/octopus", Act::Run("octopus".into())),
             ("Evolved skills", "list skills available in this project", "/skills", Act::Run("skills list".into())),
-            ("New room in its own worktree", "", "", Act::Complete("/new wt ".into())),
+            ("New room in this folder", "share the open checkout", "/new shared", Act::Complete("/new shared ".into())),
             ("Worktrees…", "inspect, merge, or prune room worktrees", "/wt", Act::Run("worktrees".into())),
             ("Git Graph…", "visual commit graph, branches, and commit diffs", "/graph", Act::Run("graph".into())),
             ("Open beside…", "side chat, fork, changes, another room", "^\\", Act::Run("open".into())),
@@ -10867,6 +13240,17 @@ impl App {
             None if body == "scene" => {
                 d.items = self.scene_choices();
             }
+            None if body == "video" => {
+                let mut items = self.video_choices("");
+                if items.is_empty() {
+                    d.items = vec![Item::new("/video", "no videos in this repo · press enter or type a path", Act::Run("video".into())).hint("[path]")];
+                } else {
+                    let count = items.len();
+                    let label = if count == 1 { "1 video in this folder" } else { "videos in this folder" };
+                    items.insert(0, Item::new("/video", format!("browse {count} {label} or type a path"), Act::Run("video".into())).hint("[path]"));
+                    d.items = items;
+                }
+            }
             None => {
                 let mut items: Vec<Item> = menu::COMMANDS.iter().map(|(n, al, a, desc)| {
                     let act = if a.starts_with('<') { Act::Complete(format!("/{n} ")) } else { Act::Run(n.to_string()) };
@@ -10900,61 +13284,72 @@ impl App {
             }
             Some((cmd, rest)) => {
                 let cmd = menu::command(cmd).unwrap_or(cmd);
-                let words: Vec<&str> = rest.split(' ').collect();
-                let last = *words.last().unwrap_or(&"");
-                let head = &s[..s.len() - last.len()];
-                let items: Vec<Item> = match (cmd, words.len()) {
-                    ("new", _) | ("handoff", 1) => {
-                        let have_kind = words[..words.len() - 1].iter().any(|w| self.parse_kind(w).is_some());
-                        let mut v = Vec::new();
-                        if !have_kind {
-                            for a in self.ready_agents() {
-                                let c = self.agent_hue(&a);
-                                v.push(Item::new(a.clone(), "", Act::Complete(format!("{head}{a} "))).dot(c));
-                            }
-                        }
-                        if cmd == "new" {
-                            for (w, desc) in [("wt", "its own git worktree"), ("bili", "through billion-context")] {
-                                if !words.contains(&w) {
-                                    v.push(Item::new(w, desc, Act::Complete(format!("{head}{w} "))));
+                if cmd == "video" {
+                    d.items = self.video_choices(rest);
+                } else {
+                    let words: Vec<&str> = rest.split(' ').collect();
+                    let last = *words.last().unwrap_or(&"");
+                    let head = &s[..s.len() - last.len()];
+                    let items: Vec<Item> = match (cmd, words.len()) {
+                        ("new", _) | ("handoff", 1) => {
+                            let have_kind = words[..words.len() - 1].iter().any(|w| self.parse_kind(w).is_some());
+                            let mut v = Vec::new();
+                            if !have_kind {
+                                for a in self.ready_agents() {
+                                    let c = self.agent_hue(&a);
+                                    v.push(Item::new(a.clone(), "", Act::Complete(format!("{head}{a} "))).dot(c));
                                 }
                             }
+                            if cmd == "new" {
+                                for (w, desc) in [("wt", "its own git worktree"), ("shared", "keep this checkout"), ("bili", "through billion-context")] {
+                                    if !words.contains(&w) {
+                                        v.push(Item::new(w, desc, Act::Complete(format!("{head}{w} "))));
+                                    }
+                                }
+                            }
+                            v
                         }
-                        v
-                    }
-                    ("model", 1) => {
-                        let agent = self.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_default();
-                        self.catalog.get(&agent).into_iter().flatten().map(|x| {
-                            let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
-                            Item::new(x.id.clone(), if label == x.id { x.desc.clone() } else { label }, Act::Run(format!("model {}", x.id)))
-                        }).collect()
-                    }
-                    ("bili", 1) => vec![
-                        Item::new("on", "route through billion-context", Act::Run("bili on".into())),
-                        Item::new("off", "talk to the provider directly", Act::Run("bili off".into())),
-                    ],
-                    ("evolve", 1) => vec![
-                        Item::new("history", "show harness revision history", Act::Run("evolve history".into())),
-                        Item::new("rollback", "restore an earlier harness revision", Act::Complete("/evolve rollback ".into())),
-                    ],
-                    ("memory", 1) => vec![
-                        Item::new("list", "list project and user memory entries", Act::Run("memory list".into())),
-                        Item::new("show", "show a memory entry", Act::Complete("/memory show ".into())),
-                        Item::new("add", "save a project memory entry", Act::Complete("/memory add ".into())),
-                        Item::new("rm", "remove a project memory entry", Act::Complete("/memory rm ".into())),
-                    ],
-                    ("skills", 1) => vec![
-                        Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
-                    ],
-                    ("scene", 1) => self.scene_choices(),
-                    ("update", 1) => vec![
-                        Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
-                        Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
-                        Item::new("preview", "preview the kiln forging update animation", Act::Run("update preview".into())),
-                    ],
-                    _ => Vec::new(),
-                };
-                d.items = menu::filter(items, last);
+                        ("model", 1) => {
+                            let agent = self.focused().map(|t| t.meta.kind.name().to_string()).unwrap_or_default();
+                            self.catalog.get(&agent).into_iter().flatten().map(|x| {
+                                let label = if x.label.is_empty() { x.id.clone() } else { x.label.clone() };
+                                Item::new(x.id.clone(), if label == x.id { x.desc.clone() } else { label }, Act::Run(format!("model {}", x.id)))
+                            }).collect()
+                        }
+                        ("bili", 1) => vec![
+                            Item::new("on", "route through billion-context", Act::Run("bili on".into())),
+                            Item::new("off", "talk to the provider directly", Act::Run("bili off".into())),
+                        ],
+                        ("evolve", 1) => vec![
+                            Item::new("history", "show harness revision history", Act::Run("evolve history".into())),
+                            Item::new("rollback", "restore an earlier harness revision", Act::Complete("/evolve rollback ".into())),
+                        ],
+                        ("memory", 1) => vec![
+                            Item::new("list", "list project and user memory entries", Act::Run("memory list".into())),
+                            Item::new("show", "show a memory entry", Act::Complete("/memory show ".into())),
+                            Item::new("add", "save a project memory entry", Act::Complete("/memory add ".into())),
+                            Item::new("rm", "remove a project memory entry", Act::Complete("/memory rm ".into())),
+                        ],
+                        ("skills", 1) => vec![
+                            Item::new("list", "list evolved skills in this project", Act::Run("skills list".into())),
+                        ],
+                        ("side", _) | ("fork", _) => {
+                            if words.iter().any(|w| *w == "shared" || *w == "here") {
+                                Vec::new()
+                            } else {
+                                vec![Item::new("shared", "keep this checkout", Act::Complete(format!("{head}shared ")))]
+                            }
+                        }
+                        ("scene", 1) => self.scene_choices(),
+                        ("update", 1) => vec![
+                            Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
+                            Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
+                            Item::new("preview", "preview the kiln forging update animation", Act::Run("update preview".into())),
+                        ],
+                        _ => Vec::new(),
+                    };
+                    d.items = menu::filter(items, last);
+                }
             }
         }
         d.keys = vec![("↵".into(), "run".into()), ("⇥".into(), "complete".into()), ("esc".into(), "hide".into())];
@@ -11034,6 +13429,8 @@ impl App {
         let data = self.menu_data(m);
         let n = data.items.len();
         let tabs = data.tabs.len();
+        let is_model = m.kind == MenuKind::Model;
+        let was_selected = m.sel;
         let m = self.menu.as_mut().unwrap();
         let mut query_changed = false;
         match k.code {
@@ -11059,9 +13456,9 @@ impl App {
             KeyCode::PageDown => m.sel = (m.sel + 8).min(n.saturating_sub(1)),
             KeyCode::Tab | KeyCode::BackTab if tabs > 0 => {
                 let d = if k.code == KeyCode::Tab { 1 } else { -1 };
-                m.tab = (m.tab as isize + d).rem_euclid(tabs as isize) as usize;
-                m.sel = 0;
-                m.top = 0;
+                let tab = (m.tab as isize + d).rem_euclid(tabs as isize) as usize;
+                self.select_model_provider(tab);
+                return;
             }
             KeyCode::Left | KeyCode::Right if !data.efforts.is_empty() => {
                 let cur = m.effort.as_ref().and_then(|e| data.efforts.iter().position(|x| x == e)).unwrap_or(0);
@@ -11072,14 +13469,12 @@ impl App {
             }
             KeyCode::Backspace => {
                 query_changed = m.query.pop().is_some();
-                m.sel = 0;
-                m.top = 0;
+                if query_changed { m.sel = 0; m.top = 0; }
             }
             KeyCode::Char('u') if ctrl => {
                 query_changed = !m.query.is_empty();
                 m.query.clear();
-                m.sel = 0;
-                m.top = 0;
+                if query_changed { m.sel = 0; m.top = 0; }
             }
             KeyCode::Char(c) if !ctrl => {
                 m.query.push(c);
@@ -11092,7 +13487,12 @@ impl App {
                     let effort = m.effort.clone();
                     let anchor = m.anchor;
                     let act = it.act.clone();
+                    let new_chat = m.new_chat;
                     self.menu = None;
+                    if new_chat && let Act::Model(agent, id) = act {
+                        self.start_model_chat(&agent, &id, effort);
+                        return;
+                    }
                     self.act(act, effort);
                     if let Some(next) = self.menu.as_mut()
                         && matches!(next.kind, MenuKind::Folders(_))
@@ -11113,12 +13513,36 @@ impl App {
                 }
             }
         }
+        if is_model && let Some(m) = self.menu.as_mut() && (query_changed || m.sel != was_selected) {
+            m.effort = None;
+            m.reveal_selection = true;
+        }
         self.fix_effort();
     }
 
-    /// Click on a menu row: select it, and run it.
+    fn start_model_chat(&mut self, agent: &str, id: &str, effort: Option<String>) {
+        let Some(kind) = self.parse_kind(agent) else { return };
+        if self.connection_status(agent) == crate::connect::Status::SignedOut {
+            self.open_welcome();
+            if let Some(i) = self.installed.iter().position(|(name, _)| name == agent) {
+                self.click(Hit::Connect(i), 0, 0);
+            }
+            return;
+        }
+        self.new_thread_with(kind, (!id.is_empty()).then(|| id.to_string()), effort, true, false, None, None);
+        if self.workspace_view_open() {
+            self.select_workspace_tab(WorkspaceTab::Chat);
+        }
+    }
+
+    /// Model rows select a draft; other menu rows invoke their action immediately.
     fn menu_click(&mut self, k: usize) {
         if k == menu::CLOSE { self.menu = None; return; }
+        if k == menu::APPLY_MODEL {
+            self.menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            return;
+        }
+        if k >= menu::MODEL_LIST { return; }
         if k >= crate::menu::EFFORT {
             // A reasoning level: pick it, keep the picker open.
             let e = self.menu.as_ref().and_then(|m| self.menu_data(m).efforts.get(k - crate::menu::EFFORT).cloned());
@@ -11128,17 +13552,19 @@ impl App {
             return;
         }
         if k >= crate::menu::TAB {
-            if let Some(m) = self.menu.as_mut() {
-                m.tab = k - crate::menu::TAB;
-                m.sel = 0;
-                m.top = 0;
-            }
-            self.fix_effort();
+            self.select_model_provider(k - crate::menu::TAB);
             return;
         }
         if let Some(m) = self.menu.as_mut() {
+            if m.kind == MenuKind::Model {
+                if m.sel != k {
+                    m.sel = k;
+                    m.effort = None;
+                    self.fix_effort();
+                }
+                return;
+            }
             m.sel = k;
-            self.fix_effort();
             self.menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         } else {
             self.slash.sel = k;
@@ -11400,8 +13826,7 @@ impl App {
         t.newer = 0;
     }
 
-    /// Use a model (and reasoning level) — on this room if it's the same agent,
-    /// otherwise in a new room, since a conversation can't change provider.
+    /// Apply a model and reasoning level, carrying the transcript only on a provider change.
     fn use_model(&mut self, agent: &str, id: &str, effort: Option<String>) {
         let model = (!id.is_empty()).then(|| id.to_string());
         let same = self.focused().is_some_and(|t| t.meta.kind.name() == agent);
@@ -11451,6 +13876,9 @@ impl App {
             t.ctx = None;
             t.models.clear();
             t.handoff = Some(context);
+            if t.turns == 0 && !t.renamed && t.meta.title == format!("new {old}") {
+                t.meta.title = format!("new {agent}");
+            }
             if let Some(d) = &mut t.meta.drive { d.set_paused(true); }
             if let Some((_, check)) = self.checks.remove(&t.meta.id) { check.abort(); }
             t.push(Block::Notice(format!("Switched from {old} to {agent} · conversation carried forward")));
@@ -11503,7 +13931,7 @@ impl App {
 
     fn levels_for(&self, kind: &Kind, model: Option<&str>) -> Option<Vec<String>> {
         let agent = kind.name();
-        let catalog = self.catalog.get(agent).cloned().unwrap_or_default();
+        let catalog = self.catalog.get(agent).map(Vec::as_slice).unwrap_or(&[]);
         if let Some(id) = model {
             if let Some(m) = catalog.iter().find(|m| m.id == id) {
                 if !m.efforts.is_empty() {
@@ -11512,7 +13940,7 @@ impl App {
             }
         }
         let mut union = Vec::new();
-        for m in &catalog {
+        for m in catalog {
             for e in &m.efforts {
                 if !union.iter().any(|u: &String| u.eq_ignore_ascii_case(e)) {
                     union.push(e.clone());
@@ -11786,7 +14214,83 @@ impl App {
             Some(p) => format!("Earlier conversation (read this file for context): {p}\n\n{text}"),
             None => text,
         };
+        let text = match self.room_for_side(i) {
+            Some(room) => format!("{room}\n\n{text}"),
+            None => text,
+        };
+        let heard = std::mem::take(&mut self.threads[i].from_side);
+        let text = if heard.is_empty() { text } else { format!("{}\n\n{text}", heard.join("\n")) };
         (text, images)
+    }
+
+    /// The latest user or assistant line, flattened.
+    fn last_said(blocks: &[Block], user: bool) -> Option<String> {
+        let raw = blocks.iter().rev().find_map(|b| match b {
+            Block::User(s) if user => Some(s.as_str()),
+            Block::Assistant(s) if !user => Some(s.as_str()),
+            _ => None,
+        })?;
+        let line = provider::one_line(raw, 180);
+        (!line.is_empty()).then_some(line)
+    }
+
+    /// What the parent room last said, for a side chat's first message only.
+    fn room_for_side(&self, i: usize) -> Option<String> {
+        let t = self.threads.get(i)?;
+        if t.meta.lane.is_some() || t.meta.helper || t.delegated.is_some() || t.meta.parent.is_none() {
+            return None;
+        }
+        if t.blocks.iter().any(|b| matches!(b, Block::User(_))) {
+            return None;
+        }
+        let p = self.idx(t.meta.parent?)?;
+        let asked = Self::last_said(&self.threads[p].blocks, true)?;
+        let title = self.threads[p].meta.title.clone();
+        let mut s = format!("This side chat hangs off the room \"{title}\". The room was asked: {asked}");
+        if let Some(answer) = Self::last_said(&self.threads[p].blocks, false) {
+            if !asked.ends_with(['.', '!', '?']) {
+                s.push('.');
+            }
+            s.push_str(&format!(" The room answered: {answer}"));
+        }
+        Some(s)
+    }
+
+    /// Show the room's last question on a new side chat.
+    fn note_room_on_side(&mut self, i: usize) {
+        let Some(parent) = self.threads.get(i).and_then(|t| t.meta.parent) else { return };
+        if self.threads[i].meta.lane.is_some() || self.threads[i].meta.helper {
+            return;
+        }
+        let Some(p) = self.idx(parent) else { return };
+        let title = self.threads[p].meta.title.clone();
+        let Some(asked) = Self::last_said(&self.threads[p].blocks, true) else { return };
+        self.threads[i].push(Block::Notice(format!("from {title}: {asked}")));
+    }
+
+    /// A finished side chat tells its room, on screen and on the room's next message.
+    fn report_side(&mut self, i: usize, from: usize) {
+        let t = &self.threads[i];
+        if t.meta.helper || t.delegated.is_some() || t.meta.lane.is_some() {
+            return;
+        }
+        let Some(parent) = t.meta.parent else { return };
+        let Some(line) = t.blocks.get(from..).and_then(|bs| Self::last_said(bs, false)) else { return };
+        let title = t.meta.title.clone();
+        let Some(p) = self.idx(parent) else { return };
+        if p == i {
+            return;
+        }
+        self.threads[p].push(Block::Notice(format!("side · {title}: {line}")));
+        self.threads[p].from_side.push(format!("Side chat \"{title}\" replied: {line}"));
+        if self.threads[p].from_side.len() > 4 {
+            let drop_n = self.threads[p].from_side.len() - 4;
+            self.threads[p].from_side.drain(0..drop_n);
+        }
+        if self.focus != p {
+            self.threads[p].unread = true;
+        }
+        self.save(p);
     }
 
     fn deliver_prompt(&mut self, i: usize, text: String) {
@@ -11982,11 +14486,7 @@ impl App {
             }
             Hit::DockClose => self.toggle_dock(),
             Hit::CancelCompare => self.cancel_comparison(self.focus),
-            Hit::NewMenu => {
-                self.prune_focused_unused_room();
-                self.welcome = true; self.connection = None; self.pending_connection = None; self.menu = None;
-                self.welcome_at = Instant::now(); self.refresh_connections();
-            },
+            Hit::NewMenu => self.open_new_chat_picker(),
             Hit::Card(id, what) => match what {
                 "reply" => {
                     self.replying = Some(id);
@@ -12018,8 +14518,13 @@ impl App {
             }
             Hit::StopProc(i, key) => {
                 self.bash_routes.remove(&key);
-                if let Some((_, root_id, cancel)) = self.bash_procs.remove(&key) {
+                if let Some((proc_room, root_id, cancel, done)) = self.bash_procs.remove(&key) {
                     cancel.cancel();
+                    if !*done.borrow() {
+                        let slot = self.task_waiters.entry(proc_room).or_default();
+                        slot.retain(|w| !*w.borrow());
+                        slot.push(done);
+                    }
                     if let Some(r) = self.idx(root_id) {
                         self.threads[r].procs.retain(|p| p.0 != key);
                         self.threads[r].proc_tail.remove(&key);
@@ -12075,12 +14580,192 @@ impl App {
                 }
             }
             Hit::TodoToggle(id) => self.toggle_todo(id),
-            Hit::FileEntry(path) => self.open_file_preview(path),
+            Hit::FileEntry(path) if path == self.explorer.root => {
+                self.explorer.selected = None;
+                self.explorer.last_file_click = None;
+            }
+            Hit::FileEntry(path) => {
+                let second = self.explorer.last_file_click.take().is_some_and(|(prev, at)| {
+                    prev == path && at.elapsed() <= Duration::from_millis(450)
+                });
+                if second && self.explorer.preview_path.as_ref() == Some(&path) {
+                    self.open_file_mode(path, None, true);
+                } else {
+                    if self.explorer.rows().iter().any(|(e, _)| e.path == path && e.kind == crate::explorer::Kind::File) {
+                        self.explorer.last_file_click = Some((path.clone(), Instant::now()));
+                    }
+                    self.open_file_preview(path);
+                }
+            }
             Hit::FileRefresh => self.explorer.load(self.explorer.root.clone(), &self.out),
             Hit::FileClosePreview => self.explorer.close_preview(),
+            Hit::FileCopyContents(path) => self.copy_file_contents(path),
+            Hit::FileOptions(path) => {
+                let paste_dir = matches!(self.view, View::Files).then(|| self.paste_dir(Some(&path)));
+                self.file_menu = Some(FileMenu { room: None, path, line: None, paste_dir, x: col, y: row, sel: 0 });
+            }
             Hit::FilePdfPage(delta) if matches!(self.view, View::Files) => self.explorer.pdf_page(delta, &self.out),
+            Hit::FilePdfPage(delta) if matches!(self.view, View::File) => self.side_file_pdf_page(delta),
+            Hit::FilePdfZoom(delta) if matches!(self.view, View::File) => self.side_file_zoom(delta),
+            Hit::FileDocPage(delta) if matches!(self.view, View::Files) => self.explorer.doc_page(delta),
+            Hit::FileDocPage(delta) if matches!(self.view, View::File) => self.side_file_doc_page(delta),
             Hit::FilePdfInstall if matches!(self.view, View::Files) => self.explorer.install_pdf_engine(&self.out),
-            Hit::FilePdfPage(_) | Hit::FilePdfInstall => {}
+            Hit::FilePdfInstall if matches!(self.view, View::File) => self.side_file_install_pdf(),
+            Hit::FileVideoToggle if matches!(self.view, View::Files | View::File) => {
+                let play = if matches!(self.view, View::File) {
+                    self.side_file.as_mut().and_then(SideFile::video_mut)
+                } else {
+                    self.explorer.video_mut()
+                };
+                if let Some(play) = play {
+                    play.toggle_pause();
+                }
+            }
+            Hit::FileVideoLoop if matches!(self.view, View::Files | View::File) => {
+                let play = if matches!(self.view, View::File) {
+                    self.side_file.as_mut().and_then(SideFile::video_mut)
+                } else {
+                    self.explorer.video_mut()
+                };
+                if let Some(play) = play {
+                    play.toggle_loop();
+                }
+            }
+            Hit::FileVideoSeek { x, w, duration } if matches!(self.view, View::Files | View::File) => {
+                let play = if matches!(self.view, View::File) {
+                    self.side_file.as_mut().and_then(SideFile::video_mut)
+                } else {
+                    self.explorer.video_mut()
+                };
+                if let Some(play) = play {
+                    let frac = (f64::from(col.saturating_sub(x)) / f64::from(w.saturating_sub(1).max(1))).clamp(0.0, 1.0);
+                    play.seek_to(frac * duration);
+                }
+            }
+            Hit::FilePdfPage(_) | Hit::FilePdfZoom(_) | Hit::FileDocPage(_) | Hit::FilePdfInstall | Hit::FileVideoToggle | Hit::FileVideoLoop | Hit::FileVideoSeek { .. } => {}
+            Hit::ChatLink { room, block, line, width, col: span_col } => {
+                self.open_chat_link(room, block, line, width, span_col);
+            }
+            Hit::ChatFile { room, text } => self.open_chat_file(room, &text),
+            Hit::FileSideOpen(path) => self.open_file_side(path, None),
+            Hit::FileSideOpenFull(path) => self.open_file_mode(path, None, true),
+            Hit::FileSideToggleRaw => {
+                if let Some(sf) = &mut self.side_file {
+                    if let Some(csv) = &mut sf.csv {
+                        csv.editing = None;
+                        csv.confirm_del = None;
+                    }
+                    sf.edit = None;
+                    sf.dirty = false;
+                    sf.discard_armed = false;
+                    sf.raw_mode = !sf.raw_mode;
+                    sf.focus = true;
+                }
+            }
+            Hit::FileSideToggleWrap => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.csv_wrap = !sf.csv_wrap;
+                    sf.focus = true;
+                }
+            }
+            Hit::FileSideToggleFull => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.full = !sf.full;
+                    sf.focus = true;
+                    if sf.full {
+                        self.replace_workspace_view(View::File);
+                    } else {
+                        self.view = View::File;
+                        self.note_dock(DockTab::File);
+                    }
+                }
+            }
+            Hit::FileSideClose => {
+                if self.side_file.as_ref().is_some_and(|sf| sf.dirty || sf.is_editing()) {
+                    self.say("Save or cancel your edit before closing the file");
+                    return;
+                }
+                let from_files = self.side_file.as_ref().is_some_and(|sf| sf.from_files);
+                self.side_file = None;
+                self.dock_tabs.retain(|t| *t != DockTab::File);
+                if matches!(self.view, View::File) {
+                    if from_files { self.open_files(); } else { self.view = View::Chat; }
+                }
+            }
+            Hit::FileSideEdit => self.side_file_enter_edit(),
+            Hit::FileSideSave => {
+                if self.side_file.as_ref().is_some_and(|sf| sf.edit.is_some()) {
+                    self.side_file_save_text();
+                } else {
+                    self.side_file_csv_commit(0);
+                }
+            }
+            Hit::FileSideCancelEdit => {
+                if let Some(sf) = &mut self.side_file {
+                    if let Some(csv) = &mut sf.csv {
+                        csv.editing = None;
+                    }
+                    sf.edit = None;
+                    sf.dirty = false;
+                    sf.discard_armed = false;
+                }
+            }
+            Hit::FileSideAddRow => self.side_file_add_row(),
+            Hit::FileSideDelRow => self.side_file_del_row(),
+            Hit::FileSideExternal => {
+                if let Some(path) = self.side_file.as_ref().map(|sf| sf.path.clone()) {
+                    self.open_external_path(&path);
+                }
+            }
+            Hit::FileAct(k) => self.file_act(k),
+            Hit::FileSideCsvCell { row: r, col: c } => {
+                let commit_prev = self.side_file.as_ref().is_some_and(|sf| {
+                    sf.csv.as_ref().and_then(|csv| csv.editing.as_ref()).is_some_and(|ed| ed.row != r || ed.col != c)
+                });
+                if commit_prev {
+                    self.side_file_csv_commit(0);
+                }
+                let enter_edit = self.side_file.as_ref().is_some_and(|sf| {
+                    sf.csv.as_ref().is_some_and(|csv| csv.sel_row == r && csv.sel_col == c && csv.editing.is_none())
+                });
+                if let Some(sf) = &mut self.side_file {
+                    sf.focus = true;
+                    if let Some(csv) = &mut sf.csv {
+                        csv.confirm_del = None;
+                        csv.sel_row = r.min(csv.sheet.rows.len().saturating_sub(1));
+                        csv.sel_col = c.min(csv.sheet.col_count().saturating_sub(1));
+                    }
+                }
+                if enter_edit {
+                    self.side_file_enter_edit();
+                }
+            }
+            Hit::FileSideTextClick { row: ln, offset, col: cx } => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.focus = true;
+                    if let Some(edit) = &mut sf.edit && !edit.lines.is_empty() {
+                        let r = ln.min(edit.lines.len() - 1);
+                        let target_col = col.saturating_sub(cx);
+                        let mut w = 0u16;
+                        let tail = edit.lines[r].get(offset..).unwrap_or("");
+                        let mut byte_at = edit.lines[r].len();
+                        for (bi, ch) in tail.char_indices() {
+                            if w >= target_col {
+                                byte_at = offset + bi;
+                                break;
+                            }
+                            w += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+                        }
+                        edit.row = r;
+                        edit.col = byte_at;
+                    }
+                }
+            }
+            Hit::FileSideFocus => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.focus = true;
+                }
+            }
             Hit::Doc(k) => {
                 if let View::Docs { sel, .. } = &mut self.view {
                     *sel = k;
@@ -12122,6 +14807,26 @@ impl App {
             }
             Hit::PreviewImage(path) => self.open_image_popup(&path),
             Hit::CloseImagePopup => self.image_popup = None,
+            Hit::CloseVideo => {
+                self.video = None;
+                self.video_area = None;
+            }
+            Hit::PopupVideoToggle => {
+                if let Some(play) = self.video.as_mut() {
+                    play.toggle_pause();
+                }
+            }
+            Hit::PopupVideoLoop => {
+                if let Some(play) = self.video.as_mut() {
+                    play.toggle_loop();
+                }
+            }
+            Hit::PopupVideoSeek { x, w, duration } => {
+                if let Some(play) = self.video.as_mut() {
+                    let frac = (f64::from(col.saturating_sub(x)) / f64::from(w.saturating_sub(1).max(1))).clamp(0.0, 1.0);
+                    play.seek_to(frac * duration);
+                }
+            }
             Hit::Unqueue(i) => {
                 if let Some((text, images)) = self.threads.get_mut(i).and_then(|t| t.queue.pop()) {
                     self.set_focus(i);
@@ -12362,6 +15067,9 @@ impl App {
                 }
             }
             Hit::Composer { room, x, y } => {
+                if let Some(sf) = &mut self.side_file {
+                    sf.focus = false;
+                }
                 if let View::Diff { nav, confirm, .. } = &mut self.view {
                     *nav = false;
                     *confirm = false;
@@ -12430,7 +15138,28 @@ impl App {
         if !(cmd || ctrl_shift) {
             return false;
         }
-        self.copy_selection()
+        if self.copy_selection() {
+            return true;
+        }
+        if matches!(self.view, View::File)
+            && let Some(sf) = &self.side_file
+            && !sf.raw_mode
+            && let Some(csv) = &sf.csv
+        {
+            let text = if let Some(ed) = &csv.editing {
+                ed.text.as_str()
+            } else {
+                csv.sheet.rows.get(csv.sel_row).and_then(|r| r.get(csv.sel_col)).map_or("", String::as_str)
+            };
+            copy_text(text);
+            if text.is_empty() {
+                self.say("copied empty cell");
+            } else {
+                self.say(format!("copied {} chars", text.chars().count()));
+            }
+            return true;
+        }
+        false
     }
 
     fn copy_selection(&mut self) -> bool {
@@ -12596,11 +15325,15 @@ impl App {
                 _ => self.say("use /folder, /folder new, or /folder move"),
             },
             "new" => {
+                if args.is_empty() {
+                    return self.open_new_chat_picker();
+                }
                 let mut kind = None;
-                let (mut wt, mut bili, mut model) = (false, false, None);
+                let (mut wt, mut shared, mut bili, mut model) = (true, false, false, None);
                 for a in &args {
                     match *a {
                         "wt" | "worktree" => wt = true,
+                        "shared" | "here" => shared = true,
                         "bili" => bili = true,
                         _ => match self.parse_kind(a) {
                             Some(k) if kind.is_none() => kind = Some(k),
@@ -12609,7 +15342,7 @@ impl App {
                     }
                 }
                 let kind = kind.unwrap_or_else(|| self.default_kind());
-                self.new_thread(kind, model, wt, bili, None);
+                self.new_thread(kind, model, wt && !shared, bili, None);
             }
             "model" => {
                 let Some(m) = args.first() else {
@@ -12640,9 +15373,11 @@ impl App {
             }
             "side" | "fork" => {
                 let fork = cmd.trim_start_matches('/') == "fork" || menu::command(cmd) == Some("fork");
+                let shared = args.iter().any(|a| *a == "shared" || *a == "here");
+                let args: Vec<&str> = args.into_iter().filter(|a| *a != "shared" && *a != "here").collect();
                 let (with, title) = self.side_args(&args);
                 let title = title.trim().to_string();
-                self.open_lane(fork, with, (!title.is_empty()).then_some(title));
+                self.open_lane(fork, with, (!title.is_empty()).then_some(title), shared);
             }
             "handoff" => {
                 let Some(k) = args.first().and_then(|a| self.parse_kind(a)) else {
@@ -12683,7 +15418,7 @@ impl App {
                 self.show_diff(Some(if turn { DiffMode::Turn } else { DiffMode::All }));
             }
             "cost" => self.open_usage(),
-            "welcome" => self.click(Hit::NewMenu, 0, 0),
+            "welcome" => self.open_welcome(),
             "todo" => match rest.strip_prefix("add ") {
                 Some(t) => self.add_todo(t),
                 None if rest.is_empty() => self.open_todo(),
@@ -12813,7 +15548,12 @@ impl App {
             "video" => {
                 if rest.is_empty() {
                     self.video = None;
-                    self.say("usage: /video <path>  \u{00b7}  esc stops");
+                    self.video_area = None;
+                    self.open_menu(MenuKind::Video);
+                } else if rest == "stop" || rest == "off" {
+                    self.video = None;
+                    self.video_area = None;
+                    self.say("stopped");
                 } else {
                     self.open_video(&rest);
                 }
@@ -12867,8 +15607,16 @@ fn transcript(t: &Thread, max: usize) -> String {
         match b {
             Block::User(x) => s.push_str(&format!("USER: {x}\n\n")),
             Block::Assistant(x) => s.push_str(&format!("ASSISTANT: {x}\n\n")),
-            Block::Tool { title, detail, state, .. } => {
+            Block::Tool { title, detail, state, output, .. } => {
                 s.push_str(&format!("[{title}] {detail} ({state:?})\n"));
+                let out = clip_text(output, 2_000);
+                if !out.trim().is_empty() {
+                    s.push_str(&out);
+                    if !out.ends_with('\n') {
+                        s.push('\n');
+                    }
+                    s.push('\n');
+                }
             }
             Block::Error(x) => s.push_str(&format!("[error] {x}\n")),
             _ => {}
@@ -12882,6 +15630,109 @@ fn transcript(t: &Thread, max: usize) -> String {
         s = format!("…{}", &s[cut..]);
     }
     s
+}
+
+fn clip_text(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\u{2026}", &s[..cut])
+}
+
+/// A resume of this id will never work. A generic crash or "not signed in" stays false,
+/// so a live session id is not thrown away. "thread" and a bare "resume" are not enough:
+/// "thread not found" and "could not resume the download" are not a dead session.
+pub(crate) fn session_gone(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    let missing = [
+        "not found",
+        "no conversation",
+        "no such",
+        "does not exist",
+        "doesn't exist",
+        "could not resume",
+        "couldn't resume",
+        "failed to resume",
+        "session unavailable",
+        "unknown session",
+    ]
+    .iter()
+    .any(|p| m.contains(p));
+    let about = ["session", "conversation"].iter().any(|p| m.contains(p));
+    missing && about
+}
+
+async fn wait_done(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn await_waiters_or_cancel(
+    mut waiters: Vec<tokio::sync::watch::Receiver<bool>>,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+) {
+    if waiters.is_empty() || *cancel_rx.borrow_and_update() {
+        return;
+    }
+    tokio::select! {
+        _ = wait_done(cancel_rx) => {}
+        _ = tokio::time::timeout(limit, async {
+            for w in &mut waiters {
+                wait_done(w).await;
+            }
+        }) => {}
+    }
+}
+
+fn res_phase_still_removing(state: &ReleaseState) -> bool {
+    *state.git_mu.lock().unwrap_or_else(|e| e.into_inner()) == ReleasePhase::Removing
+}
+
+/// Remove a kiln worktree off the UI thread. `remember` writes the repo path
+/// beside the directory so an archived room can be checked out again.
+fn release_checkout(cwd: &Path, branch: Option<&str>, remember: bool) -> Option<String> {
+    release_checkout_until(cwd, branch, remember, || false)
+}
+
+fn release_checkout_until(
+    cwd: &Path,
+    branch: Option<&str>,
+    remember: bool,
+    should_cancel: impl Fn() -> bool,
+) -> Option<String> {
+    if should_cancel() {
+        return None;
+    }
+    let main = git::main_checkout(cwd);
+    if remember {
+        if let Some(repo) = &main {
+            let _ = git::remember_origin(cwd, repo);
+        }
+    } else {
+        git::forget_origin(cwd);
+    }
+    let Some(repo) = main.or_else(|| git::root(cwd)) else {
+        return Some(format!("kept worktree: {} is not a git checkout", cwd.display()));
+    };
+    match git::remove_worktree_retrying_until(&repo, cwd, branch, false, true, &should_cancel) {
+        Ok(note) if note.contains("kept") => Some(note),
+        Ok(_) => None,
+        Err(_) if should_cancel() => {
+            if cwd.exists() {
+                git::forget_origin(cwd);
+            }
+            None
+        }
+        Err(e) => Some(format!("kept worktree: {e}")),
+    }
 }
 
 /// Image paths in pasted or typed text. Terminals paste dragged files quoted
@@ -13020,7 +15871,7 @@ pub(crate) fn load_agents() -> HashMap<String, Vec<String>> {
 
 impl Drop for App {
     fn drop(&mut self) {
-        for (_, (_, _, cancel)) in self.bash_procs.drain() {
+        for (_, (_, _, cancel, _)) in self.bash_procs.drain() {
             cancel.cancel();
         }
     }
@@ -13612,6 +16463,125 @@ mod tests {
         assert_eq!(app.resolve_model(&Kind::Claude, "Sonnet 5.5").unwrap(), "claude-sonnet-5-5");
     }
 
+    #[test]
+    fn opened_file_tab_belongs_to_its_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut rx) = test_app(dir.path().to_owned());
+        for id in [1, 2] {
+            app.threads.push(Thread::new(test_meta(id, "room", None, None), vec![Block::User("hello".into())], true));
+        }
+        let path = dir.path().join("original.txt");
+        std::fs::write(&path, "original\n").unwrap();
+        app.open_file_side(path.clone(), None);
+        app.set_focus(1);
+        assert!(app.side_file.is_none());
+        assert!(!app.dock_tabs.contains(&DockTab::File));
+        assert!(matches!(app.view, View::Chat));
+
+        // A preview that completes after switching still belongs to its original tab.
+        while let Ok(msg) = rx.try_recv() {
+            app.on_msg(msg);
+        }
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, "other\n").unwrap();
+        app.open_file_mode(other.clone(), None, true);
+        app.set_focus(0);
+        assert_eq!(app.side_file.as_ref().unwrap().path, path);
+        assert!(app.dock_tabs.contains(&DockTab::File));
+        app.side_file_enter_edit();
+        app.side_file_paste("draft ");
+        app.set_focus(1);
+        assert_eq!(app.side_file.as_ref().unwrap().path, other);
+        app.click(Hit::FileSideClose, 0, 0);
+        app.set_focus(0);
+        let sf = app.side_file.as_ref().unwrap();
+        assert_eq!(sf.edit.as_ref().unwrap().lines, ["draft original"]);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+        app.set_focus(1);
+        assert!(app.side_file.is_none());
+    }
+
+    #[tokio::test]
+    async fn files_copy_paste_targets_folder_and_leaves_chat_draft_alone() {
+        use crate::file_transfer::Request;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("read me.bin");
+        let folder = root.path().join("dest");
+        std::fs::write(&source, [0, 255, 0]).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, mut rx) = test_app(root.path().into());
+        app.welcome = false;
+        app.input = "unsent chat".into();
+        app.open_files();
+        app.on_msg(rx.recv().await.unwrap());
+        app.explorer.selected = Some(source.clone());
+        // Inspect shortcut routing without ever changing the user's system clipboard.
+        let (requests, mut captured) = tokio::sync::mpsc::unbounded_channel();
+        app.file_transfers = Some(requests);
+        for modifier in [KeyModifiers::CONTROL, KeyModifiers::SUPER] {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), modifier)));
+            assert!(matches!(captured.try_recv(), Ok(Request::Copy(path)) if path == source));
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('v'), modifier)));
+            assert!(matches!(captured.try_recv(), Ok(Request::Paste {dir, paths: None, ..}) if dir == root.path()));
+        }
+        app.file_transfers = None;
+        app.explorer.selected = Some(folder.clone());
+        app.on_event(Event::Paste(format!("\"{}\"", source.display())));
+        app.on_msg(rx.recv().await.unwrap());
+        app.on_msg(rx.recv().await.unwrap());
+        let copy = folder.join("read me.bin");
+        assert_eq!(app.explorer.selected.as_deref(), Some(copy.as_path()));
+        assert!(app.explorer.rows().iter().any(|(e, _)| e.path == copy));
+        assert_eq!(std::fs::read(copy).unwrap(), [0, 255, 0]);
+        assert_eq!(app.input, "unsent chat");
+        assert!(matches!(app.view, View::Files));
+    }
+
+    #[tokio::test]
+    async fn files_double_click_opens_and_returns_to_tree_without_losing_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        let (mut app, mut rx) = test_app(root.path().into());
+        app.welcome = false;
+        app.open_files();
+        app.on_msg(rx.recv().await.unwrap());
+        app.click(Hit::FileEntry(file.clone()), 1, 1);
+        assert!(matches!(app.view, View::Files));
+        app.click(Hit::FileEntry(file.clone()), 1, 1);
+        assert!(matches!(app.view, View::File));
+        while app.side_file.as_ref().unwrap().preview.is_none() {
+            app.on_msg(rx.recv().await.unwrap());
+        }
+        app.side_file_enter_edit();
+        app.side_file_paste("my ");
+        app.click(Hit::FileSideClose, 0, 0);
+        app.open_file_mode(root.path().join("other.txt"), None, true);
+        assert_eq!(app.side_file.as_ref().unwrap().path, file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "notes");
+        app.click(Hit::FileSideSave, 0, 0);
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(matches!(app.view, View::Files));
+        assert_eq!(app.explorer.selected.as_ref(), Some(&file));
+        assert!(matches!(app.explorer.preview, Some(Ok(crate::explorer::Preview::Text(ref t))) if t.contents == "my notes"));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(matches!(app.view, View::File));
+        app.click(Hit::FileSideClose, 0, 0);
+        assert!(matches!(app.view, View::Files));
+    }
+
+    #[test]
+    fn reveal_command_targets_finder_on_macos() {
+        let p = Path::new("/tmp/sample.pdf");
+        let (prog, args) = reveal_command(p);
+        if cfg!(target_os = "macos") {
+            assert_eq!(prog, "open");
+            assert_eq!(args, vec![std::ffi::OsString::from("-R"), std::ffi::OsString::from("/tmp/sample.pdf")]);
+        } else {
+            assert!(!prog.is_empty() && !args.is_empty());
+        }
+    }
+
     fn test_app(cwd: PathBuf) -> (App, tokio::sync::mpsc::UnboundedReceiver<Msg>) {
         let (out, rx) = tokio::sync::mpsc::unbounded_channel();
         let prompts = crate::prompts::discover_in(&crate::prompts::project_dirs(&cwd), &[]);
@@ -13640,6 +16610,11 @@ mod tests {
             bash_procs: HashMap::new(),
             bash_routes: HashMap::new(),
             next_proc: 1,
+            task_waiters: HashMap::new(),
+            releasing_worktrees: HashMap::new(),
+            release_serial: 0,
+            #[cfg(test)]
+            test_worktrees_dir: None,
             trusted: Default::default(),
             store: None,
             cwd,
@@ -13716,6 +16691,9 @@ mod tests {
             todos: Vec::new(),
             docs: Docs::default(),
             explorer: Default::default(),
+            file_transfers: None,
+            side_file: None,
+            side_file_serial: 0,
             todo_db: None,
             proj: HashMap::new(),
             ringing: Vec::new(),
@@ -13732,9 +16710,13 @@ mod tests {
             side_hidden: false,
             sheet_hidden: true,
             room_menu: None,
+            file_menu: None,
             branch_menu: None,
             branches_dropdown: None,
             image_popup: None,
+            pdf_drag: None,
+            video_area: None,
+            video_cache: std::cell::RefCell::new(None),
             dock_keys: false,
             dock_sel: 0,
             dock_details: false,
@@ -15881,6 +18863,97 @@ index 111..222 100644
         assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::SetEffort(ref e)) if e == "xhigh"));
     }
 
+    fn draw_test_model_picker(app: &mut App, width: u16, height: u16) {
+        let area = Rect::new(0, 0, width, height);
+        let mut menu = app.menu.take().unwrap();
+        let data = app.menu_data(&menu);
+        app.menu_rows = menu::draw(&mut ratatui::buffer::Buffer::empty(area), area, area.bottom(), &mut menu, &data, &app.pal);
+        app.menu = Some(menu);
+    }
+
+    fn mouse_at_model_picker(app: &mut App, target: usize, kind: MouseEventKind) {
+        let (rect, _) = app.menu_rows.iter().find(|(_, action)| *action == target).unwrap();
+        app.on_event(Event::Mouse(crossterm::event::MouseEvent {
+            kind, column: rect.x + rect.width / 2, row: rect.y, modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    #[tokio::test]
+    async fn model_picker_keeps_mouse_choices_pending_and_opens_on_the_active_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(tmp.path().to_path_buf());
+        app.installed = vec![("codex".into(), true), ("agy".into(), true)];
+        app.discovering.extend(["codex".to_owned(), "agy".to_owned()]);
+        let model = |id: &str| ModelInfo {
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: Some("low".into()),
+            ..ModelInfo::bare(id)
+        };
+        app.catalog.insert("agy".into(), vec![model("Gemini")]);
+        app.catalog.insert("codex".into(), vec![model("Alpha"), model("Beta")]);
+        let i = app.create_thread(Kind::Codex, Some("Beta".into()), Some("low".into()), false, false, None, None, None);
+        let (tx, mut cmd) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[i].tx = Some(tx);
+        app.open_menu(MenuKind::Model);
+        let data = app.menu_data(app.menu.as_ref().unwrap());
+        assert_eq!(data.tabs.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["All providers", "agy", "codex"]);
+        assert_eq!(app.model_selection(), Some(("codex".into(), "Beta".into())));
+        draw_test_model_picker(&mut app, 90, 24);
+
+        mouse_at_model_picker(&mut app, 1, MouseEventKind::Down(MouseButton::Left));
+        assert_eq!(app.model_selection(), Some(("codex".into(), "Alpha".into())));
+        assert_eq!(app.threads[i].meta.model.as_deref(), Some("Beta"));
+        mouse_at_model_picker(&mut app, 2, MouseEventKind::Moved);
+        draw_test_model_picker(&mut app, 90, 24);
+        mouse_at_model_picker(&mut app, menu::EFFORT + 1, MouseEventKind::Down(MouseButton::Left));
+        assert_eq!(app.menu.as_ref().unwrap().effort.as_deref(), Some("high"));
+        assert!(cmd.try_recv().is_err());
+        mouse_at_model_picker(&mut app, menu::APPLY_MODEL, MouseEventKind::Down(MouseButton::Left));
+        assert!(app.menu.is_none());
+        assert_eq!(app.threads[i].meta.model.as_deref(), Some("Alpha"));
+        assert_eq!(app.threads[i].meta.effort.as_deref(), Some("high"));
+        assert!(matches!(cmd.try_recv(), Ok(Cmd::SetModel(m)) if m == "Alpha"));
+        assert!(matches!(cmd.try_recv(), Ok(Cmd::SetEffort(e)) if e == "high"));
+    }
+
+    #[tokio::test]
+    async fn new_chat_picker_preserves_the_sidebar_and_open_split() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(tmp.path().to_path_buf());
+        app.installed = vec![("test-agent".into(), true)];
+        app.agents.insert("test-agent".into(), vec![tmp.path().join("missing-agent").display().to_string()]);
+        app.discovering.insert("test-agent".into());
+        app.catalog.insert("test-agent".into(), vec![ModelInfo::bare("selected")]);
+        app.sock = Some(tmp.path().join("picker-test.sock"));
+        let a = app.create_thread(Kind::Agy, None, None, false, false, None, None, None);
+        app.threads[a].push(Block::User("keep first chat".into()));
+        let b = app.create_thread(Kind::Agy, None, None, false, false, None, None, None);
+        app.threads[b].push(Block::User("keep panel chat".into()));
+        app.left = Some(app.threads[a].meta.id);
+        let panel_id = app.threads[b].meta.id;
+        app.split = Some(panel_id);
+        app.set_focus(a);
+        app.side_hidden = false;
+        app.welcome = false;
+
+        app.click(Hit::NewMenu, 0, 0);
+        assert!(app.menu.as_ref().unwrap().new_chat);
+        assert!(!app.welcome && !app.side_hidden);
+        assert_eq!(app.panel(), Some((a, Some(b))));
+        assert_eq!(app.threads.len(), 2);
+        draw_test_model_picker(&mut app, 90, 24);
+        mouse_at_model_picker(&mut app, menu::APPLY_MODEL, MouseEventKind::Down(MouseButton::Left));
+
+        let i = app.focus;
+        assert_ne!(i, a);
+        assert_ne!(i, b);
+        assert!(app.menu.is_none() && !app.side_hidden);
+        assert_eq!(app.panel(), Some((i, Some(b))));
+        assert_eq!(app.split, Some(panel_id));
+        assert_eq!(app.threads[i].meta.kind.name(), "test-agent");
+        assert_eq!(app.threads[i].meta.model.as_deref(), Some("selected"));
+    }
+
     #[tokio::test]
     async fn selecting_agy_under_new_opens_model_picker_on_agy_tab() {
         let tmp = tempfile::tempdir().unwrap();
@@ -15917,8 +18990,8 @@ index 111..222 100644
         assert_eq!(app.threads[0].meta.kind, Kind::Agy);
         let menu = app.menu.as_ref().expect("model picker should open");
         assert_eq!(menu.kind, MenuKind::Model);
-        assert_eq!(menu.tab, 2);
         let data = app.menu_data(menu);
+        assert_eq!(data.tabs[menu.tab].0, "agy");
         assert_eq!(data.efforts, vec!["low", "medium", "high", "xhigh"]);
         assert_eq!(menu.effort.as_deref(), Some("high"));
 
@@ -16103,6 +19176,48 @@ index 111..222 100644
     }
 
     #[tokio::test]
+    async fn video_slash_discovers_repo_videos_and_opens_relative_to_focused_room() {
+        let launch = tempfile::tempdir().unwrap();
+        let room_repo = tempfile::tempdir().unwrap();
+        std::fs::write(launch.path().join("wrong_repo.mp4"), b"123").unwrap();
+        std::fs::create_dir_all(room_repo.path().join("clips")).unwrap();
+        std::fs::create_dir_all(room_repo.path().join("assets")).unwrap();
+        std::fs::create_dir_all(room_repo.path().join(".git")).unwrap();
+        std::fs::write(room_repo.path().join("clips/intro.mp4"), b"abcdef").unwrap();
+        std::fs::write(room_repo.path().join("assets/demo.mov"), b"123456").unwrap();
+        std::fs::write(room_repo.path().join(".git/skip.mp4"), b"1").unwrap();
+
+        let (mut app, _) = test_app(launch.path().to_path_buf());
+        let mut meta = test_meta(1, "Repo chat", None, None);
+        meta.cwd = room_repo.path().to_path_buf();
+        app.threads.push(Thread::new(meta, vec![], true));
+
+        app.input = "/video".into();
+        let data = app.menu_data(&Menu::new(MenuKind::Slash));
+        let labels: Vec<_> = data.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["/video", "assets/demo.mov", "clips/intro.mp4"]);
+
+        app.input = "/video intro".into();
+        let filtered = app.menu_data(&Menu::new(MenuKind::Slash));
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].label, "clips/intro.mp4");
+        assert_eq!(app.resolve_video_path("clips/intro.mp4"), room_repo.path().join("clips/intro.mp4"));
+
+        app.input.clear();
+        app.slash("video");
+        let Some(menu) = app.menu.as_ref() else { panic!("expected video picker menu") };
+        assert_eq!(menu.kind, MenuKind::Video);
+        let picker = app.menu_data(menu);
+        assert_eq!(picker.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["assets/demo.mov", "clips/intro.mp4"]);
+
+        let mut custom_menu = Menu::new(MenuKind::Video);
+        custom_menu.query = "~/Movies/custom.mp4".into();
+        let custom = app.menu_data(&custom_menu);
+        assert_eq!(custom.items.len(), 1);
+        assert_eq!(custom.items[0].label, "Open ~/Movies/custom.mp4");
+    }
+
+    #[tokio::test]
     async fn reload_preserves_last_prompt_times_order_and_focuses_newest_room() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("kiln.db");
@@ -16212,6 +19327,119 @@ index 111..222 100644
         app.restore_room(1);
         assert!(app.threads.iter().any(|t| t.meta.id == 1));
         assert!(app.threads.iter().all(|t| t.meta.id != 2));
+    }
+
+    #[test]
+    fn side_chat_menu_archives_only_that_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.welcome = false;
+        app.threads.push(Thread::new(test_meta(1, "Billing", None, None), vec![Block::User("how does billing work".into())], true));
+        app.threads.push(Thread::new(test_meta(2, "pricing notes", Some(1), None), vec![], true));
+        app.focus = 1;
+        // The side-chat tab is drawn inside the room's pane. The click is the tab.
+        app.rooms = vec![(Rect::new(0, 0, 12, 1), 0)];
+        app.panes = vec![(Rect::new(0, 2, 40, 20), 0)];
+        app.hits = vec![
+            (Rect::new(0, 0, 12, 1), Hit::Focus(0)),
+            (Rect::new(4, 3, 12, 1), Hit::Focus(1)),
+        ];
+        let click = |col, row| Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.on_event(click(6, 3));
+        assert_eq!(app.room_menu.as_ref().map(|m| m.room), Some(2));
+        app.on_event(click(6, 8));
+        assert_eq!(app.room_menu.as_ref().map(|m| m.room), Some(1));
+        app.on_event(click(2, 0));
+        assert_eq!(app.room_menu.as_ref().map(|m| m.room), Some(1));
+
+        app.room_menu = Some(RoomMenu { room: 2, x: 0, y: 0, sel: 0, confirm: false });
+        app.room_menu_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.room_menu.is_none());
+        assert_eq!(app.threads.len(), 2);
+        let flash = app.flash.as_ref().map(|f| f.0.as_str()).unwrap_or("");
+        assert!(flash.contains("stays in its room"), "{flash}");
+
+        app.room_menu = Some(RoomMenu { room: 2, x: 0, y: 0, sel: 0, confirm: false });
+        app.room_menu_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.room_menu.is_none());
+        assert_eq!(app.threads.len(), 1);
+        assert_eq!(app.threads[0].meta.id, 1);
+        let flash = app.flash.as_ref().map(|f| f.0.as_str()).unwrap_or("");
+        assert!(flash.contains("archived pricing notes"), "{flash}");
+    }
+
+    #[test]
+    fn side_chat_hears_its_room_and_reports_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.threads.push(Thread::new(
+            test_meta(1, "Billing", None, None),
+            vec![
+                Block::User("how does billing work".into()),
+                Block::Assistant("it is per token".into()),
+            ],
+            true,
+        ));
+        app.threads.push(Thread::new(test_meta(2, "pricing notes", Some(1), None), vec![], true));
+        app.focus = 1;
+        app.note_room_on_side(1);
+        let notice = app.threads[1].blocks.iter().find_map(|b| match b {
+            Block::Notice(s) => Some(s.clone()),
+            _ => None,
+        }).expect("room question on the side chat");
+        assert!(notice.contains("Billing") && notice.contains("how does billing work"), "{notice}");
+
+        let (out, _) = app.prepare_outgoing(1, "check the cap".into());
+        assert!(out.contains("how does billing work"), "{out}");
+        assert!(out.contains("it is per token"), "{out}");
+        assert!(out.ends_with("check the cap"), "{out}");
+
+        app.threads[1].push(Block::User("check the cap".into()));
+        let (again, _) = app.prepare_outgoing(1, "and the floor".into());
+        assert!(!again.contains("how does billing work"), "{again}");
+        assert!(again.ends_with("and the floor"), "{again}");
+
+        let from = app.threads[1].blocks.len();
+        app.threads[1].turn_from = from;
+        app.threads[1].push(Block::Assistant("the cap is 100".into()));
+        app.threads[1].busy = true;
+        app.on_agent(2, AgentEvent::TurnDone { usage: None });
+        let parent_note = app.threads[0].blocks.iter().rev().find_map(|b| match b {
+            Block::Notice(s) if s.contains("pricing notes") => Some(s.clone()),
+            _ => None,
+        }).expect("side reply on the room");
+        assert!(parent_note.contains("the cap is 100"), "{parent_note}");
+        assert!(app.threads[0].unread);
+
+        let (thanks, _) = app.prepare_outgoing(0, "thanks".into());
+        assert!(thanks.contains("Side chat \"pricing notes\" replied: the cap is 100"), "{thanks}");
+        assert!(thanks.ends_with("thanks"), "{thanks}");
+        let (next, _) = app.prepare_outgoing(0, "next".into());
+        assert!(!next.contains("the cap is 100"), "{next}");
+
+        let parent_blocks = app.threads[0].blocks.len();
+        let from = app.threads[1].blocks.len();
+        app.threads[1].turn_from = from;
+        app.threads[1].push(Block::Assistant("ignore this".into()));
+        app.threads[1].interrupting = true;
+        app.on_agent(2, AgentEvent::TurnDone { usage: None });
+        assert_eq!(app.threads[0].blocks.len(), parent_blocks);
+        assert!(app.threads[0].from_side.is_empty());
+
+        let sub = app.threads.len();
+        app.threads.push(Thread::new(test_meta(3, "worker", Some(1), Some("review")), vec![], true));
+        let (look, _) = app.prepare_outgoing(sub, "look".into());
+        assert_eq!(look, "look");
+        let from = app.threads[sub].blocks.len();
+        app.threads[sub].push(Block::Assistant("worker said hi".into()));
+        app.report_side(sub, from);
+        assert!(app.threads[0].from_side.is_empty());
+        assert!(app.threads[0].blocks.iter().all(|b| !matches!(b, Block::Notice(s) if s.contains("worker said hi"))));
     }
 
     #[test]
@@ -16717,6 +19945,110 @@ index 111..222 100644
         assert_eq!(up_right, down_left);
     }
 
+    #[test]
+    fn selection_text_drops_slab_bars_and_keeps_a_slipped_drag_on_one_line() {
+        let screen = vec![
+            "\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}".into(),
+            "  hello world   ".into(),
+            "\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}".into(),
+        ];
+        let bounds = Rect::new(0, 0, 16, 3);
+        let slipped = selection_text(&screen, (2, 1), (4, 2), Some(bounds));
+        assert_eq!(slipped, "hel");
+        assert!(!slipped.contains('\u{2580}'));
+        assert!(!slipped.contains('\u{2584}'));
+        // Both ends on caps: the drag's columns, not the whole pane.
+        let partial = selection_text(&screen, (0, 0), (10, 2), Some(bounds));
+        assert_eq!(partial, "  hello wor");
+        assert!(!partial.contains('\u{2580}'));
+        let whole = selection_text(&screen, (0, 0), (15, 2), Some(bounds));
+        assert_eq!(whole.trim(), "hello world");
+        assert!(!whole.contains('\u{2580}'));
+        assert!(!whole.contains('\u{2584}'));
+        assert!(selection_text(&screen, (0, 0), (5, 0), Some(bounds)).is_empty());
+        let mixed = vec!["keep \u{2580} this".into()];
+        assert_eq!(selection_text(&mixed, (0, 0), (10, 0), None), "keep \u{2580} this");
+    }
+
+    #[test]
+    fn selection_text_keeps_drag_columns_when_caps_bookend_several_lines() {
+        let screen = vec![
+            "\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}\u{2584}".into(),
+            "  hello world   ".into(),
+            "  second line   ".into(),
+            "\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}".into(),
+        ];
+        let bounds = Rect::new(0, 0, 16, 4);
+        let down = selection_text(&screen, (2, 0), (8, 3), Some(bounds));
+        let up = selection_text(&screen, (8, 3), (2, 0), Some(bounds));
+        assert_eq!(down, "hello world\n  second");
+        assert_eq!(up, down);
+        assert!(!down.contains('\u{2580}'));
+        assert!(!down.contains('\u{2584}'));
+    }
+
+    #[test]
+    fn session_gone_only_when_the_resume_target_is_missing() {
+        assert!(session_gone("exited (exit status: 1): No conversation found with session ID abc"));
+        assert!(session_gone("unknown session"));
+        assert!(session_gone("could not resume session"));
+        assert!(session_gone("session unavailable"));
+        assert!(!session_gone("could not resume thread"));
+        assert!(!session_gone("thread not found"));
+        assert!(!session_gone("could not resume the download"));
+        assert!(!session_gone("not signed in"));
+        assert!(!session_gone("command not found"));
+        assert!(!session_gone("exited (exit status: 1)"));
+    }
+
+    #[test]
+    fn transcript_keeps_tool_output_and_clips_it() {
+        let long = "y".repeat(2_050);
+        let t = Thread::new(
+            test_meta(1, "room", None, None),
+            vec![
+                Block::User("go".into()),
+                Block::Tool {
+                    id: "1".into(),
+                    title: "bash".into(),
+                    detail: "echo hi".into(),
+                    state: ToolState::Ok,
+                    output: "tool says hello".into(),
+                },
+                Block::Tool {
+                    id: "2".into(),
+                    title: "read".into(),
+                    detail: "big".into(),
+                    state: ToolState::Ok,
+                    output: long.clone(),
+                },
+            ],
+            true,
+        );
+        let text = transcript(&t, 24_000);
+        assert!(text.contains("tool says hello"), "{text}");
+        assert!(text.contains('\u{2026}'));
+        assert!(!text.contains(&long));
+        assert!(text.contains(&"y".repeat(2_000)));
+    }
+
+    #[test]
+    fn dirty_poll_wakes_an_idle_branched_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        app.threads.push(Thread::new(test_meta(1, "room", None, None), vec![], true));
+        assert!(app.dirty_poll_in().is_none());
+        app.threads[0].meta.branch = Some("kiln/t1".into());
+        assert_eq!(app.dirty_poll_in(), Some(Duration::ZERO));
+        app.threads[0].dirty_at = Some(Instant::now());
+        let wait = app.dirty_poll_in().unwrap();
+        assert!(wait > Duration::from_secs(3), "{wait:?}");
+        assert!(wait <= Duration::from_secs(4), "{wait:?}");
+        let past = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now);
+        app.threads[0].dirty_at = Some(past);
+        assert_eq!(app.dirty_poll_in(), Some(Duration::ZERO));
+    }
+
     #[tokio::test]
     async fn switching_chats_updates_open_right_panels_for_new_room_or_project() {
         let dir_a = tempfile::tempdir().unwrap();
@@ -16901,6 +20233,143 @@ index 111..222 100644
         assert_eq!(app.threads[0].blocks.len(), before + 2);
         assert!(matches!(app.threads[0].blocks.last(), Some(Block::Notice(s)) if s == "interrupted"));
     }
+
+    #[tokio::test]
+    async fn archive_waits_for_exiting_processes_and_immediate_restore_keeps_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt_base = tmp.path().join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        g(&repo, &["init", "-q", "-b", "main"]);
+        g(&repo, &["config", "user.email", "dev@kiln.local"]);
+        g(&repo, &["config", "user.name", "Kiln Dev"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        g(&repo, &["add", "README.md"]);
+        g(&repo, &["commit", "-q", "-m", "init"]);
+
+        let db = tmp.path().join("kiln.db");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), repo.clone(), tx, Some(Store::at(db.clone()).unwrap()));
+        app.test_worktrees_dir = Some(wt_base.clone());
+
+        // Unused room with its own worktree is cleaned up when switching focus away.
+        let r_unused = app.new_thread(Kind::Claude, None, true, false, None);
+        let unused_cwd = app.threads[r_unused].meta.cwd.clone();
+        assert!(unused_cwd.starts_with(&wt_base) && unused_cwd.exists());
+
+        let r1 = app.new_thread(Kind::Claude, None, true, false, None);
+        app.threads[r1].push(Block::User("work here".into()));
+        let room_id = app.threads[r1].meta.id;
+        let room_cwd = app.threads[r1].meta.cwd.clone();
+        let room_branch = app.threads[r1].meta.branch.clone().unwrap();
+        app.save(r1);
+        assert!(room_cwd.starts_with(&wt_base) && room_cwd.exists());
+        // Switching away from r_unused should have released its unused worktree.
+        app.finish_pending_worktrees().await;
+        assert!(!unused_cwd.exists(), "unused room worktree leaked: {}", unused_cwd.display());
+
+        // Open a side chat with its own worktree under room_id.
+        let side_idx = app.open_lane_at(app.idx(room_id).unwrap(), false, None, None, false, false).unwrap();
+        let side_id = app.threads[side_idx].meta.id;
+        let side_cwd = app.threads[side_idx].meta.cwd.clone();
+        assert_ne!(side_cwd, room_cwd);
+        assert!(side_cwd.starts_with(&wt_base) && side_cwd.exists());
+
+        // Simulate a running provider process + bash tool + python kernel in room_id.
+        let r_idx = app.idx(room_id).unwrap();
+        let (proc_done_tx, proc_done_rx) = tokio::sync::watch::channel(false);
+        app.threads[r_idx].proc_waiters.push(proc_done_rx);
+
+        let cancel = std::sync::Arc::new(crate::tools::BashCancel::new());
+        let (bash_done_tx, bash_done_rx) = tokio::sync::watch::channel(false);
+        let bash_pid_file = tmp.path().join("bash.pid");
+        app.bash_procs.insert("kiln-bash-test".into(), (room_id, room_id, cancel.clone(), bash_done_rx));
+        let bash_cwd = room_cwd.clone();
+        let bash_pid_bg = bash_pid_file.clone();
+        let cancel_bg = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let _done = DoneGuard(Some(bash_done_tx));
+            let cmd = format!("echo $$ > {}; sleep 30", bash_pid_bg.display());
+            let _ = crate::tools::bash_streaming(&cmd, &bash_cwd, Duration::from_secs(30), Some(&cancel_bg), |_| {});
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !bash_pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("bash process started");
+
+        if crate::kernel::available() {
+            app.kernels.insert(room_id, crate::kernel::Kernel::start(&room_cwd).unwrap());
+        }
+
+        // Archive room_id, then IMMEDIATELY restore it before proc_done_tx fires!
+        app.remove_room(app.idx(room_id).unwrap(), true);
+        assert!(app.releasing_worktrees.contains_key(&room_cwd));
+        app.restore_room(room_id);
+        assert!(!app.releasing_worktrees.contains_key(&room_cwd));
+        assert!(room_cwd.exists(), "restored room lost its worktree during fast restore");
+        assert!(side_cwd.exists(), "restored side chat lost its worktree during fast restore");
+
+        // Now let the old provider waiter finish and drain messages: the restored checkout must stay intact.
+        let _ = proc_done_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        while let Ok(msg) = rx.try_recv() {
+            app.on_msg(msg);
+        }
+        assert!(room_cwd.exists(), "background release deleted restored room worktree");
+        assert!(side_cwd.exists(), "background release deleted restored side chat worktree");
+        assert_eq!(git::branch(&room_cwd).as_deref(), Some(room_branch.as_str()));
+
+        // Now archive again and actually let the background removal finish.
+        app.remove_room(app.idx(room_id).unwrap(), true);
+        app.finish_pending_worktrees().await;
+        while let Ok(msg) = rx.try_recv() {
+            app.on_msg(msg);
+        }
+        assert!(!room_cwd.exists(), "clean archived worktree should be removed");
+        assert!(!side_cwd.exists(), "clean archived side worktree should be removed");
+
+        // Restoring after completion puts BOTH the room and its side chat worktrees back.
+        app.restore_room(room_id);
+        assert!(room_cwd.exists(), "room worktree should be reattached");
+        assert!(side_cwd.exists(), "side worktree should be reattached");
+        assert!(app.threads.iter().any(|t| t.meta.id == side_id && t.meta.cwd == side_cwd));
+        assert!(git::read_origin(&room_cwd).is_none());
+        assert!(git::read_origin(&side_cwd).is_none());
+
+        // `/new` via the model picker also creates a dedicated worktree in a git repo.
+        app.start_model_chat("claude", "", None);
+        let picked_cwd = app.focused().unwrap().meta.cwd.clone();
+        assert!(picked_cwd.starts_with(&wt_base) && picked_cwd.exists());
+        app.remove_room(app.focus, false);
+        app.finish_pending_worktrees().await;
+
+        // Also exercise the in-flight `Removing` phase race: archive, block until
+        // `spawn_blocking` is actively inside `Removing`, then restore immediately
+        // without polling Tokio, verifying `Condvar` wakes cleanly and restores the checkout.
+        app.remove_room(app.idx(room_id).unwrap(), true);
+        let rel_state = app.releasing_worktrees.get(&room_cwd).map(|r| r.state.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if *rel_state.git_mu.lock().unwrap() != ReleasePhase::Waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        app.restore_room(room_id);
+        assert!(room_cwd.exists(), "worktree should exist after restore during Removing");
+        assert!(side_cwd.exists(), "side worktree should exist after restore during Removing");
+        assert_eq!(git::branch(&room_cwd).as_deref(), Some(room_branch.as_str()));
+    }
 }
 
 const TURN_VERBS: &[&str] = &[
@@ -17043,6 +20512,47 @@ fn set_archive_extension(input: &mut String, cursor: &mut usize, format_idx: usi
     *cursor = (*cursor).min(input.len());
 }
 
+fn parse_file_ref(raw: &str) -> Option<(String, Option<usize>)> {
+    let s = raw.trim().trim_matches(|c| c == '<' || c == '>' || c == '"' || c == '\'');
+    if s.is_empty()
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("mailto:")
+        || s.starts_with("javascript:")
+    {
+        return None;
+    }
+    let s = if let Some(rest) = s.strip_prefix("file://localhost") {
+        rest
+    } else if let Some(rest) = s.strip_prefix("file://") {
+        rest
+    } else {
+        s
+    };
+    let decoded = percent_decode_path(s);
+    if let Some((path, frag)) = decoded.split_once('#') {
+        let digits: String = frag
+            .strip_prefix('L')
+            .or_else(|| frag.strip_prefix('l'))
+            .unwrap_or(frag)
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let line = digits.parse::<usize>().ok().filter(|&n| n > 0);
+        return (!path.is_empty()).then(|| (path.to_string(), line));
+    }
+    if let Some((path, rest)) = decoded.rsplit_once(':')
+        && !path.is_empty()
+    {
+        let first = rest.split(':').next().unwrap_or("");
+        if !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()) {
+            let line = first.parse::<usize>().ok().filter(|&n| n > 0);
+            return Some((path.to_string(), line));
+        }
+    }
+    Some((decoded, None))
+}
+
 /// Byte index at or before `at` that starts a character.
 fn floor_char(s: &str, at: usize) -> usize {
     if at >= s.len() {
@@ -17102,16 +20612,46 @@ pub(crate) fn selection_range(a: (u16, u16), b: (u16, u16), bounds: Option<Rect>
 }
 
 pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16), bounds: Option<Rect>) -> String {
-    let Some((start, end, left, right)) = selection_range(a, b, bounds) else {
+    let Some((mut start, mut end, left, right)) = selection_range(a, b, bounds) else {
         return String::new();
     };
     let right_excl = (right as usize).saturating_add(1);
+    let mut content = Vec::new();
+    for y in start.1..=end.1 {
+        let row = screen.get(y as usize).map(String::as_str).unwrap_or("");
+        if !row_is_bar(row, left as usize, right_excl) {
+            content.push(y);
+        }
+    }
+    // Slab caps (▄/▀) are not text. A drag that starts or ends on one keeps the
+    // columns the pointer actually crossed. Expanding to the pane edge copied
+    // the whole line, and the cap itself is not pasted.
+    if content.len() == 1 {
+        let y = content[0];
+        let x0 = start.0.min(end.0);
+        let x1 = start.0.max(end.0);
+        start = (x0, y);
+        end = (x1, y);
+    } else if let (Some(&y0), Some(&y1)) = (content.first(), content.last()) {
+        if start.1 != y0 {
+            start = (start.0, y0);
+        }
+        if end.1 != y1 {
+            end = (end.0, y1);
+        }
+        if (start.1, start.0) > (end.1, end.0) {
+            std::mem::swap(&mut start, &mut end);
+        }
+    }
     let mut lines = Vec::new();
     for y in start.1 as usize..=end.1 as usize {
         let Some(row) = screen.get(y) else { continue };
+        if row_is_bar(row, left as usize, right_excl) {
+            continue;
+        }
         let from = if y == start.1 as usize { start.0 as usize } else { left as usize };
         let to = if y == end.1 as usize { (end.0 as usize).saturating_add(1) } else { right_excl };
-        lines.push(slice_cols(row, from, to).trim_end().to_string());
+        lines.push(copied_line(&slice_cols(row, from, to)));
     }
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
@@ -17120,6 +20660,19 @@ pub(crate) fn selection_text(screen: &[String], a: (u16, u16), b: (u16, u16), bo
         lines.remove(0);
     }
     lines.join("\n")
+}
+
+fn landscape_char(ch: char) -> bool {
+    matches!(ch, '▀' | '▄' | '█' | '▌' | '▐' | '▖'..='▟' | '⠀'..='⣿')
+}
+
+fn row_is_bar(row: &str, left: usize, right_excl: usize) -> bool {
+    let slice = slice_cols(row, left, right_excl);
+    !slice.is_empty() && slice.chars().all(landscape_char)
+}
+
+fn copied_line(s: &str) -> String {
+    s.trim_end().to_string()
 }
 
 fn copy_text(text: &str) {

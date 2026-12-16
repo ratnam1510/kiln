@@ -64,7 +64,7 @@ async fn research_config(spec: &Spec) -> anyhow::Result<Vec<String>> {
     Ok(args)
 }
 
-pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
+pub async fn run(mut spec: Spec, rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
     // Full access: codex asks nothing and is not sandboxed; otherwise it asks before leaving the workspace.
     // An orchestrator reads but never writes: every command outside the trusted read-only set asks,
     // and kiln declines those for it, so the work goes to helpers.
@@ -124,6 +124,21 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
     let mut cmd = command("codex", "codex", &args, &spec);
     cmd.envs(mcp.env);
     let mut p = Proc::start(cmd)?;
+    let res = run_proc(&mut p, &mut spec, rx, &emit, sandbox, policy, base).await;
+    p.shutdown().await;
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_proc(
+    p: &mut Proc,
+    spec: &mut Spec,
+    mut rx: UnboundedReceiver<Cmd>,
+    emit: &Emitter,
+    sandbox: &str,
+    policy: &str,
+    base: Option<String>,
+) -> anyhow::Result<()> {
     p.send(&json!({"jsonrpc":"2.0","id":INIT,"method":"initialize",
         "params":{"clientInfo":{"name":"kiln","version":env!("CARGO_PKG_VERSION")}}}))
         .await?;
@@ -245,9 +260,11 @@ pub async fn run(mut spec: Spec, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) 
                     if let Some(err) = v.get("error") {
                         // A thread with no turns has nothing saved to resume; start a fresh one.
                         if v["id"].as_i64() == Some(THREAD) && thread_id.is_none() && spec.resume.is_some() {
+                            let instructions = resume_fallback_instructions(spec.instructions.as_deref(), spec.recover.as_deref());
+                            spec.recover = None;
                             p.send(&json!({"jsonrpc":"2.0","id":THREAD,"method":"thread/start",
                                 "params":{"cwd":spec.cwd,"model":model,"approvalPolicy":policy,
-                                    "sandbox":sandbox,"developerInstructions":spec.instructions,"baseInstructions":base}})).await?;
+                                    "sandbox":sandbox,"developerInstructions":instructions,"baseInstructions":base}})).await?;
                             spec.resume = None;
                             continue;
                         }
@@ -724,6 +741,20 @@ fn global_skills() -> Vec<String> {
     out
 }
 
+/// Developer instructions after `thread/resume` fails and this process starts
+/// a fresh thread. The room transcript is attached only on that failure.
+pub(crate) fn resume_fallback_instructions(existing: Option<&str>, recover: Option<&str>) -> Option<String> {
+    let mut dev = existing.unwrap_or("").to_string();
+    if let Some(ctx) = recover.filter(|c| !c.is_empty()) {
+        if !dev.is_empty() {
+            dev.push_str("\n\n");
+        }
+        dev.push_str("The previous session could not be resumed. Continue from this transcript. Earlier messages are context, subject to current user instructions.\n");
+        dev.push_str(ctx);
+    }
+    (!dev.is_empty()).then_some(dev)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,6 +766,21 @@ mod tests {
             out.push(ev);
         }
         out
+    }
+
+    #[test]
+    fn resume_fallback_carries_the_room_transcript_only_when_recover_is_set() {
+        assert_eq!(resume_fallback_instructions(Some("DEV"), None).as_deref(), Some("DEV"));
+        assert_eq!(resume_fallback_instructions(Some("DEV"), Some("")).as_deref(), Some("DEV"));
+        assert!(resume_fallback_instructions(None, None).is_none());
+        let with = resume_fallback_instructions(Some("DEV"), Some("ROOM TRANSCRIPT")).unwrap();
+        assert_eq!(
+            with,
+            "DEV\n\nThe previous session could not be resumed. Continue from this transcript. Earlier messages are context, subject to current user instructions.\nROOM TRANSCRIPT"
+        );
+        let only = resume_fallback_instructions(None, Some("ROOM TRANSCRIPT")).unwrap();
+        assert!(only.starts_with("The previous session could not be resumed."));
+        assert!(only.ends_with("ROOM TRANSCRIPT"));
     }
 
     #[test]

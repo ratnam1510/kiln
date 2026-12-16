@@ -476,6 +476,11 @@ impl Store {
             }
             tx.commit()?;
         }
+        if v < 15 {
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN pending_note TEXT", []);
+            let _ = db.execute("ALTER TABLE threads ADD COLUMN from_side TEXT", []);
+            db.execute_batch("PRAGMA user_version = 15")?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch(HARNESS_HISTORY_SQL)?;
@@ -696,6 +701,14 @@ impl Store {
         } else {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64
         };
+        // INSERT OR REPLACE drops columns it does not name. Keep the side-chat note.
+        let kept_notes: (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT pending_note, from_side FROM threads WHERE id=?1",
+                [m.id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((None, None));
         tx.execute(
             "INSERT OR REPLACE INTO threads(id,title,kind,acp_cmd,model,cwd,wt_branch,session,bili,updated,effort,spend,tokens,parent,lane,done,delegate,drive,prior,auto,orchestrate,python,native,standing,helper,folder,octopus,research)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,(SELECT id FROM folders WHERE id=?26),?27,?28)",
@@ -753,7 +766,40 @@ impl Store {
                 ins.execute(params![m.id as i64, i as i64, k, a, bb, c])?;
             }
         }
+        if kept_notes.0.is_some() || kept_notes.1.is_some() {
+            tx.execute(
+                "UPDATE threads SET pending_note=?2, from_side=?3 WHERE id=?1",
+                params![m.id as i64, kept_notes.0, kept_notes.1],
+            )?;
+        }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Side-chat reply queue and a file-fork path. Empty when the row has none.
+    pub fn notes(&self, id: u64) -> (Option<String>, Vec<String>) {
+        self.db
+            .query_row(
+                "SELECT pending_note, from_side FROM threads WHERE id=?1",
+                [id as i64],
+                |r| {
+                    let note: Option<String> = r.get(0)?;
+                    let sides = r
+                        .get::<_, Option<String>>(1)?
+                        .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
+                        .unwrap_or_default();
+                    Ok((note, sides))
+                },
+            )
+            .unwrap_or((None, Vec::new()))
+    }
+
+    pub fn save_notes(&self, id: u64, note: Option<&str>, sides: &[String]) -> anyhow::Result<()> {
+        let sides = if sides.is_empty() { None } else { Some(serde_json::to_string(sides)?) };
+        self.db.execute(
+            "UPDATE threads SET pending_note=?2, from_side=?3 WHERE id=?1",
+            params![id as i64, note, sides],
+        )?;
         Ok(())
     }
 
@@ -1275,7 +1321,25 @@ mod tests {
         assert_eq!(obj.tool_guidance, "");
         assert_eq!(store.load_harness("missing").unwrap(), None);
         let v: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 14);
+        assert_eq!(v, 15);
+    }
+
+    #[test]
+    fn notes_round_trip_and_survive_a_row_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path().join("notes.db")).unwrap();
+        let v: i64 = rusqlite::Connection::open(store.path()).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 15);
+        let meta = test_meta(7, "room", None, None);
+        store.save_at(&meta, &[], Some(0), 1).unwrap();
+        assert_eq!(store.notes(7), (None, Vec::new()));
+        store.save_notes(7, Some("handoff.md"), &["one".into(), "two".into()]).unwrap();
+        assert_eq!(store.notes(7), (Some("handoff.md".into()), vec!["one".into(), "two".into()]));
+        store.save_at(&meta, &[Block::User("hi".into())], Some(0), 2).unwrap();
+        assert_eq!(store.notes(7), (Some("handoff.md".into()), vec!["one".into(), "two".into()]));
+        store.save_notes(7, None, &[]).unwrap();
+        assert_eq!(store.notes(7), (None, Vec::new()));
+        assert_eq!(store.notes(99), (None, Vec::new()));
     }
 
     #[test]

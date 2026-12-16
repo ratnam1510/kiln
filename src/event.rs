@@ -124,6 +124,7 @@ pub enum Cmd {
 /// Everything the main loop can receive besides terminal input.
 pub enum Msg {
     Explorer(crate::explorer::Update),
+    FileTransfer(crate::file_transfer::Update),
     Attachment(anyhow::Result<crate::attachment::Input>),
     Connection(u64, String, crate::connect::Status),
     Routed(ThreadId, u64, AgentEvent),
@@ -149,7 +150,17 @@ pub enum Msg {
     /// A document loading into the Docs panel (serial of that open).
     Doc(u64, crate::doc::Load),
     Worktrees(Result<Vec<crate::git::Worktree>, String>),
+    /// A room's checkout has uncommitted changes, or not.
+    Dirty(ThreadId, bool),
     WorktreeDone { removed: Option<std::path::PathBuf>, res: Result<String, String> },
+    /// A room-close worktree remove finished. `note` is present only when something
+    /// notable happened (dirty tree kept, unmerged branch kept, or remove failed).
+    WorktreeReleased {
+        serial: u64,
+        path: std::path::PathBuf,
+        note: Option<String>,
+        cancelled: bool,
+    },
     GitGraph {
         repo: std::path::PathBuf,
         all_branches: bool,
@@ -186,4 +197,7 @@ pub enum Msg {
     /// In-app upgrade progress stage update.
     UpdateStage(crate::update::Stage),
     Weather { query: Option<String>, result: Result<crate::weather::LiveWeather, String> },
+    FileContents(Result<String, String>),
+    SideFile(u64, Result<crate::explorer::Preview, String>),
+    SideFilePdfPage { serial: u64, page: usize, result: Result<crate::explorer::Picture, String> },
 }

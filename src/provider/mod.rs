@@ -229,6 +229,8 @@ pub struct Spec {
     pub native: bool,
     pub research: bool,
     pub discover: bool,
+    /// Transcript to attach only if `resume` fails and the provider starts over.
+    pub recover: Option<String>,
 }
 
 /// Start a provider task. Returns the command sender for it.
@@ -296,7 +298,15 @@ pub(crate) fn command(client: &str, program: &str, args: &[String], spec: &Spec)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    c.process_group(0);
     c
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
 pub fn which(bin: &str) -> bool {
@@ -311,11 +321,14 @@ pub(crate) struct Proc {
     pub stdin: ChildStdin,
     pub lines: UnboundedReceiver<Value>,
     pub stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pgid: Option<i32>,
+    exited: bool,
 }
 
 impl Proc {
     pub fn start(mut cmd: Command) -> anyhow::Result<Proc> {
         let mut child = cmd.spawn()?;
+        let pgid = child.id().and_then(|id| i32::try_from(id).ok()).filter(|&id| id > 0);
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -342,7 +355,7 @@ impl Proc {
                 }
             }
         });
-        Ok(Proc { child, stdin, lines, stderr_tail })
+        Ok(Proc { child, stdin, lines, stderr_tail, pgid, exited: false })
     }
 
     pub async fn send(&mut self, v: &Value) -> anyhow::Result<()> {
@@ -354,9 +367,27 @@ impl Proc {
         Ok(())
     }
 
+    /// Kill the child process group and wait for the direct child to exit and be reaped.
+    pub async fn shutdown(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            unsafe { libc_kill(-pgid, 9) };
+        }
+        if !self.exited {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+            self.exited = true;
+        }
+    }
+
     /// Why the process went away, for the error line.
     pub async fn exit_reason(&mut self) -> String {
         let status = self.child.wait().await.map(|s| s.to_string()).unwrap_or_default();
+        self.exited = true;
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            unsafe { libc_kill(-pgid, 9) };
+        }
         let tail = self.stderr_tail.lock().unwrap();
         let last: Vec<&String> = tail.iter().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
         let msg: Vec<&str> = last.iter().rev().map(|s| s.as_str()).collect();
@@ -364,6 +395,15 @@ impl Proc {
             format!("exited ({status})")
         } else {
             format!("exited ({status}): {}", msg.join(" | "))
+        }
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            unsafe { libc_kill(-pgid, 9) };
         }
     }
 }
@@ -1022,6 +1062,57 @@ mod tests {
         ];
         assert_eq!(codex_mcp_config(None, &direct), CodexMcpConfig::default());
         assert_eq!(acp_mcp_servers(None, &direct, AcpMcpCaps { http: true, sse: true }), (json!([]), Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn proc_shutdown_kills_process_group_and_waits_for_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "sleep 30 &\necho $! > {}\nprintf '{{\"ready\":true}}\\n'\nwait",
+            pid_file.display()
+        );
+        let spec = Spec {
+            kind: Kind::Claude,
+            cwd: dir.path().to_path_buf(),
+            model: None,
+            bili: false,
+            resume: None,
+            effort: None,
+            fork: false,
+            instructions: None,
+            harness: None,
+            link: Vec::new(),
+            full: false,
+            orchestrate: false,
+            python: false,
+            native: true,
+            research: false,
+            discover: false,
+            recover: None,
+        };
+        let cmd = command("sh", "sh", &["-c".into(), script], &spec);
+        let mut p = Proc::start(cmd).unwrap();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(3), p.lines.recv())
+            .await
+            .unwrap()
+            .expect("ready line");
+        assert_eq!(line["ready"], true);
+
+        let child_pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        p.shutdown().await;
+        assert!(p.exited);
+        assert!(p.child.try_wait().unwrap().is_some());
+        #[cfg(unix)]
+        {
+            for _ in 0..20 {
+                if unsafe { libc_kill(child_pid, 0) } != 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            assert_ne!(unsafe { libc_kill(child_pid, 0) }, 0, "grandchild process survived shutdown");
+        }
     }
 }
 

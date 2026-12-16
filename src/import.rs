@@ -1147,13 +1147,30 @@ pub fn markdown(title: &str, kind: &str, blocks: &[Block]) -> String {
         match b {
             Block::User(x) => s.push_str(&format!("## You\n\n{x}\n\n")),
             Block::Assistant(x) => s.push_str(&format!("## {kind}\n\n{x}\n\n")),
-            Block::Tool { title, detail, state, .. } => s.push_str(&format!("- `{title}` {detail} ({state:?})\n")),
+            Block::Tool { title, detail, state, output, .. } => {
+                s.push_str(&format!("- `{title}` {detail} ({state:?})\n"));
+                let out = clip_export(output, 2_000);
+                if !out.trim().is_empty() {
+                    s.push_str(&format!("\n```\n{out}\n```\n\n"));
+                }
+            }
             Block::Error(x) => s.push_str(&format!("> error: {x}\n\n")),
             Block::Image(p) => s.push_str(&format!("![image]({p})\n\n")),
             _ => {}
         }
     }
     s
+}
+
+fn clip_export(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\u{2026}", &s[..cut])
 }
 
 /// A room as JSON: `{title, agent, session, cwd, messages:[{role,text}|{tool,detail,state}]}`.
@@ -1163,8 +1180,13 @@ pub fn json(title: &str, kind: &str, session: Option<&str>, cwd: &Path, blocks: 
         .filter_map(|b| match b {
             Block::User(x) => Some(serde_json::json!({"role":"user","text":x})),
             Block::Assistant(x) => Some(serde_json::json!({"role":"assistant","text":x})),
-            Block::Tool { title, detail, state, .. } => {
-                Some(serde_json::json!({"tool":title,"detail":detail,"state":format!("{state:?}")}))
+            Block::Tool { title, detail, state, output, .. } => {
+                let mut v = serde_json::json!({"tool":title,"detail":detail,"state":format!("{state:?}")});
+                let out = clip_export(output, 2_000);
+                if !out.trim().is_empty() {
+                    v["output"] = serde_json::Value::String(out);
+                }
+                Some(v)
             }
             Block::Image(p) => Some(serde_json::json!({"role":"user","image":p})),
             _ => None,
@@ -1199,6 +1221,51 @@ mod tests {
         assert!(matches!(&out[0], Block::User(s) if s == "fix the auth bug"));
         assert!(matches!(&out[2], Block::Tool { title, detail, .. } if title == "Read" && detail == "a.rs"));
         assert!(matches!(&out[3], Block::Assistant(s) if s == "Fixed."));
+    }
+
+    #[test]
+    fn export_includes_tool_output_and_clips_it() {
+        let long = "x".repeat(2_050);
+        let blocks = vec![
+            Block::User("go".into()),
+            Block::Tool {
+                id: "1".into(),
+                title: "bash".into(),
+                detail: "echo hi".into(),
+                state: ToolState::Ok,
+                output: "hello from the tool".into(),
+            },
+            Block::Tool {
+                id: "2".into(),
+                title: "read".into(),
+                detail: "big".into(),
+                state: ToolState::Ok,
+                output: long.clone(),
+            },
+            Block::Tool {
+                id: "3".into(),
+                title: "read".into(),
+                detail: "empty".into(),
+                state: ToolState::Ok,
+                output: "  ".into(),
+            },
+        ];
+        let md = markdown("Room", "claude", &blocks);
+        assert!(md.contains("hello from the tool"), "{md}");
+        assert!(md.contains("```"));
+        assert!(md.contains('\u{2026}'));
+        assert!(!md.contains(&long));
+        assert!(md.contains(&"x".repeat(2_000)));
+        assert_eq!(md.matches("```").count(), 4, "blank tool output adds no fence: {md}");
+
+        let js = json("Room", "claude", None, std::path::Path::new("/tmp"), &blocks);
+        let v: Value = serde_json::from_str(&js).unwrap();
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs[1]["output"], "hello from the tool");
+        let clipped = msgs[2]["output"].as_str().unwrap();
+        assert!(clipped.ends_with('\u{2026}'), "{clipped}");
+        assert_eq!(clipped.chars().filter(|c| *c == 'x').count(), 2_000);
+        assert!(msgs[3].get("output").is_none(), "{msgs:?}");
     }
 
     #[cfg(unix)]

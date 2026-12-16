@@ -182,17 +182,17 @@ pub fn branch(dir: &Path) -> Option<String> {
     }
 }
 
-/// New worktree on branch `kiln/<slug>` under the data dir.
-pub fn add_worktree(repo: &Path, slug: &str) -> Result<(PathBuf, String), String> {
+/// New worktree on branch `kiln/<slug>` under `base`.
+pub fn add_worktree(repo: &Path, slug: &str, base: &Path) -> Result<(PathBuf, String), String> {
     let name = repo.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
-    let base = crate::store::data_dir().join("worktrees");
-    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
     let mut n = 0;
     loop {
         let suffix = if n == 0 { String::new() } else { format!("-{n}") };
         let branch = format!("kiln/{slug}{suffix}");
         let path = base.join(format!("{name}-{slug}{suffix}"));
-        let exists = run(repo, "git", &["rev-parse", "--verify", "--quiet", &branch]).is_ok();
+        let ref_name = format!("refs/heads/{branch}");
+        let exists = run(repo, "git", &["rev-parse", "--verify", "--quiet", &ref_name]).is_ok();
         if !path.exists() && !exists {
             let p = path.to_string_lossy().to_string();
             run(repo, "git", &["worktree", "add", "-b", &branch, &p, "HEAD"])?;
@@ -788,6 +788,127 @@ pub fn merge_worktree(repo: &Path, branch: &str) -> Result<String, String> {
             Err(format!("merge {branch} into {main_branch} failed: {err}"))
         }
     }
+}
+
+/// True when `dir` has uncommitted changes. One status call, for the pane header.
+pub fn is_dirty(dir: &Path) -> bool {
+    run(dir, "git", &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty())
+}
+
+/// Main checkout that owns `dir` (the first line of `git worktree list`).
+/// A linked worktree's own root is not this path.
+pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
+    let out = run(dir, "git", &["worktree", "list", "--porcelain"]).ok()?;
+    let line = out.lines().find(|l| l.starts_with("worktree "))?;
+    let p = PathBuf::from(line["worktree ".len()..].trim());
+    p.exists().then_some(p)
+}
+
+fn origin_path(worktree: &Path) -> Option<PathBuf> {
+    let name = worktree.file_name()?;
+    let base = worktree.parent()?;
+    Some(base.join(format!("{}.origin", name.to_string_lossy())))
+}
+
+/// Remember which repo a kiln worktree came from, so restore can add it back
+/// after the directory is gone.
+pub fn remember_origin(worktree: &Path, repo: &Path) -> Result<(), String> {
+    let path = origin_path(worktree).ok_or_else(|| "worktree has no name".to_string())?;
+    std::fs::write(&path, format!("{}\n", repo.display())).map_err(|e| e.to_string())
+}
+
+pub fn read_origin(worktree: &Path) -> Option<PathBuf> {
+    let path = origin_path(worktree)?;
+    let s = std::fs::read_to_string(path).ok()?;
+    let p = PathBuf::from(s.trim());
+    (!p.as_os_str().is_empty()).then_some(p)
+}
+
+pub fn forget_origin(worktree: &Path) {
+    if let Some(path) = origin_path(worktree) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Put `path` back on `branch`. A branch deleted because it was merged is
+/// created again from HEAD.
+pub fn attach_worktree(repo: &Path, path: &Path, branch: &str) -> Result<String, String> {
+    if branch.is_empty() {
+        return Err("no branch to restore".into());
+    }
+    if path.exists() {
+        return Ok(format!("worktree already at {}", path.display()));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let _ = run(repo, "git", &["worktree", "prune"]);
+    let p = path.to_string_lossy().to_string();
+    let ref_name = format!("refs/heads/{branch}");
+    if run(repo, "git", &["rev-parse", "--verify", "--quiet", &ref_name]).is_ok() {
+        run(repo, "git", &["worktree", "add", &p, branch])?;
+        Ok(format!("checkout back on {branch}"))
+    } else {
+        run(repo, "git", &["worktree", "add", "-b", branch, &p, "HEAD"])?;
+        Ok(format!("{branch} was already merged; branched again from HEAD"))
+    }
+}
+
+/// Dirty trees, a locked worktree, and the main checkout are not retried and
+/// never forced. Anything else (a process still inside the directory) is.
+fn worktree_remove_is_permanent(err: &str) -> bool {
+    let e = err.to_lowercase();
+    e.contains("modified")
+        || e.contains("untracked")
+        || e.contains("cannot remove the main")
+        || e.contains("is locked")
+}
+
+/// `remove_worktree` with a few pauses when the directory is busy.
+/// `force` stays false for a room close: uncommitted work is not deleted.
+#[cfg(test)]
+pub fn remove_worktree_retrying(
+    repo: &Path,
+    path: &Path,
+    branch: Option<&str>,
+    force: bool,
+    delete_branch: bool,
+) -> Result<String, String> {
+    remove_worktree_retrying_until(repo, path, branch, force, delete_branch, || false)
+}
+
+/// Like `remove_worktree_retrying`, but stops before starting or between retries
+/// when `should_cancel` returns true.
+pub fn remove_worktree_retrying_until(
+    repo: &Path,
+    path: &Path,
+    branch: Option<&str>,
+    force: bool,
+    delete_branch: bool,
+    should_cancel: impl Fn() -> bool,
+) -> Result<String, String> {
+    let mut last = String::new();
+    for attempt in 0..4 {
+        if should_cancel() {
+            return Err("cancelled".into());
+        }
+        match remove_worktree(repo, path, branch, force, delete_branch) {
+            Ok(note) => return Ok(note),
+            Err(e) if force || worktree_remove_is_permanent(&e) => return Err(e),
+            Err(e) => {
+                last = e;
+                if attempt + 1 < 4 {
+                    for _ in 0..8 {
+                        if should_cancel() {
+                            return Err("cancelled".into());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 /// Remove a worktree (`git worktree remove [--force] <path>`), prune stale
@@ -1863,6 +1984,53 @@ mod tests {
         assert!(msg2.contains("kept unmerged branch kiln/ahead2"), "{msg2}");
         assert!(!wt2.exists());
         assert!(run(&repo, "git", &["rev-parse", "--verify", "--quiet", "refs/heads/kiln/ahead2"]).is_ok());
+    }
+
+    #[test]
+    fn attach_worktree_puts_back_a_kept_branch_and_a_merged_one() {
+        let (dir, repo) = init_wt_repo();
+        let wt = dir.path().join("wt-back");
+        run(&repo, "git", &["worktree", "add", "-b", "kiln/back", wt.to_str().unwrap(), "HEAD"]).unwrap();
+        let main = main_checkout(&wt).expect("main checkout");
+        assert_eq!(canon(&main), canon(&repo));
+        remember_origin(&wt, &main).unwrap();
+
+        std::fs::write(wt.join("dirty.txt"), "wip\n").unwrap();
+        let err = remove_worktree_retrying(&repo, &wt, Some("kiln/back"), false, true).unwrap_err();
+        assert!(wt.exists(), "{err}");
+        assert!(worktree_remove_is_permanent(&err), "{err}");
+
+        std::fs::remove_file(wt.join("dirty.txt")).unwrap();
+        remove_worktree(&repo, &wt, Some("kiln/back"), false, false).unwrap();
+        assert!(!wt.exists());
+        let origin = read_origin(&wt).expect("origin");
+        assert_eq!(canon(&origin), canon(&repo));
+        let note = attach_worktree(&origin, &wt, "kiln/back").unwrap();
+        assert!(note.contains("kiln/back"), "{note}");
+        assert_eq!(std::fs::read_to_string(wt.join("README.md")).unwrap(), "hello\n");
+        assert_eq!(branch(&wt).as_deref(), Some("kiln/back"));
+        forget_origin(&wt);
+        assert!(read_origin(&wt).is_none());
+
+        remove_worktree(&repo, &wt, Some("kiln/back"), false, true).unwrap();
+        assert!(run(&repo, "git", &["rev-parse", "--verify", "--quiet", "refs/heads/kiln/back"]).is_err());
+        let note = attach_worktree(&repo, &wt, "kiln/back").unwrap();
+        assert!(note.contains("already merged"), "{note}");
+        assert_eq!(branch(&wt).as_deref(), Some("kiln/back"));
+        assert!(wt.join("README.md").exists());
+
+        // If the directory vanished without pruning stale `.git/worktrees` metadata,
+        // `attach_worktree` prunes first and still restores the checkout cleanly.
+        std::fs::remove_dir_all(&wt).unwrap();
+        let note = attach_worktree(&repo, &wt, "kiln/back").unwrap();
+        assert!(note.contains("kiln/back"), "{note}");
+        assert!(wt.exists());
+        assert_eq!(branch(&wt).as_deref(), Some("kiln/back"));
+
+        // Cancelled retrying remove stops immediately without deleting the worktree.
+        let err = remove_worktree_retrying_until(&repo, &wt, Some("kiln/back"), false, true, || true).unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(wt.exists());
     }
 
     #[test]
