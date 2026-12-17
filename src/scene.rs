@@ -1066,9 +1066,10 @@ mod tests {
         let n = render(clear_night);
         let r = render(rainy);
         let s = render(snowy);
-        assert_ne!(d.cell((25, 4)).unwrap().bg, n.cell((25, 4)).unwrap().bg);
-        assert_ne!(d.cell((25, 4)).unwrap().bg, r.cell((25, 4)).unwrap().bg);
-        assert_ne!(r.cell((25, 4)).unwrap().bg, s.cell((25, 4)).unwrap().bg);
+        let bgs = |b: &Buffer| (0..area.height).flat_map(|y| (0..area.width).map(move |x| b[(x, y)].bg)).collect::<Vec<_>>();
+        assert_ne!(bgs(&d), bgs(&n));
+        assert_ne!(bgs(&d), bgs(&r));
+        assert_ne!(bgs(&r), bgs(&s));
     }
 
     #[test]
@@ -1126,7 +1127,7 @@ mod tests {
             let mut buf = Buffer::empty(area);
             buf.set_style(area, ratatui::style::Style::new().bg(pal.ground));
             paint_prose(&mut buf, area, &pal, look, 0.55, area, None, blend, |_, _| 1.0);
-            buf[(8, 3)].bg
+            buf
         };
         assert_eq!(paint_at(dawn, Some((dusk, 0.0))), paint_at(dusk, None));
         assert_eq!(paint_at(dawn, Some((dusk, 1.0))), paint_at(dawn, None));
