@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6
+
+- HTML files (`.html`, `.htm`, `.xhtml`) now render as the actual webpage inside the terminal via Apple WebKit (`WKWebView`, compiled once to `data_dir/bin/kiln-webshot-v1`) on macOS or headless Chromium elsewhere, complete with CSS, SVG, webfonts, and JavaScript. Open them in the Files tab or right-hand side panel with `−`/`+`/`0` zoom, smooth scroll/pan, `Copy`, and `r` / `Raw text` to switch to editable syntax-highlighted source. Falls back to Markdown preview when no web engine is available.
+- Added single-pass terminal syntax highlighting for HTML/XML/SVG and CSS/SCSS across raw previews, Files, chat code blocks, Changes, and Git Graph diffs.
+- Inline and block HTML inside chat and Markdown (`<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<kbd>`, `<mark>`, `<br>`, `<a href>`, `<div>`, tables, etc.) now renders directly in the terminal instead of being dropped. Fallback HTML document conversion preserves `<title>` and `<nav>`, strips comments/`<script>`/`<style>`/`<svg>`/`<template>`, and shows a notice for JS-only shells.
+- Added `/swarm` to run multiple agents in parallel on a task with a synthesis barrier: `/swarm <task>`, `/swarm claude,codex <task>`, `/swarm x3 <task>`, `/swarm --shared <task>`, `/swarm status`, and `/swarm stop`. Workers run in isolated `kiln/t{id}` worktrees by default, and the main room waits until every worker finishes before reconciling all replies in one turn.
+
 ## 0.1.5
 
 - `/new`, side chats, `/fork`, and delegated helpers each start in their own `kiln/t{id}` worktree (including rooms opened from the `/new` model picker). `/new shared` and `/side shared` (or `here`) keep the open checkout. Pane headers show `⑂ branch · dirty` and refresh every few seconds even when idle.

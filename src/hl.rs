@@ -14,6 +14,8 @@ enum Fam {
     C,      // rust, c, go, js, ts, java, swift, kotlin, …
     Script, // python, ruby, shell, yaml, toml
     Lisp,
+    Markup, // html, xml, svg
+    Css,    // css, scss
     Plain,
 }
 
@@ -32,7 +34,9 @@ fn family(lang: &str) -> (Fam, &'static [&'static str]) {
         "json" | "jsonc" => (Fam::C, JSON),
         "sql" => (Fam::Script, SQL),
         "lisp" | "clj" | "clojure" | "scheme" | "el" => (Fam::Lisp, &[]),
-        "html" | "xml" | "svg" | "css" | "scss" | "md" | "markdown" | "diff" | "text" | "txt" | "" => (Fam::Plain, &[]),
+        "html" | "htm" | "xhtml" | "xml" | "svg" => (Fam::Markup, &[]),
+        "css" | "scss" => (Fam::Css, &[]),
+        "md" | "markdown" | "diff" | "text" | "txt" | "" => (Fam::Plain, &[]),
         _ => (Fam::C, CLIKE),
     }
 }
@@ -99,6 +103,12 @@ pub fn line(src: &str, lang: &str, syn: &Syn, base: Style) -> Vec<Span<'static>>
     if fam == Fam::Plain {
         return vec![Span::styled(src.to_string(), base)];
     }
+    if fam == Fam::Markup {
+        return highlight_markup(src, syn, base);
+    }
+    if fam == Fam::Css {
+        return highlight_css(src, syn, base);
+    }
     let mut out: Vec<Span<'static>> = Vec::new();
     let push = |out: &mut Vec<Span<'static>>, s: &str, c: Option<Color>| {
         if s.is_empty() {
@@ -126,7 +136,7 @@ pub fn line(src: &str, lang: &str, syn: &Syn, base: Style) -> Vec<Span<'static>>
             Fam::C => b[i] == b'/' && i + 1 < n && (b[i + 1] == b'/' || b[i + 1] == b'*'),
             Fam::Script => b[i] == b'#' || (lang == "sql" && b[i] == b'-' && i + 1 < n && b[i + 1] == b'-'),
             Fam::Lisp => b[i] == b';',
-            Fam::Plain => false,
+            Fam::Markup | Fam::Css | Fam::Plain => false,
         }
     };
     while i < n {
@@ -205,6 +215,205 @@ pub fn line(src: &str, lang: &str, syn: &Syn, base: Style) -> Vec<Span<'static>>
     out
 }
 
+fn push_span(out: &mut Vec<Span<'static>>, s: &str, c: Option<Color>, base: Style) {
+    if s.is_empty() {
+        return;
+    }
+    let st = match c {
+        Some(c) => base.fg(c),
+        None => base,
+    };
+    if let Some(last) = out.last_mut() && last.style == st {
+        last.content.to_mut().push_str(s);
+        return;
+    }
+    out.push(Span::styled(s.to_string(), st));
+}
+
+fn highlight_markup(src: &str, syn: &Syn, base: Style) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    let mut in_tag = false;
+    let mut want_tag_name = false;
+    while i < n {
+        if src[i..].starts_with("<!--") {
+            let end = src[i + 4..].find("-->").map(|k| i + 4 + k + 3).unwrap_or(n);
+            push_span(&mut out, &src[i..end], Some(syn.comment), base);
+            i = end;
+            continue;
+        }
+        if src[i..].starts_with("<!") || src[i..].starts_with("<?") {
+            let end = src[i..].find('>').map(|k| i + k + 1).unwrap_or(n);
+            push_span(&mut out, &src[i..end], Some(syn.comment), base);
+            i = end;
+            continue;
+        }
+        let c = b[i];
+        if !in_tag {
+            if c == b'<' {
+                let start = i;
+                i += 1;
+                if i < n && b[i] == b'/' {
+                    i += 1;
+                }
+                push_span(&mut out, &src[start..i], Some(syn.punct), base);
+                in_tag = true;
+                want_tag_name = true;
+                continue;
+            }
+            if c == b'&'
+                && let Some(semi) = src[i..].find(';').filter(|&k| k <= 12)
+            {
+                push_span(&mut out, &src[i..i + semi + 1], Some(syn.num), base);
+                i += semi + 1;
+                continue;
+            }
+            let len = utf8_len(c);
+            push_span(&mut out, &src[i..(i + len).min(n)], None, base);
+            i += len;
+        } else {
+            if c == b'>' {
+                push_span(&mut out, ">", Some(syn.punct), base);
+                i += 1;
+                in_tag = false;
+                want_tag_name = false;
+                continue;
+            }
+            if c == b'/' && i + 1 < n && b[i + 1] == b'>' {
+                push_span(&mut out, "/>", Some(syn.punct), base);
+                i += 2;
+                in_tag = false;
+                want_tag_name = false;
+                continue;
+            }
+            if c == b'"' || c == b'\'' {
+                let start = i;
+                i += 1;
+                while i < n && b[i] != c {
+                    i += 1;
+                }
+                i = (i + 1).min(n);
+                push_span(&mut out, &src[start..i], Some(syn.string), base);
+                continue;
+            }
+            if c.is_ascii_whitespace() {
+                let start = i;
+                while i < n && b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                push_span(&mut out, &src[start..i], None, base);
+                continue;
+            }
+            if c == b'=' || c == b'/' {
+                push_span(&mut out, &src[i..i + 1], Some(syn.punct), base);
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'>' | b'/' | b'"' | b'\'') {
+                i += utf8_len(b[i]);
+            }
+            if i == start {
+                let len = utf8_len(c);
+                push_span(&mut out, &src[i..(i + len).min(n)], None, base);
+                i += len;
+                continue;
+            }
+            let color = if want_tag_name { syn.kw } else { syn.func };
+            want_tag_name = false;
+            push_span(&mut out, &src[start..i], Some(color), base);
+        }
+    }
+    out
+}
+
+fn highlight_css(src: &str, syn: &Syn, base: Style) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        if src[i..].starts_with("/*") {
+            let end = src[i + 2..].find("*/").map(|k| i + 2 + k + 2).unwrap_or(n);
+            push_span(&mut out, &src[i..end], Some(syn.comment), base);
+            i = end;
+            continue;
+        }
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            let start = i;
+            i += 1;
+            while i < n && b[i] != c {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(n);
+            push_span(&mut out, &src[start..i], Some(syn.string), base);
+            continue;
+        }
+        if c == b'#' && i + 1 < n && b[i + 1].is_ascii_hexdigit() {
+            let start = i;
+            i += 1;
+            while i < n && b[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            push_span(&mut out, &src[start..i], Some(syn.num), base);
+            continue;
+        }
+        if c.is_ascii_digit() && (i == 0 || !is_ident(b[i - 1])) {
+            let start = i;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'.' || b[i] == b'%') {
+                i += 1;
+            }
+            push_span(&mut out, &src[start..i], Some(syn.num), base);
+            continue;
+        }
+        if c == b'@' {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'-') {
+                i += 1;
+            }
+            push_span(&mut out, &src[start..i], Some(syn.kw), base);
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'-' || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'-' || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            let mut j = i;
+            while j < n && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let color = if word.starts_with("--") {
+                Some(syn.typ)
+            } else if j < n && b[j] == b':' {
+                Some(syn.func)
+            } else {
+                None
+            };
+            push_span(&mut out, word, color, base);
+            continue;
+        }
+        if c.is_ascii_punctuation() {
+            push_span(&mut out, &src[i..i + 1], Some(syn.punct), base);
+            i += 1;
+            continue;
+        }
+        let len = utf8_len(c);
+        push_span(&mut out, &src[i..(i + len).min(n)], None, base);
+        i += len;
+    }
+    out
+}
+
 fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c == b'@'
 }
@@ -257,5 +466,31 @@ mod tests {
         let spans = line("x = \"héllo\" # ünï", "python", &p.syn, Style::new());
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "x = \"héllo\" # ünï");
+    }
+
+    #[test]
+    fn html_and_css_tokens_highlight_and_round_trip() {
+        let p = Pal::night();
+        let html = r#"<a href="https://kiln.dev" class="btn">hi &amp; bye</a> <!-- c -->"#;
+        let spans = line(html, "html", &p.syn, Style::new());
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, html);
+        let find = |w: &str| spans.iter().find(|s| s.content.as_ref() == w).map(|s| s.style.fg).flatten();
+        assert_eq!(find("a"), Some(p.syn.kw));
+        assert_eq!(find("href"), Some(p.syn.func));
+        assert_eq!(find("\"https://kiln.dev\""), Some(p.syn.string));
+        assert_eq!(find("&amp;"), Some(p.syn.num));
+        assert_eq!(find("<!-- c -->"), Some(p.syn.comment));
+
+        let css = "color: #FF7A2E; font-size: 14px; @media /* x */";
+        let cspans = line(css, "css", &p.syn, Style::new());
+        let cjoined: String = cspans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(cjoined, css);
+        let cfind = |w: &str| cspans.iter().find(|s| s.content.as_ref() == w).map(|s| s.style.fg).flatten();
+        assert_eq!(cfind("color"), Some(p.syn.func));
+        assert_eq!(cfind("#FF7A2E"), Some(p.syn.num));
+        assert_eq!(cfind("14px"), Some(p.syn.num));
+        assert_eq!(cfind("@media"), Some(p.syn.kw));
+        assert_eq!(cfind("/* x */"), Some(p.syn.comment));
     }
 }

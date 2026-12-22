@@ -48,6 +48,7 @@ pub enum Preview {
     Pdf { index: usize, pages: usize, picture: Picture },
     PdfDoc(PdfBook),
     PdfNeedsEngine { installing: bool },
+    Web { picture: Picture, raw: Text, width: u32, height: u32, engine: &'static str },
     Doc(Box<DocPreview>),
 }
 
@@ -479,13 +480,30 @@ pub fn read_file_preview(path: &Path, page: usize, under: [u8; 3]) -> Result<Pre
             Err(e) => Err(e),
         },
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => load_picture(path, under).map(Preview::Image),
-        "docx" | "pptx" | "xlsx" | "xlsm" | "xls" | "ods" | "epub" | "html" | "htm" | "xhtml" => {
+        "html" | "htm" | "xhtml" => {
+            if let Ok(rendered) = crate::webshot::render_file(path, under) {
+                let raw = read_text(path).unwrap_or(Text { contents: String::new(), truncated: false });
+                return Ok(Preview::Web {
+                    picture: Picture::new(rendered.pic),
+                    raw,
+                    width: rendered.width,
+                    height: rendered.height,
+                    engine: rendered.engine,
+                });
+            }
             let doc = crate::docfmt::open(path)?;
             let kind = crate::doc::kind_of(path).unwrap_or(crate::doc::Kind::Office);
             let index = page.min(doc.pages.len().saturating_sub(1));
             let figs = load_doc_figs(&doc, index, under);
-            let raw = matches!(ext.as_str(), "html" | "htm" | "xhtml").then(|| read_text(path).ok()).flatten();
+            let raw = read_text(path).ok();
             Ok(Preview::Doc(Box::new(DocPreview { kind, index, doc, under, figs, raw, layout: None })))
+        }
+        "docx" | "pptx" | "xlsx" | "xlsm" | "xls" | "ods" | "epub" => {
+            let doc = crate::docfmt::open(path)?;
+            let kind = crate::doc::kind_of(path).unwrap_or(crate::doc::Kind::Office);
+            let index = page.min(doc.pages.len().saturating_sub(1));
+            let figs = load_doc_figs(&doc, index, under);
+            Ok(Preview::Doc(Box::new(DocPreview { kind, index, doc, under, figs, raw: None, layout: None })))
         }
         e if crate::video::is_video_ext(e) => crate::video::Play::open(path).map(Preview::Video),
         _ => read_text(path).map(Preview::Text).map_err(|e| e.to_string()),
@@ -704,11 +722,17 @@ mod tests {
 
         let html_path = root.path().join("page.html");
         fs::write(&html_path, "<html><body><h1>Hello</h1><p>World</p></body></html>").unwrap();
-        let Preview::Doc(html_doc) = read_preview(root.path(), &html_path, 0, [0; 3]).unwrap() else {
-            panic!("expected Preview::Doc for html");
-        };
-        assert!(html_doc.doc.pages[0].contains("Hello"));
-        assert!(html_doc.raw.as_ref().is_some_and(|r| r.contents.contains("<h1>Hello</h1>")));
+        match read_preview(root.path(), &html_path, 0, [0; 3]).unwrap() {
+            Preview::Web { raw, width, height, .. } => {
+                assert!(width >= 400 && height >= 200, "{width}x{height}");
+                assert!(raw.contents.contains("<h1>Hello</h1>"));
+            }
+            Preview::Doc(html_doc) => {
+                assert!(html_doc.doc.pages[0].contains("Hello"));
+                assert!(html_doc.raw.as_ref().is_some_and(|r| r.contents.contains("<h1>Hello</h1>")));
+            }
+            _ => panic!("expected Preview::Web or Preview::Doc for html"),
+        }
 
         let img_path = root.path().join("tall.png");
         let img = image::RgbaImage::from_pixel(100, 400, image::Rgba([10, 20, 30, 255]));

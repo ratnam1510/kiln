@@ -74,6 +74,8 @@ The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, ful
 
 Newest first. The full notes are in [CHANGELOG.md](CHANGELOG.md), and each install is on the [releases](https://github.com/ratnam1510/kiln/releases) page.
 
+**[0.1.6](https://github.com/ratnam1510/kiln/releases/tag/v0.1.6)** · Real webpage previews for HTML files inside the terminal (WebKit/Chromium with zoom, scroll, and raw toggle), HTML/CSS syntax highlighting, inline/block HTML rendering in chat, and `/swarm` for parallel multi-agent runs with unified synthesis.
+
 **[0.1.5](https://github.com/ratnam1510/kiln/releases/tag/v0.1.5)** · Dedicated worktrees by default with process-aware teardown and restore, dead-session transcript recovery, independent side-chat management, slab-safe selection copy, unified model/new-chat picker, and right-panel file previews (video, CSV editor, zoomed PDFs, Office/HTML docs, context menu, and file copy/paste).
 
 **[0.1.4](https://github.com/ratnam1510/kiln/releases/tag/v0.1.4)** · Steer into a turn that is already running, for every agent. A command that fails and then passes is kept, and the next turn is told. Workspace tabs, Git Graph, a landscape for each room, and research rooms.

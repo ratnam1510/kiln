@@ -123,7 +123,18 @@ pub fn open(path: &Path) -> Result<Pages, String> {
             let html = std::fs::read(path).map_err(|e| format!("can't read {} ({e})", path.display()))?;
             let html = String::from_utf8_lossy(&html);
             let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-            Ok(Pages { title: html_title(&html), pages: vec![html_md(&html)], source: Source::Dir(dir) })
+            let title = html_title(&html);
+            let mut body = html_md(&html);
+            if body.is_empty() {
+                body = "*(No static text in this HTML file — press Raw / `r` to view source.)*".into();
+            } else if let Some(t) = &title {
+                let first_line = body.lines().next().unwrap_or("").trim();
+                let t_low = t.to_ascii_lowercase();
+                if !(first_line.starts_with('#') && first_line.to_ascii_lowercase().contains(&t_low)) {
+                    body = format!("# {t}\n\n{body}");
+                }
+            }
+            Ok(Pages { title, pages: vec![body], source: Source::Dir(dir) })
         }
         "docx" => docx(path),
         "pptx" => pptx(path),
@@ -144,9 +155,108 @@ fn entry(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
     Some(s)
 }
 
-fn html_md(html: &str) -> String {
-    let conv = htmd::HtmlToMarkdown::builder().skip_tags(vec!["script", "style", "head", "nav", "svg"]).build();
-    conv.convert(html).unwrap_or_default().trim().to_string()
+fn strip_tag_block(html: &str, tag: &str) -> String {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}");
+    let mut out = String::with_capacity(html.len());
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(&open_pat) {
+        let start = pos + rel;
+        let after = start + open_pat.len();
+        let next_ch = html.as_bytes().get(after).copied();
+        let boundary = matches!(next_ch, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
+        if !boundary {
+            out.push_str(&html[pos..after]);
+            pos = after;
+            continue;
+        }
+        out.push_str(&html[pos..start]);
+        let Some(open_end_rel) = lower[after..].find('>') else {
+            pos = html.len();
+            break;
+        };
+        let open_end = after + open_end_rel;
+        if html[start..open_end].trim_end().ends_with('/') {
+            pos = open_end + 1;
+            continue;
+        }
+        if let Some(close_rel) = lower[open_end + 1..].find(&close_pat) {
+            let close_start = open_end + 1 + close_rel;
+            let close_end = lower[close_start..].find('>').map(|r| close_start + r + 1).unwrap_or(html.len());
+            pos = close_end;
+        } else {
+            pos = html.len();
+            break;
+        }
+    }
+    if pos < html.len() {
+        out.push_str(&html[pos..]);
+    }
+    out
+}
+
+fn strip_html_comments(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find("<!--") {
+        let start = pos + rel;
+        out.push_str(&html[pos..start]);
+        if let Some(end_rel) = html[start + 4..].find("-->") {
+            pos = start + 4 + end_rel + 3;
+        } else {
+            return out;
+        }
+    }
+    out.push_str(&html[pos..]);
+    out
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi) = s[i..].find(';').filter(|&k| k <= 12)
+        {
+            let ent = &s[i + 1..i + semi];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "hellip" => Some('…'),
+                e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32),
+                e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += semi + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn html_md(html: &str) -> String {
+    let mut clean = strip_html_comments(html);
+    for tag in ["script", "style", "head", "noscript", "template", "svg"] {
+        clean = strip_tag_block(&clean, tag);
+    }
+    let conv = htmd::HtmlToMarkdown::builder()
+        .skip_tags(vec!["script", "style", "head", "svg", "noscript", "template"])
+        .build();
+    conv.convert(&clean).unwrap_or_default().trim().to_string()
 }
 
 fn html_title(html: &str) -> Option<String> {
@@ -154,7 +264,8 @@ fn html_title(html: &str) -> Option<String> {
     let a = lower.find("<title")?;
     let a = a + lower[a..].find('>')? + 1;
     let b = a + lower[a..].find("</title")?;
-    Some(html[a..b].trim().to_string()).filter(|t| !t.is_empty())
+    let t = decode_entities(html[a..b].trim());
+    Some(t).filter(|t| !t.is_empty())
 }
 
 /// An element's local-name attribute, namespace aside.
@@ -578,6 +689,31 @@ mod tests {
         let pptx_pages = open(&d.join("rich.pptx")).unwrap();
         assert_eq!(pptx_pages.pages[0], "## 1. First\n\n| K | V |\n| --- | --- |\n| x | 1 |\n\n> Notes: Mention Q4");
         assert_eq!(pptx_pages.pages[1], "## 2. Second");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn html_keeps_title_and_nav_strips_scripts_and_handles_empty_spa() {
+        let d = std::env::temp_dir().join(format!("kiln-docfmt-html-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let page = d.join("index.html");
+        std::fs::write(
+            &page,
+            "<html><head><title>Kiln &amp; Friends</title><style>body{color:red}</style></head>\
+             <body><!-- secret comment --><script>alert(1)</script><nav><a href=\"/docs\">Docs</a></nav><p>Hello world</p></body></html>",
+        )
+        .unwrap();
+        let res = open(&page).unwrap();
+        assert_eq!(res.title.as_deref(), Some("Kiln & Friends"));
+        let md = &res.pages[0];
+        assert!(md.starts_with("# Kiln & Friends"), "{md}");
+        assert!(md.contains("Docs") && md.contains("Hello world"), "{md}");
+        assert!(!md.contains("alert(1)") && !md.contains("color:red") && !md.contains("secret comment"), "{md}");
+
+        let spa = d.join("spa.html");
+        std::fs::write(&spa, "<html><head><title>App</title></head><body><script>mount()</script></body></html>").unwrap();
+        let spa_res = open(&spa).unwrap();
+        assert!(spa_res.pages[0].contains("No static text"), "{}", spa_res.pages[0]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

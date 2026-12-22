@@ -1211,6 +1211,10 @@ impl SideFile {
     pub fn preview_is_pdf(&self) -> bool {
         matches!(&self.preview, Some(Ok(crate::explorer::Preview::Pdf { .. } | crate::explorer::Preview::PdfDoc(_))))
     }
+
+    pub fn preview_is_web(&self) -> bool {
+        matches!(&self.preview, Some(Ok(crate::explorer::Preview::Web { .. })))
+    }
 }
 
 pub struct CsvView {
@@ -1570,6 +1574,8 @@ pub struct App {
     pub update_preview: bool,
     pub update_dismissed: bool,
     pub update_restart: bool,
+    /// Active `/swarm` batches waiting for every worker to finish before synthesis.
+    swarms: Vec<Swarm>,
 }
 
 impl App {
@@ -1770,6 +1776,7 @@ impl App {
             update_preview: false,
             update_dismissed: false,
             update_restart: false,
+            swarms: Vec::new(),
         };
         if app.motion_ok && app.welcome {
             app.entrance_at = Some(Instant::now());
@@ -3588,6 +3595,14 @@ impl App {
         }
         let text = match &sf.preview {
             Some(Ok(crate::explorer::Preview::Text(text))) => text,
+            Some(Ok(crate::explorer::Preview::Web { raw, .. })) if sf.raw_mode => {
+                if !raw.truncated {
+                    raw
+                } else {
+                    self.say("file is over 256 KB preview limit · read-only");
+                    return;
+                }
+            }
             Some(Ok(crate::explorer::Preview::Doc(doc))) if sf.raw_mode => match &doc.raw {
                 Some(text) if !text.truncated => text,
                 Some(_) => {
@@ -4202,6 +4217,7 @@ impl App {
             }
         }
         let has_raw_toggle = sf.csv.is_some()
+            || matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Web { .. })))
             || matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Doc(d))) if d.raw.is_some());
         let is_pdf = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::Pdf { .. } | crate::explorer::Preview::PdfDoc(_))));
         let needs_pdf_engine = matches!(&sf.preview, Some(Ok(crate::explorer::Preview::PdfNeedsEngine { installing: false })));
@@ -4245,7 +4261,7 @@ impl App {
     fn side_file_zoom(&mut self, delta: i8) {
         const ZOOMS: &[f32] = &[0.25, 0.35, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
         let Some(sf) = self.side_file.as_mut() else { return };
-        if !sf.preview_is_pdf() {
+        if !sf.preview_is_pdf() && !(sf.preview_is_web() && !sf.raw_mode) {
             return;
         }
         let old = sf.pdf_zoom;
@@ -9226,7 +9242,7 @@ impl App {
                     Some(m) => format!("{} on {m}", kind.name()),
                     None => kind.name().to_string(),
                 };
-                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), title: a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()), state: DState::Asking, thread: None, text: String::new(), delivered: false, worker: worker.clone() });
+                self.delegs.insert(n, Deleg { room, kind: kind.clone(), task: task.clone(), model: model.clone(), effort: effort.clone(), title: a["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()), state: DState::Asking, thread: None, text: String::new(), delivered: false, worker: worker.clone(), shared: false });
                 // Choosing orchestrator mode is the person's consent to delegation.
                 if orch || self.trusted.contains(&(room, kind.name().to_string())) {
                     self.threads[i].push(Block::Notice(format!("{asker} handed this to {who}: {}", provider::one_line(&task, 80))));
@@ -9488,7 +9504,7 @@ impl App {
             self.wake(room);
             return;
         }
-        let (room, kind, task, model, effort, title, worker) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone(), d.title.clone(), d.worker.clone());
+        let (room, kind, task, model, effort, title, worker, shared) = (d.room, d.kind.clone(), d.task.clone(), d.model.clone(), d.effort.clone(), d.title.clone(), d.worker.clone(), d.shared);
         let Some(src) = self.threads.iter().position(|t| t.meta.id == room) else { return };
         let root = self.root_of(src);
         let root_id = self.threads[root].meta.id;
@@ -9530,7 +9546,11 @@ impl App {
             Vec::new(),
             true,
         );
-        let own = self.place_worktree(&mut t.meta.cwd, &mut t.meta.branch, id, true);
+        let own = if shared {
+            false
+        } else {
+            self.place_worktree(&mut t.meta.cwd, &mut t.meta.branch, id, true)
+        };
         t.delegated = Some(n);
         t.renamed = true;
         let on = model.as_ref().map(|m| format!(" · on {m}")).unwrap_or_default();
@@ -9629,6 +9649,22 @@ impl App {
             .filter(|(_, d)| d.room == room && !d.delivered && matches!(d.state, DState::Declined | DState::Done | DState::Failed))
             .map(|(n, _)| *n)
             .collect();
+        // Hold swarm workers until every worker in the batch has finished.
+        let mut ready_swarm: Option<usize> = None;
+        ready.retain(|n| {
+            let Some(si) = self.swarms.iter().position(|sw| sw.room == room && !sw.delivered && sw.delegs.contains(n)) else {
+                return true;
+            };
+            let all_done = self.swarms[si].delegs.iter().all(|id| {
+                self.delegs.get(id).is_some_and(|d| matches!(d.state, DState::Declined | DState::Done | DState::Failed))
+            });
+            if all_done {
+                ready_swarm = Some(si);
+                true
+            } else {
+                false
+            }
+        });
         let answers: Vec<usize> = (0..self.cards.len()).filter(|&k| self.cards[k].room == room && self.cards[k].answer.is_some() && !self.cards[k].delivered).collect();
         if ready.is_empty() && answers.is_empty() {
             return false;
@@ -9654,19 +9690,37 @@ impl App {
             return true;
         }
         ready.sort();
-        let mut text = String::from("(kiln) Results from the agents you handed work to:\n");
+        let swarm_task = ready_swarm.map(|si| {
+            self.swarms[si].delivered = true;
+            self.swarms[si].task.clone()
+        });
+        let mut text = match &swarm_task {
+            Some(task) => format!("(kiln) Swarm complete ({}/{} finished) for: {task}\n", ready.len(), ready.len()),
+            None => String::from("(kiln) Results from the agents you handed work to:\n"),
+        };
         let mut names = Vec::new();
-        for n in &ready {
-            let d = self.delegs.get_mut(n).unwrap();
-            d.delivered = true;
-            let name = d.kind.name();
-            names.push(name.to_string());
-            let body = match d.state {
-                DState::Declined => format!("The user declined; {name} was not started."),
-                DState::Done => format!("{name} finished. Its reply:\n\n{}", d.text),
-                _ => format!("{name} stopped before finishing. What it said:\n\n{}", d.text),
+        for (idx, n) in ready.iter().enumerate() {
+            let (name, branch, state, body_text) = {
+                let d = self.delegs.get_mut(n).unwrap();
+                d.delivered = true;
+                let br = d.thread.and_then(|tid| self.threads.iter().find(|t| t.meta.id == tid)).and_then(|t| t.meta.branch.clone());
+                (d.kind.name().to_string(), br, d.state, d.text.clone())
             };
-            text.push_str(&format!("\n## Request {n} ({name})\n{body}\n"));
+            names.push(name.clone());
+            let body = match state {
+                DState::Declined => format!("The user declined; {name} was not started."),
+                DState::Done => format!("{name} finished. Its reply:\n\n{body_text}"),
+                _ => format!("{name} stopped before finishing. What it said:\n\n{body_text}"),
+            };
+            if swarm_task.is_some() {
+                let br = branch.map(|b| format!(" · branch {b}")).unwrap_or_default();
+                text.push_str(&format!("\n## Worker {} ({name}{br})\n{body}\n", idx + 1));
+            } else {
+                text.push_str(&format!("\n## Request {n} ({name})\n{body}\n"));
+            }
+        }
+        if swarm_task.is_some() {
+            text.push_str("\nCompare every worker's findings and changes, reconcile any disagreements, and present one unified answer. If workers edited files on separate worktree branches, name which branch to keep or merge.");
         }
         text.push_str("\nCarry on with the user's task using these.");
         let asker = self.threads[i].meta.kind.name().to_string();
@@ -13341,6 +13395,20 @@ impl App {
                             }
                         }
                         ("scene", 1) => self.scene_choices(),
+                        ("swarm", 1) => {
+                            let mut v = vec![
+                                Item::new("status", "show running swarm workers", Act::Run("swarm status".into())),
+                                Item::new("stop", "stop all running swarm workers", Act::Run("swarm stop".into())),
+                                Item::new("x2", "run 2 parallel workers", Act::Complete(format!("{head}x2 "))),
+                                Item::new("x3", "run 3 parallel workers", Act::Complete(format!("{head}x3 "))),
+                                Item::new("--shared", "share this checkout instead of separate worktrees", Act::Complete(format!("{head}--shared "))),
+                            ];
+                            for a in self.ready_agents() {
+                                let c = self.agent_hue(&a);
+                                v.push(Item::new(a.clone(), "include this agent", Act::Complete(format!("{head}{a} "))).dot(c));
+                            }
+                            v
+                        }
                         ("update", 1) => vec![
                             Item::new("now", "upgrade kiln to the latest release", Act::Run("update now".into())),
                             Item::new("check", "check GitHub releases for an update", Act::Run("update check".into())),
@@ -15567,6 +15635,7 @@ impl App {
                 }
                 _ => self.say("usage: /update [now|check|preview]"),
             },
+            "swarm" => self.swarm_cmd(&rest),
             "quit" => self.quit = true,
             "help" => self.show_help(),
             _ => {
@@ -15583,6 +15652,252 @@ impl App {
             }
         }
     }
+    fn swarm_cmd(&mut self, rest: &str) {
+        if self.threads.is_empty() {
+            let kind = self.default_kind();
+            self.new_thread(kind, None, false, false, None);
+        }
+        self.swarm_cmd_at(self.focus, rest);
+    }
+
+    fn swarm_cmd_at(&mut self, i: usize, rest: &str) {
+        let Some(t) = self.threads.get(i) else { return };
+        if t.meta.lane.is_some() {
+            return self.say("a subagent lane is read-only; switch back to the room to run /swarm");
+        }
+        let root = self.root_of(i);
+        let room_id = self.threads[root].meta.id;
+        let arg = rest.trim();
+
+        match arg {
+            "status" => {
+                let active: Vec<&Swarm> = self.swarms.iter().filter(|sw| sw.room == room_id && !sw.delivered).collect();
+                if active.is_empty() {
+                    return self.say("no active swarm in this room · /swarm <task>");
+                }
+                let mut lines = Vec::new();
+                for sw in active {
+                    let mut done = 0usize;
+                    let mut running = 0usize;
+                    let mut failed = 0usize;
+                    let mut who = Vec::new();
+                    for id in &sw.delegs {
+                        if let Some(d) = self.delegs.get(id) {
+                            match d.state {
+                                DState::Done => done += 1,
+                                DState::Failed | DState::Declined => failed += 1,
+                                DState::Asking | DState::Running => running += 1,
+                            }
+                            who.push(format!("{}:{:?}", d.kind.name(), d.state).to_lowercase());
+                        }
+                    }
+                    lines.push(format!(
+                        "swarm \"{}\" · {done}/{} done · {running} running · {failed} failed ({})",
+                        provider::one_line(&sw.task, 42),
+                        sw.delegs.len(),
+                        who.join(", ")
+                    ));
+                }
+                let msg = lines.join("\n");
+                if let Some(t) = self.threads.get_mut(root) {
+                    t.push(Block::Notice(msg.clone()));
+                }
+                self.say(msg.lines().next().unwrap_or("swarm status").to_string());
+                return;
+            }
+            "stop" => {
+                let mut stopped = 0usize;
+                let ids: Vec<u64> = self
+                    .swarms
+                    .iter()
+                    .filter(|sw| sw.room == room_id && !sw.delivered)
+                    .flat_map(|sw| sw.delegs.iter().copied())
+                    .collect();
+                if ids.is_empty() {
+                    return self.say("no active swarm to stop");
+                }
+                for n in ids {
+                    let tid = self.delegs.get(&n).and_then(|d| {
+                        matches!(d.state, DState::Running | DState::Asking).then_some(d.thread).flatten()
+                    });
+                    if let Some(tid) = tid {
+                        if let Some(wi) = self.idx(tid) {
+                            if let Some(tx) = &self.threads[wi].tx {
+                                let _ = tx.send(Cmd::Interrupt);
+                            }
+                            self.threads[wi].interrupting = true;
+                            self.threads[wi].queue.clear();
+                            stopped += 1;
+                        }
+                        self.cancel_bash_for(tid);
+                    }
+                }
+                self.say(format!("stopping {stopped} swarm worker{}", if stopped == 1 { "" } else { "s" }));
+                return;
+            }
+            "" => {
+                return self.say("usage: /swarm [claude,codex|x3] [--shared] <task> · /swarm status · /swarm stop");
+            }
+            _ => {}
+        }
+
+        let (explicit_agents, count, shared, task) = parse_swarm_args(arg, |name| self.parse_kind(name).is_some());
+        if task.is_empty() {
+            return self.say("usage: /swarm [claude,codex|x3] [--shared] <task>");
+        }
+        let ready = self.ready_agents();
+        let mut kinds: Vec<Kind> = Vec::new();
+        if !explicit_agents.is_empty() {
+            for name in explicit_agents {
+                if let Some(k) = self.parse_kind(&name) {
+                    kinds.push(k);
+                } else {
+                    return self.say(format!("unknown agent {name:?} · ready: {}", ready.join(", ")));
+                }
+            }
+        } else if let Some(n) = count {
+            let pool: Vec<Kind> = if ready.is_empty() {
+                vec![self.threads[root].meta.kind.clone()]
+            } else {
+                ready.iter().filter_map(|name| self.parse_kind(name)).collect()
+            };
+            for idx in 0..n {
+                kinds.push(pool[idx % pool.len()].clone());
+            }
+        } else if ready.len() >= 2 {
+            for name in ready.iter().take(6) {
+                if let Some(k) = self.parse_kind(name) {
+                    kinds.push(k);
+                }
+            }
+        } else {
+            let k = self.threads[root].meta.kind.clone();
+            kinds.push(k.clone());
+            kinds.push(k);
+        }
+        kinds.truncate(6);
+        let total = kinds.len();
+        if total == 0 {
+            return self.say("no ready agents available to swarm");
+        }
+
+        let live = self
+            .delegs
+            .values()
+            .filter(|d| d.room == room_id && matches!(d.state, DState::Asking | DState::Running))
+            .count();
+        if live + total > 8 {
+            return self.say(format!("too many workers active ({live} running); /swarm stop or wait"));
+        }
+
+        let labels: Vec<String> = kinds.iter().map(|k| k.name().to_string()).collect();
+        let mode_note = if shared { "shared checkout" } else { "isolated worktrees" };
+        if let Some(t) = self.threads.get_mut(root) {
+            t.push(Block::Notice(format!(
+                "swarm started ({total} workers: {} · {mode_note}) — {}",
+                labels.join(", "),
+                provider::one_line(&task, 120)
+            )));
+            self.save(root);
+        }
+
+        let mut deleg_ids = Vec::with_capacity(total);
+        for (idx, kind) in kinds.into_iter().enumerate() {
+            let n = self.next_deleg;
+            self.next_deleg += 1;
+            let worker_task = format!(
+                "{task}\n\n[Swarm worker {} of {total} · {}]\nWork independently and thoroughly on the task above. Other agents are working in parallel on the same request. End with a clear summary of your findings, any changes made, and verification run.",
+                idx + 1,
+                if shared { "shared checkout: do not overwrite other workers' files" } else { "isolated git worktree" }
+            );
+            let title = format!("swarm {}/{total} · {}", idx + 1, kind.name());
+            self.delegs.insert(
+                n,
+                Deleg {
+                    room: room_id,
+                    kind,
+                    task: worker_task,
+                    model: None,
+                    effort: None,
+                    title: Some(title),
+                    state: DState::Asking,
+                    thread: None,
+                    text: String::new(),
+                    delivered: false,
+                    worker: None,
+                    shared,
+                },
+            );
+            self.delegate_answer(n, true);
+            deleg_ids.push(n);
+        }
+        self.swarms.push(Swarm {
+            room: room_id,
+            task: task.clone(),
+            delegs: deleg_ids,
+            delivered: false,
+        });
+        self.say(format!("swarm launched: {} ({total} workers)", labels.join(", ")));
+    }
+}
+
+fn parse_swarm_args(raw: &str, mut is_agent: impl FnMut(&str) -> bool) -> (Vec<String>, Option<usize>, bool, String) {
+    let mut agents = Vec::new();
+    let mut count: Option<usize> = None;
+    let mut shared = false;
+    let mut words = raw.split_whitespace().peekable();
+    while let Some(&tok) = words.peek() {
+        if tok == "--shared" || tok == "shared" {
+            shared = true;
+            words.next();
+            continue;
+        }
+        if tok == "--agents" {
+            words.next();
+            if let Some(list) = words.next() {
+                for a in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    agents.push(a.to_ascii_lowercase());
+                }
+            }
+            continue;
+        }
+        if let Some(n) = tok.strip_prefix('x').and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 2 && n <= 6) {
+            count = Some(n);
+            words.next();
+            continue;
+        }
+        if tok == "--parallel" {
+            words.next();
+            if let Some(n) = words.next().and_then(|s| s.parse::<usize>().ok()) {
+                count = Some(n.clamp(2, 6));
+            }
+            continue;
+        }
+        if tok.contains(',') && tok.split(',').all(|p| is_agent(&p.trim().to_ascii_lowercase())) {
+            for a in tok.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                agents.push(a.to_ascii_lowercase());
+            }
+            words.next();
+            continue;
+        }
+        if agents.is_empty() && count.is_none() && is_agent(&tok.to_ascii_lowercase()) {
+            // Treat a leading agent name as an explicit agent pick only when followed by another agent/flag/task.
+            agents.push(tok.to_ascii_lowercase());
+            words.next();
+            while let Some(&next) = words.peek() {
+                if is_agent(&next.to_ascii_lowercase()) {
+                    agents.push(next.to_ascii_lowercase());
+                    words.next();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    let task = words.collect::<Vec<_>>().join(" ");
+    (agents, count, shared, task)
 }
 
 fn line_start(s: &str, cur: usize) -> usize {
@@ -16754,6 +17069,7 @@ mod tests {
             update_preview: false,
             update_dismissed: false,
             update_restart: false,
+            swarms: Vec::new(),
         };
         (app, rx)
     }
@@ -20234,6 +20550,70 @@ index 111..222 100644
         assert!(matches!(app.threads[0].blocks.last(), Some(Block::Notice(s)) if s == "interrupted"));
     }
 
+    #[test]
+    fn swarm_parses_agents_counts_shared_and_task() {
+        let is_agent = |s: &str| matches!(s, "claude" | "codex" | "agy");
+        let (a, c, sh, task) = parse_swarm_args("claude,codex --shared audit error handling", is_agent);
+        assert_eq!(a, vec!["claude", "codex"]);
+        assert_eq!(c, None);
+        assert!(sh);
+        assert_eq!(task, "audit error handling");
+
+        let (a, c, sh, task) = parse_swarm_args("x3 review the diff", is_agent);
+        assert!(a.is_empty());
+        assert_eq!(c, Some(3));
+        assert!(!sh);
+        assert_eq!(task, "review the diff");
+
+        let (a, c, sh, task) = parse_swarm_args("claude agy fix the flaky test", is_agent);
+        assert_eq!(a, vec!["claude", "agy"]);
+        assert_eq!(c, None);
+        assert!(!sh);
+        assert_eq!(task, "fix the flaky test");
+    }
+
+    #[tokio::test]
+    async fn swarm_barrier_waits_for_all_workers_before_waking_room() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), PathBuf::from("/tmp"), tx, None);
+        app.threads.clear();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut room = Thread::new(test_meta(1, "main", None, None), Vec::new(), true);
+        room.tx = Some(cmd_tx);
+        app.threads.push(room);
+        app.focus = 0;
+
+        app.delegs.insert(1, Deleg {
+            room: 1, kind: Kind::Claude, task: "t".into(), model: None, effort: None,
+            title: Some("swarm 1/2".into()), state: DState::Done, thread: None,
+            text: "worker one findings".into(), delivered: false, worker: None, shared: true,
+        });
+        app.delegs.insert(2, Deleg {
+            room: 1, kind: Kind::Codex, task: "t".into(), model: None, effort: None,
+            title: Some("swarm 2/2".into()), state: DState::Running, thread: None,
+            text: String::new(), delivered: false, worker: None, shared: true,
+        });
+        app.swarms.push(Swarm { room: 1, task: "audit repo".into(), delegs: vec![1, 2], delivered: false });
+
+        // Only 1 of 2 finished -> parent room must NOT wake yet.
+        assert!(!app.wake(1));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Second worker finishes -> ONE unified synthesis prompt arrives containing both replies.
+        app.delegs.get_mut(&2).unwrap().state = DState::Done;
+        app.delegs.get_mut(&2).unwrap().text = "worker two findings".into();
+        assert!(app.wake(1));
+        match cmd_rx.try_recv().unwrap() {
+            Cmd::Prompt { text, .. } => {
+                assert!(text.contains("Swarm complete (2/2 finished)"), "{text}");
+                assert!(text.contains("worker one findings"), "{text}");
+                assert!(text.contains("worker two findings"), "{text}");
+            }
+            other => panic!("expected Cmd::Prompt, got {other:?}"),
+        }
+        assert!(app.swarms[0].delivered);
+    }
+
     #[tokio::test]
     async fn archive_waits_for_exiting_processes_and_immediate_restore_keeps_checkout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -21035,6 +21415,15 @@ struct Deleg {
     delivered: bool,
     /// Octopus worker this handoff is bound to, when the room has workers.
     worker: Option<String>,
+    /// Keep worker on the parent room's checkout instead of a fresh worktree.
+    shared: bool,
+}
+
+struct Swarm {
+    room: ThreadId,
+    task: String,
+    delegs: Vec<u64>,
+    delivered: bool,
 }
 
 /// One connection from `kiln mcp`: a JSON line in, a JSON line out. agent_wait polls

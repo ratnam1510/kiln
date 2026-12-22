@@ -373,17 +373,17 @@ pub fn is_code(l: &Line, pal: &Pal) -> bool {
 }
 
 pub fn render(src: &str, width: usize, pal: &Pal) -> Vec<Line<'static>> {
-    render_inner(src, width, pal).0
+    render_depth(src, width, pal, 0).0
 }
 
 pub fn link_at(src: &str, width: usize, pal: &Pal, line: usize, col: u16) -> Option<String> {
-    let (_, links, hits) = render_inner(src, width, pal);
+    let (_, links, hits) = render_depth(src, width, pal, 0);
     hits.into_iter()
         .find(|&(l, s, e, _)| l == line && col >= s && col < e)
         .and_then(|(_, _, _, id)| links.get(id).cloned())
 }
 
-fn render_inner(src: &str, width: usize, pal: &Pal) -> (Vec<Line<'static>>, Vec<String>, Vec<(usize, u16, u16, usize)>) {
+fn render_depth(src: &str, width: usize, pal: &Pal, depth: usize) -> (Vec<Line<'static>>, Vec<String>, Vec<(usize, u16, u16, usize)>) {
     let mut c = Ctx {
         pal,
         width,
@@ -559,6 +559,66 @@ fn render_inner(src: &str, width: usize, pal: &Pal) -> (Vec<Line<'static>>, Vec<
             }
             Event::TaskListMarker(done) => {
                 c.spans.push((Span::styled(if done { "☑ " } else { "☐ " }, Style::default().fg(pal.dim)), None));
+            }
+            Event::InlineHtml(h) => {
+                let low = h.trim().to_ascii_lowercase();
+                if low == "<br>" || low == "<br/>" || low == "<br />" {
+                    c.flush_para();
+                } else if matches!(low.as_str(), "<b>" | "<strong>") {
+                    c.push_style(|s| s.add_modifier(Modifier::BOLD));
+                } else if matches!(low.as_str(), "<i>" | "<em>") {
+                    c.push_style(|s| s.add_modifier(Modifier::ITALIC));
+                } else if low == "<u>" {
+                    c.push_style(|s| s.add_modifier(Modifier::UNDERLINED));
+                } else if matches!(low.as_str(), "<s>" | "<del>" | "<strike>") {
+                    c.push_style(|s| s.add_modifier(Modifier::CROSSED_OUT));
+                } else if matches!(low.as_str(), "<code>" | "<kbd>") {
+                    c.push_style(|s| s.fg(pal.code_fg).bg(pal.code_bg));
+                } else if low == "<mark>" {
+                    c.push_style(|s| s.fg(pal.signal).add_modifier(Modifier::BOLD));
+                } else if matches!(low.as_str(), "</b>" | "</strong>" | "</i>" | "</em>" | "</u>" | "</s>" | "</del>" | "</strike>" | "</code>" | "</kbd>" | "</mark>") {
+                    c.styles.pop();
+                } else if low.starts_with("<a ") || low == "<a>" {
+                    let href = h.find("href=").and_then(|pos| {
+                        let rest = h[pos + 5..].trim_start();
+                        let q = rest.chars().next()?;
+                        if q == '"' || q == '\'' {
+                            rest[1..].split(q).next().map(str::to_string)
+                        } else {
+                            rest.split(|ch: char| ch.is_whitespace() || ch == '>').next().map(str::to_string)
+                        }
+                    });
+                    if let Some(url) = href.filter(|u| !u.is_empty()) {
+                        let id = c.links.len();
+                        c.links.push(url);
+                        c.cur_link = Some(id);
+                    }
+                    c.push_style(|s| s.fg(pal.beacon).add_modifier(Modifier::UNDERLINED));
+                } else if low == "</a>" {
+                    c.cur_link = None;
+                    c.styles.pop();
+                }
+            }
+            Event::Html(h) => {
+                if c.in_code {
+                    c.code_buf.push_str(&h);
+                } else {
+                    let trimmed = h.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("<!--") && depth < 3 {
+                        let md = crate::docfmt::html_md(trimmed);
+                        c.flush_para();
+                        if !md.trim().is_empty() {
+                            let (lines, sub_links, sub_spans) = render_depth(&md, width, pal, depth + 1);
+                            let base_line = c.out.len();
+                            let base_link = c.links.len();
+                            c.links.extend(sub_links);
+                            for (ln, s, e, lid) in sub_spans {
+                                c.out_links.push((base_line + ln, s, e, base_link + lid));
+                            }
+                            c.out.extend(lines);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -737,4 +797,32 @@ pub fn code_lines(code: &str, lang: &str, ind: &str, width: usize, pal: &Pal, la
 
 fn fit_str(s: &str, w: usize) -> String {
     if s.width() <= w { s.to_string() } else { s.chars().take(w.saturating_sub(1)).collect::<String>() + "…" }
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+
+    #[test]
+    fn renders_inline_and_block_html_in_terminal() {
+        let pal = Pal::night();
+        let inline = render("Use <b>bold</b>, <kbd>Esc</kbd>, <a href=\"https://kiln.dev\">site</a><br/>next line", 60, &pal);
+        let text: String = inline
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("bold") && text.contains("Esc") && text.contains("site") && text.contains("\nnext line"), "{text}");
+        let bold_ok = inline.iter().flat_map(|l| &l.spans).any(|s| s.content.contains("bold") && s.style.add_modifier.contains(Modifier::BOLD));
+        assert!(bold_ok, "expected bold modifier on <b>bold</b>");
+        assert_eq!(link_at("Go <a href=\"https://kiln.dev\">here</a>", 60, &pal, 0, 4).as_deref(), Some("https://kiln.dev"));
+
+        let block = render("<div><h2>Card Title</h2><p>Inside HTML block.</p></div>", 60, &pal);
+        let btext: String = block
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(btext.contains("Card Title") && btext.contains("Inside HTML block."), "{btext}");
+    }
 }

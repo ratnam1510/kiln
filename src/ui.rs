@@ -4836,7 +4836,9 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let rel = path.strip_prefix(&files.root).unwrap_or(path).to_string_lossy();
     let truncated = matches!(&files.preview, Some(Ok(Preview::Text(t))) if t.truncated);
     let mut actions = Vec::new();
-    if matches!(&files.preview, Some(Ok(Preview::Text(_) | Preview::Pdf { .. }))) {
+    if matches!(&files.preview, Some(Ok(Preview::Text(_) | Preview::Pdf { .. } | Preview::Web { .. })))
+        || matches!(&files.preview, Some(Ok(Preview::Doc(d))) if d.raw.is_some())
+    {
         actions.push(("Copy contents", "Text", Hit::FileCopyContents(path.clone())));
     }
     actions.push(("Open file", "Open", Hit::FileSideOpenFull(path.clone())));
@@ -4898,6 +4900,9 @@ fn draw_files(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
             let page = Rect::new(view.x, view.y + 1, view.width, view.height - 1);
             files.preview_area = Some(page);
             draw_file_picture(buf, page, picture, true);
+        }
+        Some(Ok(Preview::Web { picture, .. })) => {
+            draw_file_picture(buf, view, picture, true);
         }
         Some(Ok(Preview::Doc(doc))) => {
             draw_doc_preview(buf, view, doc, &mut files.preview_top, &mut files.preview_area, &mut app.sel_regions, &mut app.hits, pal);
@@ -5385,12 +5390,15 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
 
     let truncated = match &sf.preview {
         Some(Ok(Preview::Text(t))) => t.truncated,
+        Some(Ok(Preview::Web { raw, .. })) if sf.raw_mode => raw.truncated,
         Some(Ok(Preview::Doc(d))) if sf.raw_mode => d.raw.as_ref().is_some_and(|t| t.truncated),
         _ => false,
     };
     let is_text = matches!(&sf.preview, Some(Ok(Preview::Text(_))))
+        || (sf.raw_mode && matches!(&sf.preview, Some(Ok(Preview::Web { .. }))))
         || (sf.raw_mode && matches!(&sf.preview, Some(Ok(Preview::Doc(d))) if d.raw.is_some()));
-    let has_doc_raw = matches!(&sf.preview, Some(Ok(Preview::Doc(d))) if d.raw.is_some());
+    let has_doc_raw = matches!(&sf.preview, Some(Ok(Preview::Web { .. })))
+        || matches!(&sf.preview, Some(Ok(Preview::Doc(d))) if d.raw.is_some());
     let is_csv = sf.csv.is_some();
     let is_editing = sf.is_editing();
     let confirm_del = sf.csv.as_ref().and_then(|c| c.confirm_del).is_some();
@@ -5400,7 +5408,7 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         actions.push(("Save", "Save", Hit::FileSideSave));
         actions.push(("Cancel", "Cancel", Hit::FileSideCancelEdit));
     }
-    if is_text || sf.preview_is_pdf() {
+    if is_text || sf.preview_is_pdf() || sf.preview_is_web() {
         actions.push(("Copy contents", "Copy", Hit::FileCopyContents(sf.path.clone())));
     }
     if !is_editing && is_text && !truncated {
@@ -5445,6 +5453,7 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
 
     let raw_doc_text = match &sf.preview {
+        Some(Ok(Preview::Web { raw, .. })) if sf.raw_mode => Some(raw.contents.as_str()),
         Some(Ok(Preview::Doc(doc))) if sf.raw_mode => doc.raw.as_ref().map(|t| t.contents.as_str()),
         _ => None,
     };
@@ -5512,6 +5521,40 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
                     buf.set_string(view.x + 1, view.y + 1, fit("Click or press Enter · one-time download to view PDFs", max_w), plain.fg(pal.dim));
                 }
             }
+        }
+        Some(Ok(Preview::Web { picture, width, height, engine, .. })) => {
+            if view.height > 1 {
+                let bar = Rect::new(view.x, view.y, view.width, 1);
+                buf.set_style(bar, header);
+                let label = format!(" {engine} · {width}×{height}");
+                let zoom_pct = (sf.pdf_zoom * 100.0).round() as u16;
+                let pct_label = format!(" {zoom_pct}% ");
+                let zoom_w = 3 + pct_label.width() as u16 + 3;
+                buf.set_string(bar.x, bar.y, fit(&label, bar.width.saturating_sub(zoom_w + 1) as usize), header.fg(pal.dim));
+                if bar.width >= zoom_w + 6 {
+                    let zx = bar.right().saturating_sub(zoom_w);
+                    buf.set_string(zx, bar.y, " − ", header.fg(if sf.pdf_zoom > 0.26 { pal.ink } else { pal.dim }));
+                    app.hits.push((Rect::new(zx, bar.y, 3, 1), Hit::FilePdfZoom(-1)));
+                    buf.set_string(zx + 3, bar.y, &pct_label, header.fg(if (sf.pdf_zoom - 1.0).abs() >= 0.01 { pal.beacon } else { pal.ink }));
+                    app.hits.push((Rect::new(zx + 3, bar.y, pct_label.width() as u16, 1), Hit::FilePdfZoom(0)));
+                    let plus_x = zx + 3 + pct_label.width() as u16;
+                    buf.set_string(plus_x, bar.y, " + ", header.fg(if sf.pdf_zoom < 3.99 { pal.ink } else { pal.dim }));
+                    app.hits.push((Rect::new(plus_x, bar.y, 3, 1), Hit::FilePdfZoom(1)));
+                }
+            }
+            let page = Rect::new(view.x, view.y + 1, view.width, view.height.saturating_sub(1));
+            sf.area = Some(page);
+            draw_zoomed_picture(
+                buf,
+                page,
+                picture,
+                sf.pdf_zoom,
+                &mut sf.pan_x,
+                &mut sf.scroll,
+                &mut sf.shown_pan_x,
+                &mut sf.shown_scroll,
+                &mut sf.pdf_max_pan,
+            );
         }
         Some(Ok(Preview::Doc(doc))) => {
             draw_doc_preview(buf, view, doc, &mut sf.scroll, &mut sf.area, &mut app.sel_regions, &mut app.hits, pal);
@@ -11093,7 +11136,7 @@ index 111..222 100644
         let html_path = dir.path().join("page.html");
         std::fs::write(&html_path, "<h1>Title</h1><p>Body</p>").unwrap();
         app.open_file_side(html_path, None);
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let m = rx.recv().await.unwrap();
                 if matches!(m, crate::event::Msg::SideFile(..)) {
@@ -11104,7 +11147,16 @@ index 111..222 100644
         app.on_msg(msg);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let html_view = screen_text(&terminal);
-        assert!(html_view.contains("Title") && html_view.contains("Body"), "{html_view}");
+        let is_web = matches!(
+            app.side_file.as_ref().and_then(|sf| sf.preview.as_ref()),
+            Some(Ok(crate::explorer::Preview::Web { .. }))
+        );
+        if is_web {
+            assert!(html_view.contains("WebKit") || html_view.contains("Chromium"), "{html_view}");
+            assert!(html_view.contains("100%"), "{html_view}");
+        } else {
+            assert!(html_view.contains("Title") && html_view.contains("Body"), "{html_view}");
+        }
 
         let raw_btn = app.hits.iter().find_map(|(r, h)| matches!(h, Hit::FileSideToggleRaw).then_some(*r)).expect("raw toggle hit");
         app.on_event(Event::Mouse(MouseEvent {

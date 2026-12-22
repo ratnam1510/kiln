@@ -47,6 +47,7 @@ mod ui;
 mod update;
 mod usage;
 mod weather;
+mod webshot;
 
 use std::io::stdout;
 use std::path::PathBuf;
