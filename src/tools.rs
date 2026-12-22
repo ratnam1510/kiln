@@ -69,10 +69,10 @@ pub fn schemas() -> Vec<Value> {
             "inputSchema":s(json!({"url":{"type":"string"},"max_chars":{"type":"integer"},"raw":{"type":"boolean"}}),&["url"])}),
         json!({"name":"web_search","description":"Search the web via DuckDuckGo and return top results (title, URL, snippet). Optional limit (default 5, max 20).",
             "inputSchema":s(json!({"query":{"type":"string"},"limit":{"type":"integer"}}),&["query"])}),
-        json!({"name":"computer","description":"Control this Mac: screenshot, click, type, key, or scroll. Needs Accessibility permission. Always asks first.",
-            "inputSchema":s(json!({"action":{"type":"string","description":"screenshot, click, type, key, or scroll"},"x":{"type":"number"},"y":{"type":"number"},"text":{"type":"string"},"key":{"type":"string"},"dy":{"type":"integer","description":"scroll steps, positive is down"}}),&["action"])}),
-        json!({"name":"chrome","description":"Drive a Chrome tab. kiln opens a Chrome window on its own profile. Snapshot first: each control is numbered. Then click, type, press, or scroll by that number. Actions: snapshot, open, goto, click, type, press, scroll, back, forward, reload, tabs, text, screenshot, select, wait, js, close. Always asks first.",
-            "inputSchema":s(json!({"action":{"type":"string","description":"snapshot, open, goto, click, type, press, scroll, back, forward, reload, tabs, text, screenshot, select, wait, js, close"},"url":{"type":"string"},"ref":{"type":"integer","description":"control number from the latest snapshot"},"selector":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"},"dy":{"type":"integer","description":"scroll pixels, positive is down"},"ms":{"type":"integer"},"code":{"type":"string"},"tab":{"type":"integer","description":"tab number from tabs"}}),&[])}),
+        json!({"name":"computer","description":"Cross-platform desktop control (macOS CoreGraphics/Accessibility, Linux X11/Wayland, Windows Win32). Always asks first. Actions: screenshot (optional region {x,y,w,h}), snapshot (macOS AXUIElement numbered controls), click/double_click/right_click (ref or x,y, optional button/count/modifiers), move/hover, drag (from_x,from_y to ref or x,y), scroll (dx,dy pixels, optional ref/x,y), type (text, optional ref/x,y to focus), key/hotkey (named key or chord like 'cmd+shift+p'), windows, apps, focus (app, optional window), displays, clipboard_read, clipboard_write, wait (ms), permissions.",
+            "inputSchema":s(json!({"action":{"type":"string"},"ref":{"type":"integer","description":"control number from latest snapshot"},"x":{"type":"number"},"y":{"type":"number"},"from_x":{"type":"number"},"from_y":{"type":"number"},"button":{"type":"string","description":"left, right, or middle"},"count":{"type":"integer"},"modifiers":{"type":"array","items":{"type":"string"}},"text":{"type":"string"},"key":{"type":"string","description":"key name or chord like cmd+k"},"dx":{"type":"integer"},"dy":{"type":"integer","description":"scroll pixels, positive is down"},"app":{"type":"string"},"window":{"type":"string"},"limit":{"type":"integer"},"ms":{"type":"integer"},"region":{"type":"object"}}),&["action"])}),
+        json!({"name":"chrome","description":"Drive any Chromium-family browser (Chrome, Chromium, Brave, Edge, Arc, Vivaldi, ego lite, or KILN_BROWSER_BIN) via CDP. Use action='browsers' to list installed browser CLIs & skills (like Aside or ego-browser). Snapshot walks shadow DOM & same-origin iframes and numbers controls. Always asks first. Actions: snapshot, browsers, open, goto, click, double_click, right_click, hover, drag (ref->to_ref/to_selector/x,y), type/fill, press (keys & chords like cmd+a), scroll (dx,dy, optional ref/selector), back, forward, reload, tabs, text, html, screenshot (full_page or ref crop), select, upload (files/path), dialog (accept, text), console (clear), network (failed_only, clear), cookies, clear_cookies, viewport (width, height, mobile, device_scale), wait (ms, selector, text), js, url, title, close.",
+            "inputSchema":s(json!({"action":{"type":"string"},"url":{"type":"string"},"ref":{"type":"integer"},"to_ref":{"type":"integer"},"selector":{"type":"string"},"to_selector":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"text":{"type":"string"},"key":{"type":"string"},"value":{"type":"string"},"files":{"type":"array","items":{"type":"string"}},"path":{"type":"string"},"accept":{"type":"boolean"},"clear":{"type":"boolean"},"failed_only":{"type":"boolean"},"full_page":{"type":"boolean"},"width":{"type":"integer"},"height":{"type":"integer"},"mobile":{"type":"boolean"},"device_scale":{"type":"number"},"dx":{"type":"integer"},"dy":{"type":"integer"},"ms":{"type":"integer"},"code":{"type":"string"},"tab":{"type":"integer"}}),&[])}),
     ]
 }
 
@@ -85,16 +85,7 @@ pub fn summary(name: &str, a: &Value) -> String {
         "glob" => g("pattern"),
         "web_fetch" => g("url"),
         "web_search" => g("query"),
-        "computer" => {
-            let action = g("action");
-            match action.as_str() {
-                "click" => format!("click {}, {}", a["x"], a["y"]),
-                "type" => format!("type {}", g("text")),
-                "key" => format!("key {}", g("key")),
-                "scroll" => format!("scroll {}", a["dy"]),
-                other => other.to_string(),
-            }
-        }
+        "computer" => crate::computer::summary(a),
         "chrome" => {
             let action = {
                 let name = g("action");
@@ -529,119 +520,11 @@ fn run_with_data_dir(name: &str, a: &Value, cwd: &Path, data_dir: &Path) -> Resu
 }
 
 fn computer(a: &Value) -> Result<String, String> {
-    match desktop(a)? {
-        Desktop::Shot => screenshot(),
-        Desktop::Script(s) => osascript(&s),
-    }
+    crate::computer::run(a)
 }
 
 fn chrome(a: &Value) -> Result<String, String> {
     crate::chrome::run(a)
-}
-
-enum Desktop {
-    Shot,
-    Script(String),
-}
-
-fn desktop(a: &Value) -> Result<Desktop, String> {
-    match a["action"].as_str().unwrap_or("").trim() {
-        "screenshot" | "shot" => Ok(Desktop::Shot),
-        "click" => {
-            let (x, y) = point(a)?;
-            Ok(Desktop::Script(format!("tell application \"System Events\" to click at {{{x}, {y}}}")))
-        }
-        "type" => {
-            let text: String = a["text"].as_str().unwrap_or("").chars().take(400).collect();
-            if text.is_empty() {
-                return Err("type needs text".into());
-            }
-            Ok(Desktop::Script(format!("tell application \"System Events\" to keystroke {}", as_string(&text))))
-        }
-        "key" => {
-            let key = a["key"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-            if key == "space" {
-                return Ok(Desktop::Script("tell application \"System Events\" to keystroke \" \"".into()));
-            }
-            let code = match key.as_str() {
-                "return" | "enter" => Some(36),
-                "escape" | "esc" => Some(53),
-                "tab" => Some(48),
-                "up" => Some(126),
-                "down" => Some(125),
-                "left" => Some(123),
-                "right" => Some(124),
-                "delete" | "backspace" => Some(51),
-                _ => None,
-            };
-            if let Some(c) = code {
-                return Ok(Desktop::Script(format!("tell application \"System Events\" to key code {c}")));
-            }
-            let mut chars = key.chars();
-            let Some(ch) = chars.next() else { return Err("key needs a name or one character".into()) };
-            if chars.next().is_some() || !ch.is_ascii() {
-                return Err("key is return, escape, tab, arrows, delete, space, or one character".into());
-            }
-            Ok(Desktop::Script(format!("tell application \"System Events\" to keystroke {}", as_string(&ch.to_string()))))
-        }
-        "scroll" => {
-            let dy = a["dy"].as_i64().unwrap_or(0);
-            if dy == 0 {
-                return Err("scroll needs dy (positive is down)".into());
-            }
-            let code = if dy > 0 { 121 } else { 116 };
-            let n = dy.unsigned_abs().clamp(1, 5);
-            Ok(Desktop::Script(format!("tell application \"System Events\"\nrepeat {n} times\nkey code {code}\nend repeat\nend tell")))
-        }
-        _ => Err("action is screenshot, click, type, key, or scroll".into()),
-    }
-}
-
-fn point(a: &Value) -> Result<(i64, i64), String> {
-    let n = |k: &str| a[k].as_f64().filter(|n| n.is_finite()).map(|n| n.round() as i64);
-    match (n("x"), n("y")) {
-        (Some(x), Some(y)) if (0..=10_000).contains(&x) && (0..=10_000).contains(&y) => Ok((x, y)),
-        _ => Err("click needs x and y".into()),
-    }
-}
-
-fn as_string(s: &str) -> String {
-    let mut o = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '\\' | '\"' => {
-                o.push('\\');
-                o.push(c);
-            }
-            c if c.is_control() => o.push(' '),
-            c => o.push(c),
-        }
-    }
-    o.push('\"');
-    o
-}
-
-fn osascript(source: &str) -> Result<String, String> {
-    let out = Command::new("osascript").arg("-e").arg(source).output().map_err(|e| format!("osascript: {e}"))?;
-    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-    if out.status.success() {
-        let s = text(&out.stdout);
-        Ok(if s.is_empty() { "ok".into() } else { s })
-    } else {
-        let err = text(&out.stderr);
-        Err(if err.is_empty() { "osascript failed".into() } else { err })
-    }
-}
-
-fn screenshot() -> Result<String, String> {
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("kiln-screen-{ms}.png"));
-    let out = Command::new("screencapture").arg("-x").arg("-t").arg("png").arg(&path).output().map_err(|e| format!("screencapture: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "screencapture failed".into() } else { err });
-    }
-    Ok(format!("screenshot {}", path.display()))
 }
 
 fn walk(root: &Path, dir: &Path, pat: &str, data_dir: &Path, hits: &mut Vec<(std::time::SystemTime, String)>, depth: usize) {
@@ -2428,16 +2311,11 @@ mod tests {
         let list = schemas();
         assert!(list.iter().any(|s| s["name"] == "computer"));
         assert!(list.iter().any(|s| s["name"] == "chrome"));
-        match desktop(&json!({"action": "click", "x": 12, "y": 40})).unwrap() {
-            Desktop::Script(s) => assert!(s.contains("click at {12, 40}"), "{s}"),
-            Desktop::Shot => panic!("click is not a screenshot"),
-        }
-        assert!(desktop(&json!({"action": "click"})).is_err());
-        assert!(matches!(desktop(&json!({"action": "screenshot"})).unwrap(), Desktop::Shot));
-        match desktop(&json!({"action": "type", "text": "a\"b"})).unwrap() {
-            Desktop::Script(s) => assert!(s.contains("a\\\"b"), "{s}"),
-            Desktop::Shot => panic!("type"),
-        }
+        assert!(crate::computer::run(&json!({"action": "click"})).is_err());
+        assert!(crate::computer::run(&json!({"action": "made_up"})).is_err());
+        assert_eq!(summary("computer", &json!({"action": "click", "x": 12, "y": 40})), "click 12, 40");
+        assert_eq!(summary("computer", &json!({"action": "click", "ref": 2})), "click ref 2");
+        assert_eq!(summary("computer", &json!({"action": "drag", "from_x": 1, "from_y": 2, "x": 3, "y": 4})), "drag 1,2 → 3,4");
         assert!(crate::chrome::parse(&json!({"action": "open", "url": "javascript:alert(1)"})).is_err());
         assert!(crate::chrome::parse(&json!({"action": "snapshot"})).is_ok());
         assert!(crate::chrome::parse(&json!({"action": "click", "ref": 3})).is_ok());

@@ -275,6 +275,10 @@ In case you're asked: you are running in kiln as {model}. No need to mention thi
         model = model, cwd = cwd.display(), git = if git { "yes" } else { "no" }, os = std::env::consts::OS, date = date, tools = tools);
 
     let mut prompt = base + &project;
+    // Proactive browser & computer verification: discover installed browser CLIs/skills
+    // (Aside, ego lite, etc.) and CDP browsers so agents act proactively without waiting
+    // to be told which tool to invoke.
+    prompt.push_str(&automation_prompt());
     // Learning is the harness, not a mode. Every kiln-harnessed room keeps
     // Hermes notes during the turn. A witnessed command is kept for the next turn.
     prompt.push_str(
@@ -339,6 +343,50 @@ fn read_project_instruction(cwd: &std::path::Path, name: &str) -> Option<String>
         return None;
     }
     std::fs::read_to_string(&canon_path).ok()
+}
+
+/// Compact standing guidance telling agents to proactively use the user's installed
+/// browser CLIs/skills (Aside, ego lite, etc.), CDP browsers, or cross-platform
+/// `computer` control whenever checking a UI, web app, or desktop app.
+fn automation_prompt() -> String {
+    let mut s = String::from(
+        "\n\n# Proactive browser & computer verification\n\
+When the user asks you to check something out, test a page, verify a UI, or after changing frontend/GUI behavior, proactively inspect it yourself — do not wait for the user to name a tool or slash command.\n",
+    );
+    let agents = crate::chrome::discover_agent_browsers();
+    if !agents.is_empty() {
+        let items: Vec<String> = agents
+            .iter()
+            .map(|b| match (&b.guide_cmd, &b.skill_path) {
+                (Some(g), Some(p)) => format!("`{}` (run `{g}` or read `{}`)", b.name, p.display()),
+                (Some(g), None) => format!("`{}` (run `{g}` first)", b.name),
+                (None, Some(p)) => format!("`{}` (read `{}`)", b.name, p.display()),
+                (None, None) => format!("`{}`", b.name),
+            })
+            .collect();
+        s.push_str(&format!(
+            "- Prefer the user's installed browser CLI/skill first: {}. Follow its guide before driving it.\n",
+            items.join(", ")
+        ));
+    }
+    let cdps = crate::chrome::discover_cdp_browsers();
+    if !cdps.is_empty() {
+        let names: Vec<&str> = cdps.iter().map(|(n, _)| n.as_str()).collect();
+        s.push_str(&format!(
+            "- Fallback CDP browser (`chrome` tool, supports {}): run `action: \"browsers\"` to inspect options, or `snapshot`/`console`/`network`/`screenshot` to verify.\n",
+            names.join(", ")
+        ));
+    } else if agents.is_empty() {
+        s.push_str("- Use the `chrome` tool (`action: \"browsers\"` to check available browsers/skills) for web pages.\n");
+    }
+    if let Some(vm) = crate::macvm::find_bin() {
+        s.push_str(&format!(
+            "- Isolated macOS VM available: `terminal-mac` (`{}`) — prefer `terminal-mac mcp` or the Mac VM sidebar panel (`/mac`) for safe sandboxed GUI testing instead of touching the host desktop.\n",
+            vm.display()
+        ));
+    }
+    s.push_str("- Use the `computer` tool for native desktop apps on macOS, Linux (X11/Wayland), and Windows (`snapshot`/`screenshot`/`click`/`type`/`key`/`drag`/`scroll`/`windows`/`focus`). Check the rendered output, errors, and state before reporting done.");
+    s
 }
 
 /// Prompt used after a turn or failed check to drive concise self-evolution reflection.

@@ -200,4 +200,6 @@ pub enum Msg {
     FileContents(Result<String, String>),
     SideFile(u64, Result<crate::explorer::Preview, String>),
     SideFilePdfPage { serial: u64, page: usize, result: Result<crate::explorer::Picture, String> },
+    LiveWeb { serial: u64, ev: crate::webshot::LiveEvent },
+    MacVm(crate::macvm::Event),
 }

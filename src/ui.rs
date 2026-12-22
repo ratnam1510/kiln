@@ -205,6 +205,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             (true, _) if matches!(app.view, View::Docs { .. }) => column(f, b, app, &pal, None, Body::Docs, true),
             (true, _) if matches!(app.view, View::File) => column(f, b, app, &pal, None, Body::File, true),
             (true, _) if matches!(app.view, View::Worktrees { .. }) => column(f, b, app, &pal, None, Body::Worktrees, true),
+            (true, _) if matches!(app.view, View::MacVm) => column(f, b, app, &pal, None, Body::MacVm, true),
             (true, _) => column(f, b, app, &pal, None, Body::Usage, true),
             (false, Some(j)) => column(f, b, app, &pal, Some(Some(j)), Body::Room(j, Tabs::Panel), true),
             (false, None) => column(f, b, app, &pal, None, Body::Launcher(left), true),
@@ -221,6 +222,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             View::Todo { .. } => Body::Todo,
             View::Docs { .. } => Body::Docs,
             View::Worktrees { .. } => Body::Worktrees,
+            View::MacVm => Body::MacVm,
             View::GitGraph(_) => Body::GitGraph,
             _ if app.threads.is_empty() => Body::Empty,
             View::Chat => Body::Room(app.focus, Tabs::Lanes),
@@ -1097,14 +1099,18 @@ fn side_footer_items(app: &App, pal: &Pal) -> Vec<(String, Hit)> {
     let spend = app.threads.iter().fold(0.0, |sum, t| sum + t.meta.spend);
     let dark = pal.ground == Pal::night().ground;
     let todo_lbl = if open == 1 { " ☐ 1 todo ".to_string() } else { format!(" ☐ {open} todos ") };
-    vec![
+    let mut items = vec![
         (todo_lbl, Hit::Run("todo".into())),
         (format!(" $ {spend:.2} spent "), Hit::Run("cost".into())),
         (" ⎇ git graph ".into(), Hit::Run("graph".into())),
         (" ↧ import ".into(), Hit::Run("import".into())),
         (" ⚭ connect ".into(), Hit::Run("connect".into())),
-        ((if dark { " ☼ " } else { " ☾ " }).into(), Hit::Run((if dark { "day" } else { "night" }).into())),
-    ]
+    ];
+    if app.macvm.installed() {
+        items.push((" ▣ mac vm ".into(), Hit::Run("mac".into())));
+    }
+    items.push(((if dark { " ☼ " } else { " ☾ " }).into(), Hit::Run((if dark { "day" } else { "night" }).into())));
+    items
 }
 
 /// One-row strip of windows for narrow terminals.
@@ -1269,6 +1275,7 @@ enum Body {
     Todo,
     Docs,
     Worktrees,
+    MacVm,
     GitGraph,
     Launcher(usize),
     Empty,
@@ -1400,6 +1407,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         Body::Worktrees => {
             app.body_h = body_r.height;
             draw_worktrees(buf, body_r, app, pal);
+        }
+        Body::MacVm => {
+            app.body_h = body_r.height;
+            draw_macvm(buf, body_r, app, pal);
         }
         Body::GitGraph => {
             app.body_h = body_r.height;
@@ -3621,6 +3632,7 @@ fn draw_image_popup(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
     }
 }
 
+
 fn draw_update_overlay(buf: &mut Buffer, area: Rect, app: &App, pal: &Pal) {
     let Some((clock, progress, title, detail, hint)) = app.update_display() else {
         return;
@@ -3644,6 +3656,7 @@ fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view
             View::Docs { .. } => ("▤", app.docs.open.as_ref().map(|o| if o.title.is_empty() { o.rel.clone() } else { o.title.clone() }).unwrap_or_else(|| "Docs".to_string())),
             View::File => ("▤", app.side_file.as_ref().and_then(|sf| sf.path.file_name()).and_then(|n| n.to_str()).unwrap_or("File").to_string()),
             View::Worktrees { .. } => ("⎇", "Worktrees".to_string()),
+            View::MacVm => ("▣", "Mac VM".to_string()),
             _ => ("$", "Usage".to_string()),
         }
     } else if let Some(j) = lane {
@@ -3731,6 +3744,7 @@ fn dock_tab_label<'a>(app: &'a App, tab: &crate::app::DockTab) -> (&'a str, Stri
         ),
         DockTab::Usage => ("$", "Usage".into()),
         DockTab::Worktrees => ("⎇", "Worktrees".into()),
+        DockTab::MacVm => ("▣", "Mac VM".into()),
     }
 }
 
@@ -5383,6 +5397,7 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     let plain = Style::new().bg(pal.ground).fg(pal.ink);
     buf.set_style(r, plain);
     buf.set_style(Rect::new(r.x, r.y, r.width, 1), header);
+    let spin_idx = (app.step() % 8) as usize;
     let Some(sf) = app.side_file.as_mut() else {
         buf.set_string(r.x + 2, r.y + 1, "No file open", plain.fg(pal.dim));
         return;
@@ -5399,6 +5414,7 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         || (sf.raw_mode && matches!(&sf.preview, Some(Ok(Preview::Doc(d))) if d.raw.is_some()));
     let has_doc_raw = matches!(&sf.preview, Some(Ok(Preview::Web { .. })))
         || matches!(&sf.preview, Some(Ok(Preview::Doc(d))) if d.raw.is_some());
+    let is_live_web = sf.live_web.is_some();
     let is_csv = sf.csv.is_some();
     let is_editing = sf.is_editing();
     let confirm_del = sf.csv.as_ref().and_then(|c| c.confirm_del).is_some();
@@ -5434,6 +5450,7 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     }
     actions.push(("Open externally", "External", Hit::FileSideExternal));
     let status = if sf.dirty { "Unsaved".into() } else if is_editing { "Editing".into() }
+        else if is_live_web { "Live · WebKit".into() }
         else if truncated { "Read-only preview".into() }
         else if let Some(csv) = sf.csv.as_ref().filter(|_| !sf.raw_mode) {
             format!("Table · {}×{}", csv.sheet.rows.len().saturating_sub(1), csv.sheet.col_count())
@@ -5458,9 +5475,106 @@ fn draw_side_file(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
         _ => None,
     };
     if let Some(contents) = raw_doc_text {
+        sf.web_last_rect = None;
         draw_side_text_view(buf, view, &sf.path, contents, &mut sf.layout, &mut sf.scroll, sf.target_line, &mut app.sel_regions, pal);
         return;
     }
+
+    if sf.live_web.is_some() && !sf.raw_mode {
+        if view.height > 1 {
+            let bar = Rect::new(view.x, view.y, view.width, 1);
+            buf.set_style(bar, header);
+            let live = sf.live_web.as_ref().unwrap();
+            let (can_back, can_fwd, loading, focused_input, mobile) =
+                (live.can_back, live.can_forward, live.loading, live.focused_input, live.mobile);
+            let mut bx = bar.x;
+            buf.set_string(bx, bar.y, " ‹ ", header.fg(if can_back { pal.ink } else { pal.dim }));
+            if can_back {
+                app.hits.push((Rect::new(bx, bar.y, 3, 1), Hit::WebBack));
+            }
+            bx += 3;
+            buf.set_string(bx, bar.y, " › ", header.fg(if can_fwd { pal.ink } else { pal.dim }));
+            if can_fwd {
+                app.hits.push((Rect::new(bx, bar.y, 3, 1), Hit::WebForward));
+            }
+            bx += 3;
+            let reload_sym = if loading { format!(" {} ", SPIN[spin_idx]) } else { " ↻ ".into() };
+            buf.set_string(bx, bar.y, &reload_sym, header.fg(if loading { pal.beacon } else { pal.ink }));
+            app.hits.push((Rect::new(bx, bar.y, 3, 1), Hit::WebReload));
+            bx += 3;
+
+            let vp_label = if mobile { " Mobile " } else { " Desktop " };
+            let vp_w = vp_label.width() as u16;
+            let badge = if focused_input { " ⌨ " } else { "" };
+            let badge_w = badge.width() as u16;
+            let right_w = vp_w + badge_w + 1;
+            let url_w = bar.right().saturating_sub(bx + right_w);
+            if url_w >= 8 {
+                let url_rect = Rect::new(bx, bar.y, url_w, 1);
+                if let Some((text, cursor)) = sf.web_url_edit.as_ref() {
+                    if let Some(pos) = draw_popup_input(buf, url_rect, text, *cursor, true, pal) {
+                        sf.caret = Some((pos.x, pos.y));
+                    }
+                } else {
+                    let display = live.display_url();
+                    let status_dot = if live.last_error.is_some() {
+                        ("● ", pal.ember)
+                    } else if loading {
+                        ("● ", pal.beacon)
+                    } else {
+                        ("● ", pal.ok)
+                    };
+                    buf.set_style(url_rect, Style::new().bg(pal.ground).fg(pal.ink));
+                    buf.set_string(url_rect.x + 1, url_rect.y, status_dot.0, Style::new().bg(pal.ground).fg(status_dot.1));
+                    let text_max = url_rect.width.saturating_sub(4) as usize;
+                    let shown = fit(&display, text_max);
+                    buf.set_string(url_rect.x + 3, url_rect.y, shown, Style::new().bg(pal.ground).fg(pal.ink));
+                    app.hits.push((url_rect, Hit::WebUrlEdit));
+                }
+            }
+            if bar.width >= bx.saturating_sub(bar.x) + right_w {
+                let rx = bar.right().saturating_sub(right_w);
+                if badge_w > 0 {
+                    buf.set_string(rx, bar.y, badge, header.fg(pal.beacon).add_modifier(Modifier::BOLD));
+                }
+                let vx = rx + badge_w;
+                let vst = if mobile {
+                    Style::new().bg(pal.beacon).fg(pal.on_light).add_modifier(Modifier::BOLD)
+                } else {
+                    header.fg(pal.dim)
+                };
+                buf.set_string(vx, bar.y, vp_label, vst);
+                app.hits.push((Rect::new(vx, bar.y, vp_w, 1), Hit::WebToggleMobile));
+            }
+        }
+
+        let page = Rect::new(view.x, view.y + 1, view.width, view.height.saturating_sub(1));
+        sf.area = Some(page);
+        let live = sf.live_web.as_mut().unwrap();
+        if live.pic.is_some() {
+            let (fitted, lines) = live.fit_lines(page);
+            sf.web_last_rect = Some(fitted);
+            let y_off = fitted.y.saturating_sub(page.y);
+            for (n, line) in lines.iter().take(fitted.height as usize).enumerate() {
+                buf.set_line(page.x, page.y + y_off + n as u16, line, page.width);
+            }
+            app.hits.push((fitted, Hit::WebClick));
+        } else if let Some(Ok(Preview::Web { picture, .. })) = sf.preview.as_mut() {
+            // Paint the pre-rendered static snapshot immediately while LiveWeb boots its first frame.
+            sf.web_last_rect = None;
+            draw_file_picture(buf, page, picture, true);
+        } else {
+            sf.web_last_rect = None;
+            let msg = if let Some(err) = live.last_error.as_deref() {
+                (format!("Could not load: {}", one_line(err, 120)), plain.fg(pal.ember))
+            } else {
+                (format!("Loading {}…", live.display_url()), plain.fg(pal.dim))
+            };
+            buf.set_string(page.x + 2, page.y + 1, fit(&msg.0, page.width.saturating_sub(4) as usize), msg.1);
+        }
+        return;
+    }
+    sf.web_last_rect = None;
 
     match &mut sf.preview {
         Some(Ok(Preview::Text(text))) => {
@@ -6288,6 +6402,106 @@ fn draw_worktree_confirm_bar(
         }
     }
     *body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
+}
+
+fn draw_macvm(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    use crate::macvm::{State, INSTALL_CMD};
+    if r.height < 4 || r.width < 16 {
+        return;
+    }
+    let header = Style::new().bg(pal.wall).fg(pal.ink);
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    buf.set_style(r, plain);
+    let bar = Rect::new(r.x, r.y, r.width, 1);
+    buf.set_style(bar, header);
+
+    let (dot_col, state_lbl) = match &app.macvm.state {
+        State::NotInstalled => (pal.dim, "not installed"),
+        State::Unknown => (pal.dim, "ready"),
+        State::Stopped => (pal.dim, "stopped"),
+        State::Starting => (pal.beacon, "starting…"),
+        State::Running => (pal.ok, "running"),
+        State::Error(_) => (pal.ember, "error"),
+    };
+    buf.set_string(bar.x + 1, bar.y, "● ", header.fg(dot_col));
+    let title = format!("Mac VM · {state_lbl}");
+    let body = Rect::new(r.x, r.y + 1, r.width, r.height.saturating_sub(1));
+
+    if !app.macvm.installed() {
+        buf.set_string(bar.x + 3, bar.y, fit(&title, bar.width.saturating_sub(16) as usize), header);
+        let btn = " Check again ";
+        let bx = bar.right().saturating_sub(btn.width() as u16 + 1);
+        buf.set_string(bx, bar.y, btn, header.fg(pal.beacon).add_modifier(Modifier::BOLD));
+        app.hits.push((Rect::new(bx, bar.y, btn.width() as u16, 1), Hit::MacVmCheck));
+
+        app.macvm.last_rect = None;
+        let max_w = body.width.saturating_sub(4) as usize;
+        let mut y = body.y + 2;
+        if y < body.bottom() {
+            buf.set_string(body.x + 2, y, fit("terminal-mac is not installed on this Mac.", max_w), plain.add_modifier(Modifier::BOLD));
+            y += 2;
+        }
+        if y < body.bottom() {
+            buf.set_string(body.x + 2, y, fit("Runs an isolated macOS VM inside your sidebar via", max_w), plain.fg(pal.dim));
+            y += 1;
+        }
+        if y < body.bottom() {
+            buf.set_string(body.x + 2, y, fit("Apple's Virtualization framework (Apple Silicon, macOS 14+).", max_w), plain.fg(pal.dim));
+            y += 2;
+        }
+        if y < body.bottom() {
+            buf.set_string(body.x + 2, y, fit("Install command:", max_w), plain.fg(pal.ink));
+            y += 1;
+        }
+        for line in words(INSTALL_CMD, max_w.max(12)) {
+            if y >= body.bottom() { break; }
+            buf.set_string(body.x + 2, y, fit(&line, max_w), Style::new().bg(pal.code_bg).fg(pal.beacon));
+            y += 1;
+        }
+        y += 1;
+        if y < body.bottom() {
+            buf.set_string(body.x + 2, y, fit("After installing, click Check again or run /mac.", max_w), plain.fg(pal.dim));
+        }
+        return;
+    }
+
+    // Header actions when installed
+    let mut rx = bar.right().saturating_sub(1);
+    let mut btns: Vec<(&str, Style, Hit)> = vec![(" ↻ ", header.fg(pal.ink), Hit::MacVmRefresh)];
+    match app.macvm.state {
+        State::Running | State::Starting => btns.push((" Stop ", header.fg(pal.ember), Hit::MacVmStop)),
+        _ => btns.push((" Start ", header.fg(pal.ok).add_modifier(Modifier::BOLD), Hit::MacVmStart)),
+    }
+    for (lbl, st, hit) in btns {
+        let w = lbl.width() as u16;
+        if rx < bar.x + w + 8 { break; }
+        rx -= w;
+        buf.set_string(rx, bar.y, lbl, st);
+        app.hits.push((Rect::new(rx, bar.y, w, 1), hit));
+    }
+    buf.set_string(bar.x + 3, bar.y, fit(&title, rx.saturating_sub(bar.x + 4) as usize), header);
+
+    if app.macvm.pic.is_some() {
+        let (fitted, lines) = app.macvm.fit_lines(body);
+        app.macvm.last_rect = Some(fitted);
+        let y_off = fitted.y.saturating_sub(body.y);
+        for (n, line) in lines.iter().take(fitted.height as usize).enumerate() {
+            buf.set_line(body.x, body.y + y_off + n as u16, line, body.width);
+        }
+        app.hits.push((fitted, Hit::MacVmClick));
+    } else {
+        app.macvm.last_rect = None;
+        let max_w = body.width.saturating_sub(4) as usize;
+        let msg = if let Some(err) = app.macvm.error.as_deref() {
+            (format!("Error: {}", one_line(err, 120)), plain.fg(pal.ember))
+        } else {
+            (one_line(&app.macvm.status_text, 120), plain.fg(pal.dim))
+        };
+        buf.set_string(body.x + 2, body.y + 2, fit(&msg.0, max_w), msg.1);
+        if body.height > 4 {
+            buf.set_string(body.x + 2, body.y + 4, fit("Click Start to boot the VM, or ↻ to refresh.", max_w), plain.fg(pal.dim));
+        }
+    }
 }
 
 fn draw_worktrees(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
@@ -7692,6 +7906,17 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
         }
         View::Chat if app.threads.is_empty() => {
             left = vec![("↧", "Import session", run("import")), ("$", "Usage", run("cost"))];
+        }
+        View::MacVm => {
+            if app.macvm.installed() {
+                left = vec![
+                    ("↻", "Refresh", Hit::MacVmRefresh),
+                    ("▶", "Start", Hit::MacVmStart),
+                    ("■", "Stop", Hit::MacVmStop),
+                ];
+            } else {
+                left = vec![("↻", "Check again", Hit::MacVmCheck)];
+            }
         }
         View::Chat => {}
     }
@@ -11153,7 +11378,7 @@ index 111..222 100644
         );
         if is_web {
             assert!(html_view.contains("WebKit") || html_view.contains("Chromium"), "{html_view}");
-            assert!(html_view.contains("100%"), "{html_view}");
+            assert!(html_view.contains("100%") || html_view.contains("Desktop") || html_view.contains("Mobile"), "{html_view}");
         } else {
             assert!(html_view.contains("Title") && html_view.contains("Body"), "{html_view}");
         }

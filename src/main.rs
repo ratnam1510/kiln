@@ -18,6 +18,8 @@ mod entrance;
 mod pic;
 mod video;
 mod chrome;
+mod computer;
+mod macvm;
 mod octopus;
 mod pix;
 mod scene;
@@ -455,6 +457,7 @@ fn gate_verdict(v: &serde_json::Value) -> Option<String> {
          (a self-contained brief, run_in_background for parallel work) or to another agent with agent_start."
     ))
 }
+
 
 #[cfg(test)]
 mod gate_tests {

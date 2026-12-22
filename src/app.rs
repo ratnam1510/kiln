@@ -82,6 +82,17 @@ pub enum Hit {
     FileSideCsvCell { row: usize, col: usize },
     FileSideTextClick { row: usize, offset: usize, col: u16 },
     FileSideFocus,
+    WebBack,
+    WebForward,
+    WebReload,
+    WebToggleMobile,
+    WebUrlEdit,
+    WebClick,
+    MacVmCheck,
+    MacVmStart,
+    MacVmStop,
+    MacVmRefresh,
+    MacVmClick,
     FileAct(usize),
     RefreshChanges,
     DiffFile(usize),
@@ -846,6 +857,7 @@ pub enum View {
         error: Option<String>,
     },
     GitGraph(Box<GitGraphState>),
+    MacVm,
     File,
 }
 
@@ -957,6 +969,7 @@ pub enum DockTab {
     File,
     Usage,
     Worktrees,
+    MacVm,
 }
 
 /// A right-click menu on a room row.
@@ -1190,6 +1203,9 @@ pub struct SideFile {
     pub discard_armed: bool,
     pub focus: bool,
     pub serial: u64,
+    pub live_web: Option<crate::webshot::LiveWeb>,
+    pub web_url_edit: Option<(String, usize)>,
+    pub web_last_rect: Option<Rect>,
 }
 
 impl SideFile {
@@ -1205,7 +1221,13 @@ impl SideFile {
     }
 
     pub fn is_editing(&self) -> bool {
-        self.edit.is_some() || self.csv.as_ref().is_some_and(|c| c.editing.is_some())
+        self.edit.is_some()
+            || self.web_url_edit.is_some()
+            || self.csv.as_ref().is_some_and(|c| c.editing.is_some())
+    }
+
+    pub fn web_is_live(&self) -> bool {
+        self.live_web.is_some() && !self.raw_mode
     }
 
     pub fn preview_is_pdf(&self) -> bool {
@@ -1213,7 +1235,7 @@ impl SideFile {
     }
 
     pub fn preview_is_web(&self) -> bool {
-        matches!(&self.preview, Some(Ok(crate::explorer::Preview::Web { .. })))
+        self.live_web.is_some() || matches!(&self.preview, Some(Ok(crate::explorer::Preview::Web { .. })))
     }
 }
 
@@ -1576,6 +1598,8 @@ pub struct App {
     pub update_restart: bool,
     /// Active `/swarm` batches waiting for every worker to finish before synthesis.
     swarms: Vec<Swarm>,
+    /// Optional `terminal-mac` isolated macOS VM sidebar panel.
+    pub macvm: crate::macvm::MacVm,
 }
 
 impl App {
@@ -1777,6 +1801,7 @@ impl App {
             update_dismissed: false,
             update_restart: false,
             swarms: Vec::new(),
+            macvm: crate::macvm::MacVm::new(),
         };
         if app.motion_ok && app.welcome {
             app.entrance_at = Some(Instant::now());
@@ -2536,6 +2561,13 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.poll_dirty();
+        if matches!(self.view, View::MacVm) && self.macvm.poll_due() {
+            let under = match self.pal.ground {
+                ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                _ => [15, 16, 17],
+            };
+            self.macvm.refresh_async(under, self.out.clone());
+        }
         self.dirty |= self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(200);
         // Exponential glide on wall time (τ ≈ 55 ms): the same feel at 120 fps or
         // when a frame comes late under load. Snaps when under a line away.
@@ -3461,8 +3493,103 @@ impl App {
             discard_armed: false,
             focus: true,
             serial,
+            live_web: None,
+            web_url_edit: None,
+            web_last_rect: None,
         });
         self.spawn_side_file_load(serial, path, 0);
+    }
+
+    /// Open a live interactive webpage (`.html` file, `localhost:3000`, `:5173`, or URL)
+    /// directly inside kiln's side panel.
+    pub fn open_web_preview(&mut self, raw: &str, full: bool) {
+        let trimmed = raw.trim();
+        let ws = self.workspace_dir().to_path_buf();
+        let as_path = if !trimmed.is_empty() && !trimmed.contains("://") && !trimmed.starts_with(':') {
+            let p = Path::new(trimmed);
+            let cand = if p.is_absolute() { p.to_path_buf() } else { ws.join(p) };
+            cand.is_file().then_some(cand)
+        } else {
+            None
+        };
+        if let Some(path) = as_path {
+            self.open_file_mode(path, None, full);
+            return;
+        }
+        let url = match crate::webshot::normalize_web_url(trimmed) {
+            Ok(u) => u,
+            Err(e) => {
+                self.say(e);
+                return;
+            }
+        };
+        if !crate::webshot::live_supported() {
+            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let _ = std::process::Command::new(opener)
+                .arg(&url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            self.say(format!("opened {url} externally (live preview requires macOS WebKit)"));
+            return;
+        }
+        if self.side_file.as_ref().is_some_and(|sf| sf.dirty || sf.edit.is_some() || sf.csv.as_ref().is_some_and(|c| c.editing.is_some())) {
+            self.say("Finish editing the open file before opening a preview");
+            return;
+        }
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [15, 16, 17],
+        };
+        self.launcher = false;
+        self.split = None;
+        if full {
+            self.replace_workspace_view(View::File);
+        } else {
+            self.view = View::File;
+            self.note_dock(DockTab::File);
+        }
+        self.side_file_serial += 1;
+        let serial = self.side_file_serial;
+        let live = match crate::webshot::LiveWeb::open_url(&url, under, serial, self.out.clone()) {
+            Ok(l) => l,
+            Err(e) => {
+                self.say(format!("could not start live preview: {e}"));
+                return;
+            }
+        };
+        let label = live.display_url();
+        self.side_file = Some(SideFile {
+            from_files: false,
+            owner: self.focused().map(|t| t.meta.id),
+            path: PathBuf::from(&url),
+            rel: label,
+            preview: None,
+            layout: None,
+            scroll: 0,
+            shown_scroll: 0.0,
+            pan_x: 0,
+            shown_pan_x: 0.0,
+            pdf_zoom: 1.0,
+            pdf_max_pan: (0, 0),
+            area: None,
+            caret: None,
+            target_line: None,
+            csv: None,
+            csv_wrap: true,
+            raw_mode: false,
+            full,
+            edit: None,
+            dirty: false,
+            discard_armed: false,
+            focus: true,
+            serial,
+            live_web: Some(live),
+            web_url_edit: None,
+            web_last_rect: None,
+        });
+        self.dirty = true;
     }
 
     fn sync_file_tab(&mut self) {
@@ -3538,6 +3665,10 @@ impl App {
         });
         let Some(url) = url else { return };
         if url.starts_with("http://") || url.starts_with("https://") {
+            if crate::webshot::is_local_web_url(&url) && crate::webshot::live_supported() {
+                self.open_web_preview(&url, false);
+                return;
+            }
             let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
             let _ = std::process::Command::new(opener)
                 .arg(&url)
@@ -3801,6 +3932,122 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let sup = k.modifiers.contains(KeyModifiers::SUPER);
+
+        if sf.web_url_edit.is_some() {
+            if ctrl || alt || sup {
+                return false;
+            }
+            match k.code {
+                KeyCode::Esc => {
+                    sf.web_url_edit = None;
+                    return true;
+                }
+                KeyCode::Enter => {
+                    let (raw, _) = sf.web_url_edit.take().unwrap();
+                    let full = sf.full;
+                    if let Some(live) = sf.live_web.as_mut() {
+                        if let Err(e) = live.navigate(&raw) {
+                            self.say(e);
+                        } else {
+                            sf.rel = live.display_url();
+                        }
+                    } else {
+                        self.open_web_preview(&raw, full);
+                    }
+                    return true;
+                }
+                KeyCode::Left => {
+                    let (text, cur) = sf.web_url_edit.as_mut().unwrap();
+                    let at = floor_char(text, (*cur).min(text.len()));
+                    if let Some(prev) = text[..at].chars().next_back() {
+                        *cur = at - prev.len_utf8();
+                    }
+                    return true;
+                }
+                KeyCode::Right => {
+                    let (text, cur) = sf.web_url_edit.as_mut().unwrap();
+                    let at = floor_char(text, (*cur).min(text.len()));
+                    if let Some(next) = text[at..].chars().next() {
+                        *cur = at + next.len_utf8();
+                    }
+                    return true;
+                }
+                KeyCode::Home => {
+                    sf.web_url_edit.as_mut().unwrap().1 = 0;
+                    return true;
+                }
+                KeyCode::End => {
+                    let (text, cur) = sf.web_url_edit.as_mut().unwrap();
+                    *cur = text.len();
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    let (text, cur) = sf.web_url_edit.as_mut().unwrap();
+                    let at = floor_char(text, (*cur).min(text.len()));
+                    if let Some(prev) = text[..at].chars().next_back() {
+                        let from = at - prev.len_utf8();
+                        text.replace_range(from..at, "");
+                        *cur = from;
+                    }
+                    return true;
+                }
+                KeyCode::Char(c) => {
+                    let (text, cur) = sf.web_url_edit.as_mut().unwrap();
+                    let at = floor_char(text, (*cur).min(text.len()));
+                    text.insert(at, c);
+                    *cur = at + c.len_utf8();
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+
+        if sf.web_is_live() {
+            if ctrl && matches!(k.code, KeyCode::Char('l' | 'L')) {
+                if let Some(live) = sf.live_web.as_ref() {
+                    let u = live.url.clone();
+                    let len = u.len();
+                    sf.web_url_edit = Some((u, len));
+                    return true;
+                }
+            }
+            if let Some(live) = sf.live_web.as_mut() {
+                if live.focused_input && !ctrl && !alt && !sup {
+                    return live.send_key(&k);
+                }
+                if !ctrl && !alt && !sup && (sf.full || self.input.is_empty()) {
+                    match k.code {
+                        KeyCode::Char('r') => {
+                            live.reload();
+                            return true;
+                        }
+                        KeyCode::Char('[') => {
+                            live.back();
+                            return true;
+                        }
+                        KeyCode::Char(']') => {
+                            live.forward();
+                            return true;
+                        }
+                        KeyCode::Char('m') => {
+                            live.toggle_mobile();
+                            return true;
+                        }
+                        KeyCode::Char('g') => {
+                            let u = live.url.clone();
+                            let len = u.len();
+                            sf.web_url_edit = Some((u, len));
+                            return true;
+                        }
+                        KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                        | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+                            return live.send_key(&k);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         if let Some(csv) = &mut sf.csv && !sf.raw_mode && csv.editing.is_some() {
             if ctrl || alt || sup {
@@ -6995,11 +7242,24 @@ impl App {
             }
             Msg::FileContents(Err(e)) => self.say(format!("couldn't copy file contents: {e}")),
             Msg::SideFile(serial, result) => {
+                let under = match self.pal.ground {
+                    ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                    _ => [15, 16, 17],
+                };
+                let out = self.out.clone();
                 if let Some(sf) = self.file_by_serial(serial) {
                     sf.layout = None;
                     sf.edit = None;
                     sf.dirty = false;
                     sf.discard_armed = false;
+                    sf.web_url_edit = None;
+                    sf.web_last_rect = None;
+                    sf.live_web = None;
+                    if matches!(&result, Ok(crate::explorer::Preview::Web { .. })) && crate::webshot::live_supported() {
+                        if let Ok(live) = crate::webshot::LiveWeb::open_file(&sf.path, under, serial, out) {
+                            sf.live_web = Some(live);
+                        }
+                    }
                     sf.csv = match (&result, crate::csv::delim_of(&sf.path)) {
                         (Ok(crate::explorer::Preview::Text(text)), Some(delim)) => {
                             let sheet = crate::csv::Sheet::parse(&text.contents, delim);
@@ -7054,6 +7314,25 @@ impl App {
                     }
                     self.dirty = true;
                 }
+            }
+            Msg::LiveWeb { serial, ev } => {
+                let mut changed_url = None;
+                if let Some(sf) = self.file_by_serial(serial)
+                    && let Some(live) = sf.live_web.as_mut()
+                {
+                    live.apply(ev);
+                    if live.file_path.is_none() {
+                        changed_url = Some(live.display_url());
+                    }
+                    if let Some(u) = changed_url {
+                        sf.rel = u;
+                    }
+                    self.dirty = true;
+                }
+            }
+            Msg::MacVm(ev) => {
+                self.macvm.apply(ev);
+                self.dirty = true;
             }
             Msg::GitDone(id, res) => {
                 let flash = match &res {
@@ -8136,7 +8415,7 @@ impl App {
                 }
                 Action::None
             }
-            View::File => Action::None,
+            View::File | View::MacVm => Action::None,
         };
         match action {
             Action::None => {}
@@ -8839,6 +9118,7 @@ impl App {
             DockTab::File => matches!(self.view, View::File),
             DockTab::Usage => matches!(self.view, View::Usage { .. }),
             DockTab::Worktrees => matches!(self.view, View::Worktrees { .. }),
+            DockTab::MacVm => matches!(self.view, View::MacVm),
         }
     }
 
@@ -8870,6 +9150,7 @@ impl App {
             }
             DockTab::Usage => self.open_usage(),
             DockTab::Worktrees => self.open_worktrees(),
+            DockTab::MacVm => self.open_macvm(),
         }
     }
 
@@ -9731,14 +10012,17 @@ impl App {
     }
 
     fn answer(&mut self, key: char) -> bool {
-        let Some(t) = self.threads.get_mut(self.focus) else { return false };
+        self.answer_at(self.focus, key)
+    }
+
+    fn answer_at(&mut self, idx: usize, key: char) -> bool {
+        let Some(t) = self.threads.get_mut(idx) else { return false };
         let Some(req) = t.approvals.front() else { return false };
         let Some(choice) = req.choices.iter().find(|c| c.key == key).cloned() else { return false };
         let req = t.approvals.pop_front().unwrap();
         if choice.value.as_str() == Some("kiln_full") {
-            let i = self.focus;
-            self.set_auto(i, true);
-            self.auto_answer(i, req);
+            self.set_auto(idx, true);
+            self.auto_answer(idx, req);
             return true;
         }
         if let Some(n) = req.token.get("kiln_python").and_then(|v| v.as_u64()) {
@@ -9749,7 +10033,7 @@ impl App {
             self.tool_answer(n, &choice.value);
             return true;
         }
-        let t = &mut self.threads[self.focus];
+        let t = &mut self.threads[idx];
         // kiln's own question (another agent asked to help): answered here, not by the agent.
         if let Some(n) = req.token.get("kiln_delegate").and_then(|v| v.as_u64()) {
             let always = choice.value.as_str() == Some("always");
@@ -10451,6 +10735,59 @@ impl App {
             let (rows, off) = crate::usage::scan(&crate::store::data_dir());
             let _ = out.send(Msg::Usage(rows, off));
         });
+    }
+
+    pub fn open_macvm(&mut self) {
+        self.welcome = false;
+        self.launcher = false;
+        self.menu = None;
+        self.view = View::MacVm;
+        self.note_dock(DockTab::MacVm);
+        self.macvm.recheck();
+        if self.macvm.installed() && !self.macvm.busy {
+            let under = match self.pal.ground {
+                ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                _ => [15, 16, 17],
+            };
+            self.macvm.refresh_async(under, self.out.clone());
+        }
+        self.dirty = true;
+    }
+
+    pub fn mac_cmd(&mut self, rest: &str) {
+        let arg = rest.trim().to_ascii_lowercase();
+        let under = match self.pal.ground {
+            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+            _ => [15, 16, 17],
+        };
+        match arg.as_str() {
+            "" | "open" | "status" => self.open_macvm(),
+            "refresh" | "shot" => {
+                self.open_macvm();
+                if self.macvm.installed() {
+                    self.macvm.refresh_async(under, self.out.clone());
+                }
+            }
+            "up" | "start" => {
+                self.open_macvm();
+                if self.macvm.installed() {
+                    self.macvm.start_async(self.out.clone());
+                } else {
+                    self.say(format!("install: {}", crate::macvm::INSTALL_CMD));
+                }
+            }
+            "stop" => {
+                self.open_macvm();
+                if self.macvm.installed() {
+                    self.macvm.stop_async(self.out.clone());
+                }
+            }
+            "install" => {
+                self.open_macvm();
+                self.say(format!("run: {}", crate::macvm::INSTALL_CMD));
+            }
+            _ => self.say("usage: /mac [status|up|stop|refresh|install]"),
+        }
     }
 
     pub fn open_worktrees(&mut self) {
@@ -11588,7 +11925,7 @@ impl App {
         }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
-        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_) | Hit::GraphSelect(_) | Hit::GraphFile(_) | Hit::GraphBranchModalCard)).then_some(*r)
+        (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_) | Hit::GraphSelect(_) | Hit::GraphFile(_) | Hit::GraphBranchModalCard | Hit::WebClick | Hit::MacVmClick)).then_some(*r)
     }
 
     pub fn on_event(&mut self, ev: Event) {
@@ -11672,6 +12009,18 @@ impl App {
                     let old = self.hovered_control();
                     self.pointer = Some((m.column, m.row));
                     if old != self.hovered_control() { self.hover_since = Instant::now(); self.dirty = true; }
+                    if matches!(self.view, View::File)
+                        && let Some(sf) = self.side_file.as_mut()
+                        && sf.web_is_live()
+                        && let Some(rect) = sf.web_last_rect
+                        && m.column >= rect.x && m.column < rect.right()
+                        && m.row >= rect.y && m.row < rect.bottom()
+                        && let Some(live) = sf.live_web.as_mut()
+                    {
+                        let nx = ((m.column - rect.x) as f64 + 0.5) / rect.width.max(1) as f64;
+                        let ny = ((m.row - rect.y) as f64 + 0.5) / rect.height.max(1) as f64;
+                        live.hover(nx, ny);
+                    }
                     return;
                 }
                 let hit = |r: &Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
@@ -11766,6 +12115,43 @@ impl App {
                     | MouseEventKind::ScrollLeft
                     | MouseEventKind::ScrollRight => {
                         self.clear_selection();
+                        if matches!(self.view, View::MacVm)
+                            && self.macvm.last_rect.is_some_and(|r| hit(&r))
+                        {
+                            let under = match self.pal.ground {
+                                ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                                _ => [15, 16, 17],
+                            };
+                            let dy = if m.kind == MouseEventKind::ScrollUp { -120 } else { 120 };
+                            self.macvm.scroll_async(dy, under, self.out.clone());
+                            return;
+                        }
+                        if matches!(self.view, View::File)
+                            && self.side_file.as_ref().is_some_and(|sf| sf.web_is_live() && sf.area.is_some_and(|r| hit(&r)))
+                        {
+                            if let Some(live) = self.side_file.as_ref().and_then(|sf| sf.live_web.as_ref()) {
+                                let (dx, dy) = match m.kind {
+                                    MouseEventKind::ScrollUp => (0.0, -96.0),
+                                    MouseEventKind::ScrollDown => (0.0, 96.0),
+                                    MouseEventKind::ScrollLeft => (-96.0, 0.0),
+                                    MouseEventKind::ScrollRight => (96.0, 0.0),
+                                    _ => (0.0, 0.0),
+                                };
+                                live.scroll(dx, dy);
+                            }
+                            return;
+                        }
+                        if matches!(self.view, View::MacVm)
+                            && self.macvm.last_rect.is_some_and(|r| hit(&r))
+                        {
+                            let under = match self.pal.ground {
+                                ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                                _ => [15, 16, 17],
+                            };
+                            let dy = if m.kind == MouseEventKind::ScrollUp { -120 } else { 120 };
+                            self.macvm.scroll_async(dy, under, self.out.clone());
+                            return;
+                        }
                         if matches!(self.view, View::File)
                             && self.side_file.as_ref().is_some_and(|sf| sf.preview_is_pdf() && sf.area.is_some_and(|r| hit(&r)))
                         {
@@ -11817,6 +12203,17 @@ impl App {
                                 files.preview_top = files.preview_top.saturating_add_signed(-d);
                                 return;
                             }
+                        }
+                        if matches!(self.view, View::MacVm)
+                            && self.macvm.last_rect.is_some_and(|r| hit(&r))
+                        {
+                            let under = match self.pal.ground {
+                                ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                                _ => [15, 16, 17],
+                            };
+                            let dy = if m.kind == MouseEventKind::ScrollUp { -120 } else { 120 };
+                            self.macvm.scroll_async(dy, under, self.out.clone());
+                            return;
                         }
                         if matches!(self.view, View::File)
                             && self.side_file.as_ref().and_then(|sf| sf.area).is_some_and(|r| hit(&r))
@@ -12265,7 +12662,7 @@ impl App {
                 Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
                 None => *scroll = (*scroll as isize - d).max(0) as usize,
             },
-            View::Chat => {
+            View::Chat | View::MacVm => {
                 if let Some(t) = self.threads.get_mut(self.focus) {
                     t.scroll = (t.scroll as isize + d).max(0) as usize;
                 }
@@ -14781,8 +15178,98 @@ impl App {
             Hit::FileSideAddRow => self.side_file_add_row(),
             Hit::FileSideDelRow => self.side_file_del_row(),
             Hit::FileSideExternal => {
-                if let Some(path) = self.side_file.as_ref().map(|sf| sf.path.clone()) {
-                    self.open_external_path(&path);
+                if let Some(sf) = self.side_file.as_ref() {
+                    if let Some(live) = sf.live_web.as_ref().filter(|l| l.file_path.is_none() && (l.url.starts_with("http://") || l.url.starts_with("https://"))) {
+                        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                        let _ = std::process::Command::new(opener)
+                            .arg(&live.url)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                    } else {
+                        let path = sf.path.clone();
+                        self.open_external_path(&path);
+                    }
+                }
+            }
+            Hit::WebBack => {
+                if let Some(live) = self.side_file.as_mut().and_then(|sf| sf.live_web.as_mut()) {
+                    live.back();
+                }
+            }
+            Hit::WebForward => {
+                if let Some(live) = self.side_file.as_mut().and_then(|sf| sf.live_web.as_mut()) {
+                    live.forward();
+                }
+            }
+            Hit::WebReload => {
+                if let Some(live) = self.side_file.as_mut().and_then(|sf| sf.live_web.as_mut()) {
+                    live.reload();
+                }
+            }
+            Hit::WebToggleMobile => {
+                if let Some(live) = self.side_file.as_mut().and_then(|sf| sf.live_web.as_mut()) {
+                    live.toggle_mobile();
+                }
+            }
+            Hit::WebUrlEdit => {
+                if let Some(sf) = self.side_file.as_mut() {
+                    let u = sf.live_web.as_ref().map(|l| l.url.clone()).unwrap_or_else(|| sf.path.to_string_lossy().into_owned());
+                    let len = u.len();
+                    sf.web_url_edit = Some((u, len));
+                    sf.focus = true;
+                }
+            }
+            Hit::WebClick => {
+                if let Some(sf) = self.side_file.as_mut() {
+                    sf.focus = true;
+                    sf.web_url_edit = None;
+                    if let (Some(live), Some(rect)) = (sf.live_web.as_ref(), sf.web_last_rect) {
+                        if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
+                            let nx = ((col - rect.x) as f64 + 0.5) / rect.width.max(1) as f64;
+                            let ny = ((row - rect.y) as f64 + 0.5) / rect.height.max(1) as f64;
+                            live.click(nx, ny);
+                        }
+                    }
+                }
+            }
+            Hit::MacVmCheck => {
+                self.macvm.recheck();
+                if self.macvm.installed() {
+                    let under = match self.pal.ground {
+                        ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                        _ => [15, 16, 17],
+                    };
+                    self.macvm.refresh_async(under, self.out.clone());
+                } else {
+                    self.say("terminal-mac still not found on PATH or ~/.local/bin");
+                }
+            }
+            Hit::MacVmStart => {
+                self.macvm.start_async(self.out.clone());
+            }
+            Hit::MacVmStop => {
+                self.macvm.stop_async(self.out.clone());
+            }
+            Hit::MacVmRefresh => {
+                let under = match self.pal.ground {
+                    ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                    _ => [15, 16, 17],
+                };
+                self.macvm.refresh_async(under, self.out.clone());
+            }
+            Hit::MacVmClick => {
+                if let Some(rect) = self.macvm.last_rect {
+                    if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
+                        let nx = ((col - rect.x) as f64 + 0.5) / rect.width.max(1) as f64;
+                        let ny = ((row - rect.y) as f64 + 0.5) / rect.height.max(1) as f64;
+                        let under = match self.pal.ground {
+                            ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                            _ => [15, 16, 17],
+                        };
+                        self.macvm.click_async(nx, ny, under, self.out.clone());
+                    }
                 }
             }
             Hit::FileAct(k) => self.file_act(k),
@@ -15626,6 +16113,14 @@ impl App {
                     self.open_video(&rest);
                 }
             }
+            "preview" => {
+                if rest.is_empty() {
+                    self.say("usage: /preview <url | :port | file.html>  (e.g. /preview 3000)");
+                } else {
+                    self.open_web_preview(&rest, false);
+                }
+            }
+            "mac" => self.mac_cmd(&rest),
             "update" => match rest.as_str() {
                 "" | "now" => self.start_update(false),
                 "preview" | "demo" => self.start_update(true),
@@ -15839,6 +16334,7 @@ impl App {
         });
         self.say(format!("swarm launched: {} ({total} workers)", labels.join(", ")));
     }
+
 }
 
 fn parse_swarm_args(raw: &str, mut is_agent: impl FnMut(&str) -> bool) -> (Vec<String>, Option<usize>, bool, String) {
@@ -17070,6 +17566,7 @@ mod tests {
             update_dismissed: false,
             update_restart: false,
             swarms: Vec::new(),
+            macvm: crate::macvm::MacVm::new(),
         };
         (app, rx)
     }

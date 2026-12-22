@@ -61,6 +61,8 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("day", "", "", "light theme"),
     ("scene", "", "[dusk|dawn|ember|storm|night|aurora|peaks|dunes|sea|mix|next]", "landscape: toggle, pin one, or one per room"),
     ("video", "", "[path]", "play a video in this room (esc stops)"),
+    ("preview", "web", "[url|port|path]", "open a live interactive HTML or localhost preview"),
+    ("mac", "vm", "[status|up|stop|refresh|install]", "open the terminal-mac VM sidebar panel"),
     ("update", "", "[now|check|preview]", "check for updates, preview forge, or upgrade kiln"),
     ("swarm", "", "[agents|xN] [--shared] <task> · status · stop", "run multiple agents in parallel on a task, then synthesize"),
     ("night", "", "", "dark theme"),

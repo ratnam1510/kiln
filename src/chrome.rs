@@ -8,7 +8,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -19,27 +19,48 @@ const PORT: u16 = 9333;
 static TAB: Mutex<Option<String>> = Mutex::new(None);
 static SPAWNED: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static CONSOLE_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static NETWORK_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PENDING_DIALOG: Mutex<Option<String>> = Mutex::new(None);
 
 pub enum Action {
     Snapshot,
+    Browsers,
     Tabs,
     Open(String),
     Goto(String),
     Click(El),
+    DoubleClick(El),
+    RightClick(El),
+    Hover(El),
+    Drag { from: El, to: DragTarget },
     Type { el: El, text: String },
     Press(String),
-    Scroll(i64),
+    Scroll { dx: i64, dy: i64, el: Option<El> },
     Back,
     Forward,
     Reload,
     Text,
-    Shot,
-    Wait { ms: u64, selector: Option<String> },
+    Html(Option<El>),
+    Shot { full_page: bool, el: Option<El> },
+    Wait { ms: u64, selector: Option<String>, text: Option<String> },
     Js(String),
     Close,
     Select { el: El, value: String },
+    Upload { el: El, files: Vec<String> },
+    Dialog { accept: bool, text: Option<String> },
+    Console { clear: bool },
+    Network { failed_only: bool, clear: bool },
+    Cookies,
+    ClearCookies,
+    Viewport { width: u32, height: u32, mobile: bool, scale: f64 },
     Url,
     Title,
+}
+
+pub enum DragTarget {
+    El(El),
+    Point(f64, f64),
 }
 
 pub enum El {
@@ -52,10 +73,27 @@ pub fn parse(a: &Value) -> Result<Action, String> {
     let text = |k: &str, n: usize| a[k].as_str().unwrap_or("").chars().take(n).collect::<String>();
     match action.as_str() {
         "" | "snapshot" | "look" => Ok(Action::Snapshot),
+        "browsers" | "detect" | "engines" => Ok(Action::Browsers),
         "tabs" | "list" => Ok(Action::Tabs),
         "open" => Ok(Action::Open(http_url(a["url"].as_str().unwrap_or(""))?)),
         "goto" | "navigate" | "go" => Ok(Action::Goto(http_url(a["url"].as_str().unwrap_or(""))?)),
         "click" => Ok(Action::Click(el_of(a)?)),
+        "double_click" | "dblclick" => Ok(Action::DoubleClick(el_of(a)?)),
+        "right_click" | "context_click" => Ok(Action::RightClick(el_of(a)?)),
+        "hover" | "move" => Ok(Action::Hover(el_of(a)?)),
+        "drag" => {
+            let from = el_of(a)?;
+            let to = if let Some(n) = a["to_ref"].as_u64().and_then(|v| u32::try_from(v).ok()) {
+                DragTarget::El(El::Ref(n))
+            } else if let Some(s) = a["to_selector"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                DragTarget::El(El::Sel(s.to_string()))
+            } else if let (Some(x), Some(y)) = (a["x"].as_f64(), a["y"].as_f64()) {
+                DragTarget::Point(x, y)
+            } else {
+                return Err("drag needs to_ref, to_selector, or x/y".into());
+            };
+            Ok(Action::Drag { from, to })
+        }
         "type" | "fill" => {
             let body = text("text", 4000);
             if body.is_empty() {
@@ -64,28 +102,35 @@ pub fn parse(a: &Value) -> Result<Action, String> {
             Ok(Action::Type { el: el_of(a)?, text: body })
         }
         "press" | "key" => {
-            let key = text("key", 40);
+            let key = text("key", 60);
             if key.is_empty() {
-                return Err("press needs a key".into());
+                return Err("press needs a key or chord (e.g. 'enter' or 'cmd+k')".into());
             }
             Ok(Action::Press(key))
         }
         "scroll" => {
-            let dy = a["dy"].as_i64().unwrap_or(600);
-            if dy == 0 {
-                return Err("scroll needs dy (positive is down)".into());
+            let dx = a["dx"].as_i64().unwrap_or(0);
+            let dy = a["dy"].as_i64().unwrap_or(if dx == 0 { 600 } else { 0 });
+            if dx == 0 && dy == 0 {
+                return Err("scroll needs dx or dy (positive dy is down)".into());
             }
-            Ok(Action::Scroll(dy))
+            let el = el_of(a).ok();
+            Ok(Action::Scroll { dx, dy, el })
         }
         "back" => Ok(Action::Back),
         "forward" => Ok(Action::Forward),
         "reload" | "refresh" => Ok(Action::Reload),
         "text" | "read" => Ok(Action::Text),
-        "screenshot" | "shot" => Ok(Action::Shot),
+        "html" => Ok(Action::Html(el_of(a).ok())),
+        "screenshot" | "shot" => Ok(Action::Shot {
+            full_page: a["full_page"].as_bool().unwrap_or(false),
+            el: el_of(a).ok(),
+        }),
         "wait" => {
             let ms = a["ms"].as_u64().unwrap_or(1000).min(10_000);
             let selector = a["selector"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            Ok(Action::Wait { ms, selector })
+            let wait_text = a["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            Ok(Action::Wait { ms, selector, text: wait_text })
         }
         "js" | "javascript" | "eval" => {
             let code = text("code", 8000);
@@ -102,9 +147,44 @@ pub fn parse(a: &Value) -> Result<Action, String> {
             }
             Ok(Action::Select { el: el_of(a)?, value })
         }
+        "upload" => {
+            let el = el_of(a)?;
+            let mut files: Vec<String> = a["files"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default();
+            if files.is_empty() {
+                if let Some(p) = a["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    files.push(p.to_string());
+                }
+            }
+            if files.is_empty() {
+                return Err("upload needs files (array of paths) or path".into());
+            }
+            Ok(Action::Upload { el, files })
+        }
+        "dialog" => {
+            let accept = a["accept"].as_bool().unwrap_or(true);
+            let prompt_text = a["text"].as_str().map(str::to_string);
+            Ok(Action::Dialog { accept, text: prompt_text })
+        }
+        "console" => Ok(Action::Console { clear: a["clear"].as_bool().unwrap_or(false) }),
+        "network" => Ok(Action::Network {
+            failed_only: a["failed_only"].as_bool().unwrap_or(false),
+            clear: a["clear"].as_bool().unwrap_or(false),
+        }),
+        "cookies" => Ok(Action::Cookies),
+        "clear_cookies" => Ok(Action::ClearCookies),
+        "viewport" | "resize" => {
+            let width = a["width"].as_u64().unwrap_or(1280).clamp(320, 2560) as u32;
+            let height = a["height"].as_u64().unwrap_or(800).clamp(240, 2000) as u32;
+            let mobile = a["mobile"].as_bool().unwrap_or(false);
+            let scale = a["device_scale"].as_f64().unwrap_or(if mobile { 2.0 } else { 1.0 }).clamp(1.0, 3.0);
+            Ok(Action::Viewport { width, height, mobile, scale })
+        }
         "url" => Ok(Action::Url),
         "title" => Ok(Action::Title),
-        _ => Err("action is snapshot, open, goto, click, type, press, scroll, back, forward, reload, tabs, text, screenshot, select, wait, js, or close".into()),
+        _ => Err("action is snapshot, browsers, open, goto, click, double_click, right_click, hover, drag, type, press, scroll, back, forward, reload, tabs, text, html, screenshot, select, upload, dialog, console, network, cookies, clear_cookies, viewport, wait, js, url, title, or close".into()),
     }
 }
 
@@ -112,6 +192,7 @@ pub fn run(a: &Value) -> Result<String, String> {
     let tab = num_of(a, "tab");
     let out = match parse(a)? {
         Action::Snapshot => snapshot(tab)?,
+        Action::Browsers => format_browsers(),
         Action::Tabs => tabs()?,
         Action::Open(url) => open_tab(&url)?,
         Action::Goto(url) => on_page(tab, |ws| {
@@ -119,7 +200,25 @@ pub fn run(a: &Value) -> Result<String, String> {
             snap(ws)
         })?,
         Action::Click(el) => on_page(tab, |ws| {
-            click(ws, &el)?;
+            click_with(ws, &el, "left", 1)?;
+            wait_settle(ws);
+            snap(ws)
+        })?,
+        Action::DoubleClick(el) => on_page(tab, |ws| {
+            click_with(ws, &el, "left", 2)?;
+            wait_settle(ws);
+            snap(ws)
+        })?,
+        Action::RightClick(el) => on_page(tab, |ws| {
+            click_with(ws, &el, "right", 1)?;
+            snap(ws)
+        })?,
+        Action::Hover(el) => on_page(tab, |ws| {
+            hover_el(ws, &el)?;
+            snap(ws)
+        })?,
+        Action::Drag { from, to } => on_page(tab, |ws| {
+            drag_el(ws, &from, &to)?;
             wait_settle(ws);
             snap(ws)
         })?,
@@ -132,8 +231,8 @@ pub fn run(a: &Value) -> Result<String, String> {
             wait_settle(ws);
             snap(ws)
         })?,
-        Action::Scroll(dy) => on_page(tab, |ws| {
-            scroll(ws, dy)?;
+        Action::Scroll { dx, dy, el } => on_page(tab, |ws| {
+            scroll(ws, dx, dy, el.as_ref())?;
             snap(ws)
         })?,
         Action::Back => on_page(tab, |ws| {
@@ -155,9 +254,17 @@ pub fn run(a: &Value) -> Result<String, String> {
             let v = eval(ws, "(document.body && document.body.innerText || '').slice(0, 8000)")?;
             Ok(v.as_str().unwrap_or("").to_string())
         })?,
-        Action::Shot => on_page(tab, screenshot)?,
-        Action::Wait { ms, selector } => on_page(tab, |ws| {
-            wait_for(ws, ms, selector.as_deref())?;
+        Action::Html(el) => on_page(tab, |ws| {
+            let expr = match el {
+                Some(ref target) => format!("(() => {{ const e = {}; return e ? e.outerHTML.slice(0, 10000) : ''; }})()", el_js(target)),
+                None => "document.documentElement.outerHTML.slice(0, 10000)".into(),
+            };
+            let v = eval(ws, &expr)?;
+            Ok(v.as_str().unwrap_or("").to_string())
+        })?,
+        Action::Shot { full_page, el } => on_page(tab, |ws| screenshot(ws, full_page, el.as_ref()))?,
+        Action::Wait { ms, selector, text } => on_page(tab, |ws| {
+            wait_for(ws, ms, selector.as_deref(), text.as_deref())?;
             snap(ws)
         })?,
         Action::Js(code) => on_page(tab, |ws| {
@@ -167,6 +274,66 @@ pub fn run(a: &Value) -> Result<String, String> {
         Action::Close => close_current(tab)?,
         Action::Select { el, value } => on_page(tab, |ws| {
             select(ws, &el, &value)?;
+            snap(ws)
+        })?,
+        Action::Upload { el, files } => on_page(tab, |ws| {
+            upload_files(ws, &el, &files)?;
+            snap(ws)
+        })?,
+        Action::Dialog { accept, text } => on_page(tab, |ws| {
+            let mut params = json!({"accept": accept});
+            if let Some(t) = text {
+                params["promptText"] = json!(t);
+            }
+            ws.call("Page.handleJavaScriptDialog", params)?;
+            *PENDING_DIALOG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            snap(ws)
+        })?,
+        Action::Console { clear } => {
+            let mut log = CONSOLE_LOG.lock().unwrap_or_else(|e| e.into_inner());
+            let out = if log.is_empty() { "(no console messages)".into() } else { log.join("\n") };
+            if clear {
+                log.clear();
+            }
+            out
+        }
+        Action::Network { failed_only, clear } => {
+            let mut log = NETWORK_LOG.lock().unwrap_or_else(|e| e.into_inner());
+            let lines: Vec<&str> = log
+                .iter()
+                .map(String::as_str)
+                .filter(|l| !failed_only || l.starts_with("[4") || l.starts_with("[5") || l.starts_with("[ERR"))
+                .collect();
+            let out = if lines.is_empty() { "(no matching network requests)".into() } else { lines.join("\n") };
+            if clear {
+                log.clear();
+            }
+            out
+        }
+        Action::Cookies => on_page(tab, |ws| {
+            let v = ws.call("Network.getCookies", json!({}))?;
+            let mut out = String::new();
+            for c in v["cookies"].as_array().into_iter().flatten() {
+                out.push_str(&format!(
+                    "{}={} (domain={} path={} httpOnly={})\n",
+                    c["name"].as_str().unwrap_or(""),
+                    c["value"].as_str().unwrap_or("").chars().take(60).collect::<String>(),
+                    c["domain"].as_str().unwrap_or(""),
+                    c["path"].as_str().unwrap_or(""),
+                    c["httpOnly"].as_bool().unwrap_or(false),
+                ));
+            }
+            Ok(if out.is_empty() { "(no cookies)".into() } else { out.trim_end().to_string() })
+        })?,
+        Action::ClearCookies => on_page(tab, |ws| {
+            ws.call("Network.clearBrowserCookies", json!({}))?;
+            Ok("cookies cleared".into())
+        })?,
+        Action::Viewport { width, height, mobile, scale } => on_page(tab, |ws| {
+            ws.call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile}),
+            )?;
             snap(ws)
         })?,
         Action::Url => on_page(tab, |ws| {
@@ -232,6 +399,8 @@ fn on_page<T>(tab: Option<u32>, f: impl FnOnce(&mut Ws) -> Result<T, String>) ->
     let mut ws = Ws::connect(&page.ws)?;
     ws.call("Page.enable", json!({}))?;
     ws.call("Runtime.enable", json!({}))?;
+    let _ = ws.call("Network.enable", json!({}));
+    let _ = ws.call("DOM.enable", json!({}));
     let _ = ws.call("Page.bringToFront", json!({}));
     remember(&page.id);
     f(&mut ws)
@@ -290,6 +459,8 @@ fn open_tab(url: &str) -> Result<String, String> {
     let mut ws = Ws::connect(&page.ws)?;
     ws.call("Page.enable", json!({}))?;
     ws.call("Runtime.enable", json!({}))?;
+    let _ = ws.call("Network.enable", json!({}));
+    let _ = ws.call("DOM.enable", json!({}));
     let _ = ws.call("Page.bringToFront", json!({}));
     let here = eval(&mut ws, "location.href").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     if here != url {
@@ -396,21 +567,222 @@ fn profile_dir() -> PathBuf {
 }
 
 fn browser_bin() -> Result<PathBuf, String> {
-    const APPS: [&str; 7] = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        "/Applications/Arc.app/Contents/MacOS/Arc",
-        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-        "/Applications/ego lite.app/Contents/MacOS/ego lite",
-    ];
-    for c in APPS {
-        if Path::new(c).is_file() {
-            return Ok(PathBuf::from(c));
+    if let Ok(custom) = std::env::var("KILN_BROWSER_BIN") {
+        let p = PathBuf::from(custom.trim());
+        if p.is_file() {
+            return Ok(p);
         }
     }
-    Err("Install Google Chrome so kiln can drive a tab".into())
+    if let Some(found) = discover_cdp_browsers().into_iter().next() {
+        return Ok(found.1);
+    }
+    let clis = discover_agent_browsers();
+    if !clis.is_empty() {
+        let names: Vec<String> = clis
+            .iter()
+            .map(|b| match &b.guide_cmd {
+                Some(g) => format!("{} (`{g}`)", b.name),
+                None => b.name.clone(),
+            })
+            .collect();
+        return Err(format!(
+            "No Chromium CDP browser found (set KILN_BROWSER_BIN or install Chrome/Chromium/Brave/Edge/ego lite). Available agent browser CLIs: {}",
+            names.join(", ")
+        ));
+    }
+    Err("No Chromium browser found. Set KILN_BROWSER_BIN or install Chrome, Chromium, Brave, Edge, Arc, Vivaldi, or ego lite.".into())
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentBrowser {
+    pub name: String,
+    pub path: PathBuf,
+    pub guide_cmd: Option<String>,
+    pub skill_path: Option<PathBuf>,
+}
+
+fn find_in_path_or_local(bin: &str) -> Option<PathBuf> {
+    if let Some(pv) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&pv) {
+            let cand = dir.join(bin);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let exe = dir.join(format!("{bin}.exe"));
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".local/bin", "bin", ".cargo/bin", ".npm-global/bin"] {
+            let cand = home.join(rel).join(bin);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_skill_file(skill_names: &[&str]) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let roots = [
+        home.join(".agents/skills"),
+        home.join(".claude/skills"),
+        home.join(".cursor/skills"),
+        home.join(".config/kiln/skills"),
+    ];
+    for root in roots {
+        for name in skill_names {
+            let p = root.join(name).join("SKILL.md");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Detect installed agent-friendly browser CLIs and their matching skill guides
+/// (Aside, ego lite / ego-browser, terminal-browser, agent-browser, Playwright, etc.).
+pub fn discover_agent_browsers() -> Vec<AgentBrowser> {
+    let specs: &[(&str, &str, Option<&str>, &[&str])] = &[
+        ("aside", "aside", Some("aside guide"), &["aside-browser", "aside"]),
+        ("ego-browser", "ego-browser", Some("ego-browser skill"), &["ego-browser", "ego-lite"]),
+        ("terminal-browser", "terminal-browser", None, &["terminal-browser"]),
+        ("agent-browser", "agent-browser", None, &["agent-browser"]),
+    ];
+    let mut out = Vec::new();
+    for &(name, bin, guide, skills) in specs {
+        if let Some(path) = find_in_path_or_local(bin) {
+            out.push(AgentBrowser {
+                name: name.to_string(),
+                path,
+                guide_cmd: guide.map(str::to_string),
+                skill_path: find_skill_file(skills),
+            });
+        }
+    }
+    out
+}
+
+/// Detect installed Chromium-family browsers capable of CDP automation across OSes.
+pub fn discover_cdp_browsers() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        const APPS: &[(&str, &str)] = &[
+            ("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            ("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ("Arc", "/Applications/Arc.app/Contents/MacOS/Arc"),
+            ("Vivaldi", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"),
+            ("Opera", "/Applications/Opera.app/Contents/MacOS/Opera"),
+            ("Google Chrome Canary", "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+            ("ego lite", "/Applications/ego lite.app/Contents/MacOS/ego lite"),
+        ];
+        for &(name, path) in APPS {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                out.push((name.to_string(), p));
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            for &(name, rel) in &[
+                ("Google Chrome", "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                ("ego lite", "Applications/ego lite.app/Contents/MacOS/ego lite"),
+                ("Brave Browser", "Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ] {
+                let p = home.join(rel);
+                if p.is_file() && !out.iter().any(|(_, e)| e == &p) {
+                    out.push((name.to_string(), p));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const BINS: &[(&str, &str)] = &[
+            ("Google Chrome", "google-chrome"),
+            ("Google Chrome", "google-chrome-stable"),
+            ("Chromium", "chromium"),
+            ("Chromium", "chromium-browser"),
+            ("Brave Browser", "brave-browser"),
+            ("Microsoft Edge", "microsoft-edge"),
+            ("Vivaldi", "vivaldi"),
+            ("Opera", "opera"),
+            ("ego lite", "ego-lite"),
+        ];
+        for &(name, bin) in BINS {
+            if let Some(p) = find_in_path_or_local(bin) {
+                if !out.iter().any(|(_, e)| e == &p) {
+                    out.push((name.to_string(), p));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let roots = [
+            std::env::var_os("ProgramFiles").map(PathBuf::from),
+            std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        ];
+        const RELS: &[(&str, &str)] = &[
+            ("Google Chrome", r"Google\Chrome\Application\chrome.exe"),
+            ("Microsoft Edge", r"Microsoft\Edge\Application\msedge.exe"),
+            ("Brave Browser", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ("Vivaldi", r"Vivaldi\Application\vivaldi.exe"),
+            ("Chromium", r"Chromium\Application\chrome.exe"),
+        ];
+        for root in roots.into_iter().flatten() {
+            for &(name, rel) in RELS {
+                let p = root.join(rel);
+                if p.is_file() && !out.iter().any(|(_, e)| e == &p) {
+                    out.push((name.to_string(), p));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn format_browsers() -> String {
+    let mut out = String::new();
+    let agents = discover_agent_browsers();
+    if !agents.is_empty() {
+        out.push_str("Agent browser CLIs (prefer these via their skill guide):\n");
+        for b in &agents {
+            out.push_str(&format!("- {} ({})", b.name, b.path.display()));
+            if let Some(g) = &b.guide_cmd {
+                out.push_str(&format!(" · run `{g}`"));
+            }
+            if let Some(s) = &b.skill_path {
+                out.push_str(&format!(" · skill {}", s.display()));
+            }
+            out.push('\n');
+        }
+    }
+    let cdps = discover_cdp_browsers();
+    if !cdps.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("CDP-compatible browsers (driven by this tool):\n");
+        for (name, p) in &cdps {
+            out.push_str(&format!("- {name} ({})\n", p.display()));
+        }
+    }
+    if out.is_empty() {
+        "No browser CLIs or Chromium CDP browsers detected. Install Aside, ego lite, Chrome, Chromium, Brave, or Edge (or set KILN_BROWSER_BIN).".into()
+    } else {
+        out.trim_end().to_string()
+    }
 }
 
 fn http_new(url: &str) -> Result<String, String> {
@@ -533,6 +905,7 @@ impl Ws {
             let text = self.next_text()?;
             let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             if v["id"].as_u64() != Some(id) {
+                record_cdp_event(&v);
                 continue;
             }
             if let Some(err) = v.get("error") {
@@ -685,41 +1058,139 @@ fn wait_settle(ws: &mut Ws) {
     }
 }
 
-fn wait_for(ws: &mut Ws, ms: u64, selector: Option<&str>) -> Result<(), String> {
-    let Some(sel) = selector else {
+fn wait_for(ws: &mut Ws, ms: u64, selector: Option<&str>, text: Option<&str>) -> Result<(), String> {
+    if selector.is_none() && text.is_none() {
         std::thread::sleep(Duration::from_millis(ms));
         return Ok(());
-    };
-    let expr = format!("(() => !!document.querySelector({}))()", serde_json::to_string(sel).unwrap_or_default());
+    }
     let start = Instant::now();
     let limit = Duration::from_millis(ms.max(200));
     while start.elapsed() < limit {
-        if eval(ws, &expr).ok().and_then(|v| v.as_bool()) == Some(true) {
+        let sel_ok = match selector {
+            Some(sel) => {
+                let expr = format!("(() => !!document.querySelector({}))()", serde_json::to_string(sel).unwrap_or_default());
+                eval(ws, &expr).ok().and_then(|v| v.as_bool()) == Some(true)
+            }
+            None => true,
+        };
+        let text_ok = match text {
+            Some(want) => {
+                let expr = format!(
+                    "(() => ((document.body && document.body.innerText) || '').includes({}))()",
+                    serde_json::to_string(want).unwrap_or_default()
+                );
+                eval(ws, &expr).ok().and_then(|v| v.as_bool()) == Some(true)
+            }
+            None => true,
+        };
+        if sel_ok && text_ok {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(80));
     }
-    Err("that selector is not on the page yet".into())
+    if selector.is_some() {
+        Err("that selector is not on the page yet".into())
+    } else {
+        Err("that text is not on the page yet".into())
+    }
+}
+
+fn push_ring(buf: &Mutex<Vec<String>>, line: String) {
+    let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 150 {
+        let drop_n = g.len() - 149;
+        g.drain(..drop_n);
+    }
+    g.push(line);
+}
+
+fn record_cdp_event(v: &Value) {
+    let method = v["method"].as_str().unwrap_or("");
+    let params = &v["params"];
+    match method {
+        "Runtime.consoleAPICalled" => {
+            let kind = params["type"].as_str().unwrap_or("log");
+            let args: Vec<String> = params["args"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| {
+                    a["value"]
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| a["description"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| a["value"].to_string())
+                })
+                .collect();
+            push_ring(&CONSOLE_LOG, format!("[{kind}] {}", args.join(" ")));
+        }
+        "Runtime.exceptionThrown" => {
+            let d = &params["exceptionDetails"];
+            let msg = d["exception"]["description"]
+                .as_str()
+                .or_else(|| d["text"].as_str())
+                .unwrap_or("exception");
+            push_ring(&CONSOLE_LOG, format!("[error] {msg}"));
+        }
+        "Network.responseReceived" => {
+            let r = &params["response"];
+            let status = r["status"].as_u64().unwrap_or(0);
+            let url = r["url"].as_str().unwrap_or("");
+            let rtype = params["type"].as_str().unwrap_or("");
+            if !url.is_empty() && !url.starts_with("data:") {
+                push_ring(&NETWORK_LOG, format!("[{status}] {rtype} {url}"));
+            }
+        }
+        "Network.loadingFailed" => {
+            let err = params["errorText"].as_str().unwrap_or("failed");
+            let rtype = params["type"].as_str().unwrap_or("");
+            push_ring(&NETWORK_LOG, format!("[ERR] {rtype} {err}"));
+        }
+        "Page.javascriptDialogOpening" => {
+            let kind = params["type"].as_str().unwrap_or("alert");
+            let msg = params["message"].as_str().unwrap_or("");
+            *PENDING_DIALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{kind}: {msg}"));
+        }
+        "Page.javascriptDialogClosed" => {
+            *PENDING_DIALOG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        _ => {}
+    }
 }
 
 const SNAP_JS: &str = r#"(() => {
   const sel = 'a,button,input,textarea,select,summary,h1,h2,h3,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="combobox"],[role="searchbox"],[role="switch"],[contenteditable="true"]';
   const nodes = [];
   let n = 0;
-  for (const el of document.querySelectorAll(sel)) {
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) continue;
-    const cs = getComputedStyle(el);
-    if (cs.visibility === 'hidden' || cs.display === 'none') continue;
-    const role = el.getAttribute('role') || el.tagName.toLowerCase();
-    let name = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || '';
-    if (!name) name = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
-    name = name.slice(0, 80);
-    el.setAttribute('data-kiln-ref', String(n));
-    nodes.push({ref:n, role, name});
-    n++;
-    if (n >= 120) break;
+  function collect(root) {
+    if (!root || n >= 120) return;
+    let els = [];
+    try { els = root.querySelectorAll(sel); } catch (_) {}
+    for (const el of els) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      const cs = getComputedStyle(el);
+      if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+      const role = el.getAttribute('role') || el.tagName.toLowerCase();
+      let name = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || '';
+      if (!name) name = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
+      name = name.slice(0, 80);
+      el.setAttribute('data-kiln-ref', String(n));
+      nodes.push({ref:n, role, name});
+      n++;
+      if (n >= 120) return;
+    }
+    let all = [];
+    try { all = root.querySelectorAll('*'); } catch (_) {}
+    for (const el of all) {
+      if (n >= 120) return;
+      if (el.shadowRoot) collect(el.shadowRoot);
+      if (el.tagName === 'IFRAME') {
+        try { if (el.contentDocument) collect(el.contentDocument); } catch (_) {}
+      }
+    }
   }
+  collect(document);
   const text = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 600);
   return {url: location.href, title: document.title, nodes, text};
 })()"#;
@@ -762,30 +1233,73 @@ pub(crate) fn format_page(v: &Value) -> String {
         out.push_str(text);
         out.push('\n');
     }
+    if let Some(d) = PENDING_DIALOG.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        out.push_str(&format!("\n[OPEN DIALOG] {d} (respond with action=dialog, accept=true/false)\n"));
+    }
     out
 }
 
-fn el_js(el: &El) -> String {
-    match el {
-        El::Ref(n) => format!("document.querySelector('[data-kiln-ref=\"{n}\"]')"),
-        El::Sel(s) => format!("document.querySelector({})", serde_json::to_string(s).unwrap_or_default()),
-    }
-}
-
-fn click(ws: &mut Ws, el: &El) -> Result<(), String> {
+fn el_center(ws: &mut Ws, el: &El) -> Result<(f64, f64), String> {
     let expr = format!(
         "(() => {{ const el = {}; if (!el) return {{ok:false, error:'no such control. snapshot the page again'}}; el.scrollIntoView({{block:'center', inline:'nearest'}}); const r = el.getBoundingClientRect(); if (r.width < 1 || r.height < 1) return {{ok:false, error:'that control is not visible'}}; return {{ok:true, x:r.left + r.width/2, y:r.top + r.height/2}}; }})()",
         el_js(el)
     );
     let v = eval(ws, &expr)?;
     if v["ok"].as_bool() != Some(true) {
-        return Err(v["error"].as_str().unwrap_or("could not click").to_string());
+        return Err(v["error"].as_str().unwrap_or("element not found").to_string());
     }
-    let x = v["x"].as_f64().unwrap_or(0.0);
-    let y = v["y"].as_f64().unwrap_or(0.0);
-    for typ in ["mousePressed", "mouseReleased"] {
-        ws.call("Input.dispatchMouseEvent", json!({"type": typ, "x": x, "y": y, "button": "left", "clickCount": 1}))?;
+    Ok((v["x"].as_f64().unwrap_or(0.0), v["y"].as_f64().unwrap_or(0.0)))
+}
+
+fn click_with(ws: &mut Ws, el: &El, button: &str, click_count: u32) -> Result<(), String> {
+    let (x, y) = el_center(ws, el)?;
+    ws.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}))?;
+    for c in 1..=click_count {
+        for typ in ["mousePressed", "mouseReleased"] {
+            ws.call(
+                "Input.dispatchMouseEvent",
+                json!({"type": typ, "x": x, "y": y, "button": button, "clickCount": c}),
+            )?;
+        }
     }
+    Ok(())
+}
+
+fn hover_el(ws: &mut Ws, el: &El) -> Result<(), String> {
+    let (x, y) = el_center(ws, el)?;
+    ws.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}))?;
+    Ok(())
+}
+
+fn drag_el(ws: &mut Ws, from: &El, to: &DragTarget) -> Result<(), String> {
+    let (x0, y0) = el_center(ws, from)?;
+    let (x1, y1) = match to {
+        DragTarget::El(target) => el_center(ws, target)?,
+        DragTarget::Point(x, y) => (*x, *y),
+    };
+    ws.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x0, "y": y0}))?;
+    ws.call("Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": x0, "y": y0, "button": "left", "clickCount": 1}))?;
+    let steps = 12;
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let x = x0 + (x1 - x0) * t;
+        let y = y0 + (y1 - y0) * t;
+        ws.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y, "buttons": 1}))?;
+    }
+    ws.call("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": x1, "y": y1, "button": "left", "clickCount": 1}))?;
+    Ok(())
+}
+
+fn upload_files(ws: &mut Ws, el: &El, files: &[String]) -> Result<(), String> {
+    let sel = match el {
+        El::Ref(n) => format!("[data-kiln-ref=\"{n}\"]"),
+        El::Sel(s) => s.clone(),
+    };
+    let doc = ws.call("DOM.getDocument", json!({"depth": 1}))?;
+    let root_id = doc["root"]["nodeId"].as_u64().ok_or("could not get document root")?;
+    let q = ws.call("DOM.querySelector", json!({"nodeId": root_id, "selector": sel}))?;
+    let node_id = q["nodeId"].as_u64().filter(|n| *n > 0).ok_or("file input not found; snapshot again")?;
+    ws.call("DOM.setFileInputFiles", json!({"nodeId": node_id, "files": files}))?;
     Ok(())
 }
 
@@ -818,9 +1332,34 @@ fn select(ws: &mut Ws, el: &El, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn press(ws: &mut Ws, name: &str) -> Result<(), String> {
-    let name = name.trim().to_ascii_lowercase();
-    if name.chars().count() == 1 && name != " " {
+fn el_js(el: &El) -> String {
+    match el {
+        El::Ref(n) => format!("document.querySelector('[data-kiln-ref=\"{n}\"]')"),
+        El::Sel(s) => format!("document.querySelector({})", serde_json::to_string(s).unwrap_or_default()),
+    }
+}
+
+fn parse_cdp_chord(raw: &str) -> Result<(String, i64), String> {
+    let parts: Vec<&str> = raw.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("press needs a key".into());
+    }
+    let mut mods = 0i64;
+    for p in &parts[..parts.len() - 1] {
+        match p.to_ascii_lowercase().as_str() {
+            "alt" | "opt" | "option" => mods |= 1,
+            "ctrl" | "control" => mods |= 2,
+            "cmd" | "command" | "meta" | "super" => mods |= 4,
+            "shift" => mods |= 8,
+            other => return Err(format!("unknown modifier: {other}")),
+        }
+    }
+    Ok((parts[parts.len() - 1].to_ascii_lowercase(), mods))
+}
+
+fn press(ws: &mut Ws, raw: &str) -> Result<(), String> {
+    let (name, mods) = parse_cdp_chord(raw)?;
+    if name.chars().count() == 1 && name != " " && mods == 0 {
         let ch = name.chars().next().unwrap().to_string();
         ws.call("Input.insertText", json!({"text": ch}))?;
         return Ok(());
@@ -831,36 +1370,74 @@ fn press(ws: &mut Ws, name: &str) -> Result<(), String> {
         "escape" | "esc" => ("Escape", "Escape", 27),
         "backspace" => ("Backspace", "Backspace", 8),
         "delete" => ("Delete", "Delete", 46),
+        "home" => ("Home", "Home", 36),
+        "end" => ("End", "End", 35),
+        "pageup" | "page_up" => ("PageUp", "PageUp", 33),
+        "pagedown" | "page_down" => ("PageDown", "PageDown", 34),
         "arrowup" | "up" => ("ArrowUp", "ArrowUp", 38),
         "arrowdown" | "down" => ("ArrowDown", "ArrowDown", 40),
         "arrowleft" | "left" => ("ArrowLeft", "ArrowLeft", 37),
         "arrowright" | "right" => ("ArrowRight", "ArrowRight", 39),
         "space" => (" ", "Space", 32),
-        _ => return Err("press needs enter, tab, escape, backspace, delete, an arrow, space, or one character".into()),
+        "f1" => ("F1", "F1", 112), "f2" => ("F2", "F2", 113), "f3" => ("F3", "F3", 114),
+        "f4" => ("F4", "F4", 115), "f5" => ("F5", "F5", 116), "f6" => ("F6", "F6", 117),
+        "f7" => ("F7", "F7", 118), "f8" => ("F8", "F8", 119), "f9" => ("F9", "F9", 120),
+        "f10" => ("F10", "F10", 121), "f11" => ("F11", "F11", 122), "f12" => ("F12", "F12", 123),
+        s if s.chars().count() == 1 && s.is_ascii() => {
+            let c = s.chars().next().unwrap().to_ascii_uppercase();
+            let code_s = format!("Key{c}");
+            for typ in ["keyDown", "keyUp"] {
+                ws.call(
+                    "Input.dispatchKeyEvent",
+                    json!({"type": typ, "key": s, "code": code_s, "modifiers": mods, "windowsVirtualKeyCode": c as u32, "nativeVirtualKeyCode": c as u32}),
+                )?;
+            }
+            return Ok(());
+        }
+        _ => return Err("press needs enter, tab, escape, backspace, delete, home, end, pageup, pagedown, f1-f12, an arrow, space, one character, or a chord like cmd+k".into()),
     };
     for typ in ["keyDown", "keyUp"] {
         ws.call(
             "Input.dispatchKeyEvent",
-            json!({"type": typ, "key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}),
+            json!({"type": typ, "key": key, "code": code, "modifiers": mods, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}),
         )?;
     }
     Ok(())
 }
 
-fn scroll(ws: &mut Ws, dy: i64) -> Result<(), String> {
-    let _ = ws.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": 400, "y": 300, "deltaX": 0, "deltaY": dy}));
-    eval(ws, &format!("window.scrollBy(0, {dy})"))?;
+fn scroll(ws: &mut Ws, dx: i64, dy: i64, el: Option<&El>) -> Result<(), String> {
+    if let Some(target) = el {
+        let (x, y) = el_center(ws, target)?;
+        let _ = ws.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}));
+        let expr = format!("(() => {{ const e = {}; if (e) e.scrollBy({dx}, {dy}); }})()", el_js(target));
+        let _ = eval(ws, &expr);
+        return Ok(());
+    }
+    let _ = ws.call("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": 400, "y": 300, "deltaX": dx, "deltaY": dy}));
+    eval(ws, &format!("window.scrollBy({dx}, {dy})"))?;
     Ok(())
 }
 
-fn screenshot(ws: &mut Ws) -> Result<String, String> {
-    let metrics = ws.call("Page.getLayoutMetrics", json!({}))?;
-    let w = metrics["cssLayoutViewport"]["clientWidth"].as_f64().unwrap_or(1200.0).clamp(320.0, 1400.0);
-    let h = metrics["cssLayoutViewport"]["clientHeight"].as_f64().unwrap_or(800.0).clamp(240.0, 1000.0);
-    let shot = ws.call(
-        "Page.captureScreenshot",
-        json!({"format": "jpeg", "quality": 50, "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 1}}),
-    )?;
+fn screenshot(ws: &mut Ws, full_page: bool, el: Option<&El>) -> Result<String, String> {
+    let params = if let Some(target) = el {
+        let expr = format!(
+            "(() => {{ const e = {}; if (!e) return null; e.scrollIntoView({{block:'center'}}); const r = e.getBoundingClientRect(); return {{x:r.left+scrollX,y:r.top+scrollY,width:Math.max(1,r.width),height:Math.max(1,r.height),scale:1}}; }})()",
+            el_js(target)
+        );
+        let clip = eval(ws, &expr)?;
+        if clip.is_null() {
+            return Err("screenshot target not found".into());
+        }
+        json!({"format": "jpeg", "quality": 65, "clip": clip, "captureBeyondViewport": true})
+    } else if full_page {
+        json!({"format": "jpeg", "quality": 55, "captureBeyondViewport": true})
+    } else {
+        let metrics = ws.call("Page.getLayoutMetrics", json!({}))?;
+        let w = metrics["cssLayoutViewport"]["clientWidth"].as_f64().unwrap_or(1200.0).clamp(320.0, 1400.0);
+        let h = metrics["cssLayoutViewport"]["clientHeight"].as_f64().unwrap_or(800.0).clamp(240.0, 1000.0);
+        json!({"format": "jpeg", "quality": 55, "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 1}})
+    };
+    let shot = ws.call("Page.captureScreenshot", params)?;
     let b64 = shot["data"].as_str().ok_or_else(|| "no screenshot".to_string())?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| format!("screenshot: {e}"))?;
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -910,6 +1487,36 @@ mod tests {
         assert!(s.contains("[0] link \"More\""), "{s}");
         assert!(s.contains("[1] button"), "{s}");
         assert!(s.contains("https://example.com"), "{s}");
+    }
+
+    #[test]
+    fn browser_discovery_runs_cleanly_and_reports_clis() {
+        let out = format_browsers();
+        assert!(!out.is_empty(), "expected non-empty browser discovery output");
+        // Ensure every detected agent browser has an existing binary path.
+        for b in discover_agent_browsers() {
+            assert!(b.path.is_file(), "missing binary for {}", b.name);
+        }
+    }
+
+    #[test]
+    fn parses_new_browser_actions_and_chords() {
+        assert!(matches!(parse(&json!({"action": "browsers"})).unwrap(), Action::Browsers));
+        assert!(matches!(parse(&json!({"action": "hover", "ref": 1})).unwrap(), Action::Hover(El::Ref(1))));
+        assert!(matches!(parse(&json!({"action": "double_click", "ref": 2})).unwrap(), Action::DoubleClick(El::Ref(2))));
+        assert!(matches!(parse(&json!({"action": "right_click", "selector": "#menu"})).unwrap(), Action::RightClick(El::Sel(_))));
+        assert!(matches!(parse(&json!({"action": "drag", "ref": 1, "to_ref": 3})).unwrap(), Action::Drag { .. }));
+        assert!(matches!(parse(&json!({"action": "upload", "ref": 4, "path": "/tmp/a.png"})).unwrap(), Action::Upload { .. }));
+        assert!(parse(&json!({"action": "upload", "ref": 4})).is_err());
+        assert!(matches!(parse(&json!({"action": "dialog", "accept": false})).unwrap(), Action::Dialog { accept: false, .. }));
+        assert!(matches!(parse(&json!({"action": "console", "clear": true})).unwrap(), Action::Console { clear: true }));
+        assert!(matches!(parse(&json!({"action": "network", "failed_only": true})).unwrap(), Action::Network { failed_only: true, .. }));
+        assert!(matches!(parse(&json!({"action": "viewport", "width": 390, "height": 844, "mobile": true})).unwrap(), Action::Viewport { width: 390, height: 844, mobile: true, .. }));
+        assert!(matches!(parse(&json!({"action": "screenshot", "full_page": true})).unwrap(), Action::Shot { full_page: true, .. }));
+        assert!(matches!(parse(&json!({"action": "cookies"})).unwrap(), Action::Cookies));
+        assert_eq!(parse_cdp_chord("cmd+shift+p").unwrap(), ("p".into(), 4 | 8));
+        assert_eq!(parse_cdp_chord("ctrl+c").unwrap(), ("c".into(), 2));
+        assert!(parse_cdp_chord("nope+a").is_err());
     }
 
     #[test]
