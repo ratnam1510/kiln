@@ -32,6 +32,15 @@
   <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.500"/><path d="M3.500 12h17M12 3.500c5 5 5 12 0 17-5-5-5-12 0-17z"/></symbol>
   <symbol id="prompt" viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M12.500 17.500H19"/></symbol>
   <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.500"/><path d="M12 7v5.300l3.300 2"/></symbol>
+  <symbol id="kit" viewBox="0 0 24 24"><rect x="4" y="4" width="6.500" height="6.500" rx="2"/><rect x="13.500" y="4" width="6.500" height="6.500" rx="2"/><rect x="4" y="13.500" width="6.500" height="6.500" rx="2"/><rect x="13.500" y="13.500" width="6.500" height="6.500" rx="2"/></symbol>
+  <symbol id="todo-list" viewBox="0 0 24 24"><path d="M4 6.500l1.500 1.500L8.500 5M4 16l1.500 1.500 3-3M12 6.500h8M12 16h8"/></symbol>
+  <symbol id="folder" viewBox="0 0 24 24"><path d="M3.500 7.500a2 2 0 012-2h4l2 2.500h7a2 2 0 012 2v7.500a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/></symbol>
+  <symbol id="branch" viewBox="0 0 24 24"><circle cx="7" cy="6" r="2.300"/><circle cx="7" cy="18" r="2.300"/><circle cx="17" cy="8" r="2.300"/><path d="M7 8.300v7.400M17 10.300c0 4-10 2-10 5.400"/></symbol>
+  <symbol id="graph" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v6M12 15v6"/></symbol>
+  <symbol id="chart" viewBox="0 0 24 24"><path d="M5 20v-7M12 20V5M19 20v-10"/></symbol>
+  <symbol id="box" viewBox="0 0 24 24"><path d="M4 8.500h16V18a2 2 0 01-2 2H6a2 2 0 01-2-2zM3 4.500h18v4H3zM10 12.500h4"/></symbol>
+  <symbol id="pause" viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path d="M8 5.500v13l10-6.500z"/></symbol>
   <symbol id="x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
   <symbol id="side" viewBox="0 0 24 24"><rect x="3.500" y="4.500" width="17" height="15" rx="3"/><path d="M9.500 4.500v15"/></symbol>
   <symbol id="hills" viewBox="0 0 24 24"><path d="M2.500 19l6.200-9.500 4 6 2.600-3.700L21.500 19z"/><circle cx="16.500" cy="6.500" r="2"/></symbol>
@@ -56,23 +65,30 @@
       <a class="pill" href="#/devices"><span class="dot"></span><span class="computer">Computer</span></a>
       <button class="round" popovertarget="places" aria-label="Change the scenery"><svg class="i"><use href="#hills"/></svg></button><button class="round theme" aria-label="Switch between light and dark"><svg class="i moon"><use href="#moon"/></svg><svg class="i sun"><use href="#sun"/></svg></button></div>
       <canvas class="piece" id="group" aria-hidden="true"></canvas><div id="spots"></div><div class="off" id="tag">Needs you</div></div>
-    <div class="slab"><label id="find" hidden><svg class="i"><use href="#lens"/></svg><input type="search" aria-label="Find a room" placeholder="Find a room"></label><div id="list"></div>
+    <div class="slab"><nav id="quick" aria-label="Tools" hidden><a class="btn" href="#/room/0/search">Search</a><a class="btn" href="#/room/0/todo">Todo<b class="count" id="todos" hidden></b></a><button class="btn" popovertarget="toolbox">More</button></nav><label id="find" hidden><svg class="i"><use href="#lens"/></svg><input type="search" aria-label="Find a room" placeholder="Find a room"></label><div id="list"></div>
     <div id="dock"><a class="btn main fab" href="#/new"><svg class="i"><use href="#plus"/></svg><span class="sr">New chat</span></a></div></div>
   </section>
 
   <section class="view" id="room" aria-label="Room">
-    <div class="bar"><a class="round back" href="#/rooms" aria-label="Back to rooms"><svg class="i"><use href="#back"/></svg></a><div class="over"><h1 tabindex="-1" id="room-h"></h1><small id="room-dir"></small></div><span class="gap"></span><a class="pill" id="todiff"></a><button class="round" id="more" popovertarget="menu" aria-label="Room options"><svg class="i"><use href="#dots"/></svg></button></div>
+    <div class="bar"><a class="round back" href="#/rooms" aria-label="Back to rooms"><svg class="i"><use href="#back"/></svg></a><div class="over"><h1 tabindex="-1" id="room-h"></h1><small id="room-dir"></small></div><span class="gap"></span><a class="pill" id="todiff"></a><button class="round" id="kit-open" popovertarget="toolbox" aria-label="Tools" hidden><svg class="i"><use href="#kit"/></svg></button><button class="round" id="more" popovertarget="menu" aria-label="Room options"><svg class="i"><use href="#dots"/></svg></button></div>
     <div class="sky"><div class="now over" id="now" aria-live="polite"></div><span class="foot"></span><canvas class="piece" aria-hidden="true"></canvas></div>
-    <div class="slab"><div id="scroll"><div class="talk"><button id="older" class="btn quiet" hidden>Show earlier messages</button><div id="talk"></div><div id="ask"></div><div id="plan"></div><div id="away"></div></div></div>
+    <div class="slab"><div id="scroll"><div class="talk"><button id="older" class="btn quiet" hidden>Show earlier messages</button><div id="talk"></div><div id="ask"></div><div id="cards"></div><div id="plan"></div><div id="away"></div></div></div>
     <button id="latest" class="pill" hidden><svg class="i"><use href="#down"/></svg><span>Latest</span></button>
-    <div class="composer"><div id="queue"></div><form id="say"><div id="pics"></div><button type="button" class="round" id="attach" aria-label="Attach an image"><svg class="i"><use href="#clip"/></svg></button><textarea id="text" rows="1" aria-label="Message"></textarea><button type="button" id="brain" popovertarget="models"></button><button type="button" id="when" hidden></button><input type="file" id="pick" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden><button id="go" aria-label="Send"><svg class="i send"><use href="#up"/></svg><span><svg class="i"><use href="#square"/></svg>Stop</span></button></form></div></div>
+    <div class="composer"><div id="drive"></div><div id="queue"></div><form id="say"><div id="slash" role="listbox" aria-label="Commands" hidden></div><div id="pics"></div><button type="button" class="round" id="attach" aria-label="Attach an image"><svg class="i"><use href="#clip"/></svg></button><textarea id="text" rows="1" aria-label="Message"></textarea><button type="button" id="brain" popovertarget="models"></button><button type="button" id="when" hidden></button><input type="file" id="pick" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden><button id="go" aria-label="Send"><svg class="i send"><use href="#up"/></svg><span><svg class="i"><use href="#square"/></svg>Stop</span></button></form></div></div>
   </section>
 
   <section class="view" id="changes" aria-label="Changes">
-    <div id="grip" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of changes"></div>
-    <div class="slab"><header><a class="round back" id="diff-back" aria-label="Back to the room"><svg class="i"><use href="#back"/></svg></a><h1 tabindex="-1">Changes</h1><p id="total"></p><button id="scope" class="btn" hidden></button><button class="round" id="shut" aria-label="Close changes"><svg class="i"><use href="#x"/></svg></button></header>
+    <div class="grip" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of changes"></div>
+    <div class="slab"><header><a class="round back" id="diff-back" aria-label="Back to the room"><svg class="i"><use href="#back"/></svg></a><h1 tabindex="-1">Changes</h1><p id="total"></p><button id="scope" class="btn" hidden></button><button class="round shut" id="shut" aria-label="Close changes"><svg class="i"><use href="#x"/></svg></button></header>
     <div class="work"><button id="which" aria-expanded="false" aria-controls="files"></button><div class="files" id="files"></div>
-    <pre class="diff" id="diff" tabindex="0" aria-label="Changed lines"></pre></div></div>
+    <pre class="diff" id="diff" tabindex="0" aria-label="Changed lines"></pre></div>
+    <form id="ship" hidden><input id="ship-text" aria-label="Commit message" placeholder="Commit message, for all changes" autocomplete="off"><button class="btn main">Commit</button><button type="button" class="btn" data-ship="push">Push</button><button type="button" class="btn" data-ship="pr">Pull request</button></form></div>
+  </section>
+
+  <section class="view" id="tool" aria-labelledby="tool-h">
+    <div class="grip" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of this panel"></div>
+    <div class="slab"><header><a class="round back" id="tool-back" aria-label="Back"><svg class="i"><use href="#back"/></svg></a><h1 tabindex="-1" id="tool-h"></h1><p id="tool-note"></p><button class="round shut" id="tool-shut" aria-label="Close"><svg class="i"><use href="#x"/></svg></button></header>
+    <div id="tool-bar" hidden></div><div id="tool-body"></div></div>
   </section>
 
   <section class="view" id="new" aria-label="New chat">
@@ -88,6 +104,7 @@
 <div id="places" popover aria-label="Scenery"></div>
 <div id="models" popover aria-label="Model and effort"></div>
 <div id="menu" popover></div>
+<div id="toolbox" popover aria-label="Tools"></div>
 <div id="line" role="status" hidden><span class="arc"></span>Reconnecting to your computer</div>
 <div id="flash"></div>
 <div id="toast" role="status"></div>

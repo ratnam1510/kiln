@@ -487,6 +487,15 @@ what they say. As with any website, you trust the page it serves; its code is
 in `web/` and the relay's in `relay/`. To run your own, deploy `relay/` and set
 `KILN_RELAY` to its address.
 
+**Commands and tools.** Type `/` in the message box for the same commands as
+here. They run in the room open in the browser and leave the terminal where it
+was. The Tools button opens todos, search, files, changes, worktrees, the git
+graph, usage, standing agents, folders, archived rooms, connections and imports.
+Text files can be edited there, and Changes can commit, push and open a pull
+request. `/quit`, `/split`, `/mac`, `/video`, `/preview` and connecting Linear
+or Slack work only in the terminal. A `/remote view` link opens no files and
+changes nothing.
+
 **Asleep or offline.** The page still opens and shows your recent rooms. What
 you write waits at the relay, encrypted, for up to a week, and goes to its room
 when the computer is back.

@@ -34,7 +34,7 @@ impl Kind {
         }
     }
     /// Read in pages (PDFium or a format reader), rather than as a text file.
-    fn paged(self) -> bool {
+    pub fn paged(self) -> bool {
         matches!(self, Kind::Pdf | Kind::Book | Kind::Office)
     }
 }

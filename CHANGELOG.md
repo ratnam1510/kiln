@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.9
+
+- **The rest of kiln, in your browser.** Type `/` in the message box for every command, with your own prompts, arguments and aliases. A command runs in the room you have open there, answers there, and leaves the terminal's room, view and half-typed message alone.
+- New panels beside the chat, or a page each on a phone: Todo with reminders, Search across every conversation (it opens the exact spot, and brings back archived rooms), Files and documents, Worktrees, Git graph with each commit's diff, Usage, Standing agents, Folders, Archived, Connections, Import, and Commands. The new Tools button has them all.
+- Text files can be edited and saved from the browser; a save is refused if the file changed since you opened it. Any file up to 40 MB can be saved to the device you are on. Files outside the room's folder, and git's own, are never served.
+- Commit, push and open a pull request under Changes. Loops and goals show above the message box with pause and stop. Questions from standing agents can be answered from the browser, and reminders appear there too.
+- Deleting a room, removing or merging a worktree, full access, autopilot and `/update now` ask first. `/quit`, `/split`, `/mac`, `/video` and `/preview` stay in the terminal, and Linear and Slack keys are only ever typed there. View-only links open no files and change nothing.
+- Fixed: a side panel ran past the edge of windows narrower than 1184 px; starting or archiving a room from the browser could clear what was typed in the terminal; removing the worktree you were working in left its room pointing at the deleted folder.
+
 ## 0.1.8
 
 - **kiln in your browser.** `/remote` shows a QR code that opens your rooms on a phone or any computer at [kiln.jpdz.app](https://kiln.jpdz.app): live replies, thinking and tool steps, approvals, diffs (side by side when there is room), images, plans, queued messages, new chats, and model and effort. Each room has the landscape it has in the terminal, redrawn for the web, with light and dark themes.

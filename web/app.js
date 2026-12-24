@@ -4,6 +4,7 @@ import { Land, LANDS } from "./land.js";
 import mode from "./mode.js";
 import { Kiln, fingerprint, name, use } from "./net.js";
 import { Line, computers, pair as pairThrough } from "./relay.js";
+import * as tools from "./tools.js";
 import { Talk, clock, code, esc, files as parseDiff, icon } from "./talk.js";
 
 const $ = (q, el = document) => el.querySelector(q);
@@ -65,11 +66,12 @@ function daylight(s, ms = 1100) {
 const CANVAS = { pair: "#pair .piece", rooms: "#group", room: "#room .piece", new: "#new .piece", home: "#devices .home" };
 const scene = (id) => (scenes[id] ??= new Scene($(CANVAS[id])));
 for (const b of document.querySelectorAll(".theme")) {
-  b.onclick = () => {
-    root.dataset.theme = dark() ? "light" : "dark";
-    localStorage.setItem("kiln-theme", root.dataset.theme);
-    nightfall(1100);
-  };
+  b.onclick = () => theme(dark() ? "light" : "dark");
+}
+function theme(t) {
+  root.dataset.theme = t;
+  localStorage.setItem("kiln-theme", t);
+  nightfall(1100);
 }
 function nightfall(ms) {
   $('meta[name="theme-color"]').content = dark() ? "#0C1220" : "#A6C8EA";
@@ -109,12 +111,14 @@ const mark = () => { for (const b of document.querySelectorAll("[data-place]")) 
 mark();
 $("#places").onclick = (e) => {
   const b = e.target.closest("[data-place]");
-  if (!b) return;
-  chosen = b.dataset.place;
+  if (b) scenery(b.dataset.place);
+};
+function scenery(name) {
+  chosen = name;
   chosen ? localStorage.setItem("kiln-place", chosen) : localStorage.removeItem("kiln-place");
   mark();
   travel(route.id || route.page);
-};
+}
 
 /* ---- the room list -------------------------------------------------------- */
 const thumb = (r) => `<span class="thumb" data-thumb="${r.id}">${["working", "approval", "done", "idle"].map((s) => `<img alt="" src="pieces/${form(r)}-${s}.webp" class="${s === look(r) ? "on" : ""}">`).join("")}</span>`;
@@ -122,6 +126,7 @@ function about(r) {
   const a = nameOf(r.agent), dir = many ? `, ${r.dir}` : "";
   if (kiln.asleep) return esc(`${a}${dir}, ${r.state === "working" ? "paused" : ago(r.updated)}`);
   if (r.state === "approval") return `<span class="need">${esc(a)} needs you</span>`;
+  if (kiln.state.cards?.some((c) => c.room === r.id)) return `<span class="need">${esc(a)} has a question</span>`;
   if (r.state === "working") return `<span class="ember"></span>${esc(a + dir)}, working`;
   if (r.state === "failed") return `<span class="bad">${esc(a)} hit a problem</span>`;
   return esc(`${a}${dir}, ${r.state === "idle" ? "new" : ago(r.updated)}`);
@@ -220,7 +225,7 @@ const openRoom = async (r) => {
   head();
   if (!same) {
     stuck = true; sent = null;
-    $("#text").value = kept(`draft-${r.id}`) || ""; pics = []; drawPics();
+    $("#text").value = kept(`draft-${r.id}`) || ""; pics = []; drawPics(); slash.hide(); drawCards();
     const have = kiln.room();
     talk.clear(); $("#ask").replaceChildren(); $("#plan").replaceChildren(); $("#queue").replaceChildren(); $("#older").hidden = true; asked = "";
     if (have.ready) drawRoom(true); else $("#talk").innerHTML = `<div class="item loading" aria-label="Loading"><i></i><i></i><i></i></div>`;
@@ -271,7 +276,7 @@ function drawRoom(fresh) {
   if (sent) $("#talk").append(sent.el);
   $("#older").hidden = !r.from;
   settleLeft();
-  drawAsk(r.meta); drawPlan(r.meta); drawQueue(r.meta); head(); composer(); drawAway();
+  drawAsk(r.meta); drawPlan(r.meta); drawQueue(r.meta); drawDrive(r.meta); drawCards(); head(); composer(); drawAway();
   follow();
 }
 
@@ -347,6 +352,24 @@ function drawQueue(m) {
   box.dataset.is = key;
   box.innerHTML = m.queue.map((q, i) => `<div class="next">${icon("clock")}<span>${esc(q.text)}</span><span class="soft">next</span>${kiln.readonly ? "" : `<button type="button" data-unqueue="${i}" aria-label="Take back this message">${icon("x")}</button>`}</div>`).join("");
 }
+/** A loop or goal that keeps this room going. */
+function drawDrive(m) {
+  const d = m.drive, box = $("#drive"), key = JSON.stringify([d, kiln.readonly]);
+  if (box.dataset.is === key) return;
+  box.dataset.is = key;
+  const at = !d ? "" : d.paused ? "paused" : d.next ? `next at ${new Date(d.next * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "";
+  box.innerHTML = d ? `<div class="next">${icon("spark")}<span title="${esc(d.text)}">${d.kind === "loop" ? "Loop" : "Goal"}: ${esc(d.text)}</span><span class="soft">${[`${d.n} of ${d.of}`, at].filter(Boolean).join(", ")}</span>${kiln.readonly ? "" : `<button type="button" data-drive="${d.paused ? "resume" : "pause"}" aria-label="${d.paused ? "Resume" : "Pause"}">${icon(d.paused ? "play" : "pause")}</button><button type="button" data-drive="stop" aria-label="Stop the ${d.kind}">${icon("x")}</button>`}</div>` : "";
+}
+$("#drive").onclick = (e) => { const b = e.target.closest("[data-drive]"); if (b) tools.run(`/${kiln.room().meta.drive?.kind || "loop"} ${b.dataset.drive}`); };
+/** Questions a standing agent left, in the room they came from. */
+function drawCards() {
+  const mine = (kiln.state?.cards || []).filter((c) => c.room === current?.id), box = $("#cards"), key = JSON.stringify([mine, kiln.readonly]);
+  if (box.dataset.is === key) return;
+  box.dataset.is = key;
+  box.innerHTML = mine.map((c) => tools.cardHtml(c)).join("");
+  if (mine.length) follow();
+}
+$("#cards").onclick = (e) => { const b = e.target.closest("[data-card]"); if (b) tools.card(b); };
 $("#queue").onclick = async (e) => {
   const b = e.target.closest("[data-unqueue]");
   if (!b) return;
@@ -377,6 +400,11 @@ $("#say").onsubmit = async (e) => {
   const r = current, text = $("#text").value.trim(), images = pics.map((p) => p.path);
   if ($("#go").disabled) return;
   if (!text && !images.length) { $("#go").disabled = true; try { await kiln.act("stop"); } catch (err) { toast(err.message); } return composer(); }
+  if (able() && !images.length && tools.isCommand(text)) {
+    write(""); slash.hide();
+    if (!(await tools.run(text)) && current?.id === r.id && !$("#text").value) write(text);
+    return;
+  }
   const once = name();
   if (kiln.asleep) return leave(r, text, once);
   const room = kiln.room(), was = pics;
@@ -396,8 +424,11 @@ $("#say").onsubmit = async (e) => {
     toast(err.message);
   }
 };
-$("#text").oninput = () => { const v = $("#text").value; v ? localStorage.setItem(`kiln-draft-${current.id}`, v) : localStorage.removeItem(`kiln-draft-${current.id}`); composer(); };
-$("#text").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover: hover)").matches) { e.preventDefault(); $("#say").requestSubmit(); } };
+$("#text").oninput = () => { const v = $("#text").value; v ? localStorage.setItem(`kiln-draft-${current.id}`, v) : localStorage.removeItem(`kiln-draft-${current.id}`); composer(); slash.look(); };
+const slash = new tools.Slash($("#slash"), $("#text"));
+/** Put words in the message box as if they had been typed. */
+function write(text, focus) { $("#text").value = text; $("#text").dispatchEvent(new Event("input")); if (focus) { $("#text").focus(); $("#text").setSelectionRange(text.length, text.length); } }
+$("#text").onkeydown = (e) => { if (slash.key(e)) { e.preventDefault(); return; } if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover: hover)").matches) { e.preventDefault(); $("#say").requestSubmit(); } };
 $("#attach").onclick = () => $("#pick").click();
 $("#pick").onchange = (e) => { take([...e.target.files]); e.target.value = ""; };
 $("#text").onpaste = (e) => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); take(f); } };
@@ -475,7 +506,8 @@ $("#models").onclick = async (e) => {
 $("#menu").addEventListener("beforetoggle", (e) => {
   if (e.newState !== "open") return;
   const m = kiln.room()?.meta, no = kiln.readonly || current.helper ? "disabled" : "";
-  $("#menu").innerHTML = `<button class="opt" data-do="rename" ${no}>Rename</button><button class="opt" data-do="auto" ${no}><span>Full access<small>${m?.auto ? "On: this room never asks before it acts" : "Off: kiln asks before risky steps"}</small></span></button><button class="opt no" data-do="archive" ${no}>Archive</button>`;
+  hang($("#menu"), $("#more"));
+  $("#menu").innerHTML = `${m?.modes?.length ? `<p class="soft modes">On in this room: ${esc(m.modes.join(", "))}</p>` : ""}<button class="opt" data-do="rename" ${no}>Rename</button><button class="opt" data-do="auto" ${no}><span>Full access<small>${m?.auto ? "On: this room never asks before it acts" : "Off: kiln asks before risky steps"}</small></span></button><button class="opt no" data-do="archive" ${no}>Archive</button>`;
 });
 $("#menu").onclick = async (e) => {
   const w = e.target.closest("[data-do]")?.dataset.do, r = current, m = kiln.room()?.meta;
@@ -484,7 +516,7 @@ $("#menu").onclick = async (e) => {
   try {
     if (w === "rename") { const t = prompt("Room name", r.title); if (t?.trim()) await kiln.act("rename", { text: t }); }
     if (w === "auto") { if (!m.auto && !confirm(`Let ${nameOf(r.agent)} run commands and change files in this room without asking?`)) return; await kiln.act("auto", { on: !m.auto }); toast(m.auto ? "kiln will ask first again" : "Full access is on"); }
-    if (w === "archive") { if (!confirm(`Archive \u201c${r.title}\u201d? You can bring it back in kiln with /archived.`)) return; await kiln.act("archive"); go("#/rooms"); toast("Archived"); }
+    if (w === "archive") { if (!confirm(`Archive \u201c${r.title}\u201d? You can bring it back from Archived.`)) return; mine = r.id; await kiln.act("archive"); go("#/rooms"); toast("Archived"); }
   } catch (err) { toast(err.message); }
 };
 
@@ -510,6 +542,7 @@ function wantDiff() {
     const now = parseDiff(v.diff);
     if (JSON.stringify(now) === JSON.stringify(FILES) && FILES.length) return;
     FILES = now;
+    $("#ship").hidden = !able() || kiln.readonly || !!v.why;
     $("#total").innerHTML = FILES.length ? `${FILES.length} ${FILES.length === 1 ? "file" : "files"}, ${stat(FILES.reduce((n, f) => n + f.add, 0), FILES.reduce((n, f) => n + f.del, 0))}` : "";
     if (!FILES.length) { $("#files").replaceChildren(); $("#which").replaceChildren(); return blank(v.why || (turn ? "The last turn changed nothing." : "Nothing has changed since the last commit.")); }
     $("#site").classList.toggle("small", FILES.length < 2);
@@ -517,6 +550,12 @@ function wantDiff() {
     const at = $("#diff").scrollTop, i = Math.max(0, FILES.findIndex((f) => f.f === was));
     file(i, FILES[i].f === was); if (FILES[i].f === was) $("#diff").scrollTop = at;
   }, first ? 0 : 600);
+}
+$("#ship").onsubmit = async (e) => { e.preventDefault(); const f = $("#ship-text"), t = f.value.trim(); if (!t) return f.focus(); if (await ship(e.submitter, `/commit ${t}`)) f.value = ""; };
+$("#ship").onclick = (e) => { const b = e.target.closest("[data-ship]"); if (b) ship(b, `/${b.dataset.ship}`); };
+async function ship(b, line) {
+  for (const x of $("#ship").querySelectorAll("button")) x.disabled = true;
+  try { return await tools.run(line); } finally { for (const x of $("#ship").querySelectorAll("button")) x.disabled = false; diffKey = ""; wantDiff(); }
 }
 $("#scope").onclick = () => { turn = !turn; wantDiff(); };
 $("#which").onclick = () => $("#which").setAttribute("aria-expanded", String($("#which").getAttribute("aria-expanded") !== "true"));
@@ -691,39 +730,45 @@ function toast(s) {
 // Open by default where chat and code both fit; after that it is whatever you last chose.
 const kept = (k) => localStorage.getItem(`kiln-${k}`);
 const diffOpen = () => (kept("changes") ?? (innerWidth >= 1280 ? "open" : "shut")) === "open";
-const folded = () => (kept("rooms") ?? (innerWidth < 1560 && diffOpen() && current ? "fold" : "full")) === "fold";
+const tight = () => innerWidth < 1200 && $("#site").classList.contains("three"); // three full columns would not fit
+const folded = () => tight() || (kept("rooms") ?? (innerWidth < 1560 && (diffOpen() || panel) && current ? "fold" : "full")) === "fold";
 function bench() {
   const f = folded();
-  $("#site").classList.toggle("folded", f);
+  $("#site").classList.toggle("folded", f); $("#narrow").disabled = tight();
   $("#narrow").setAttribute("aria-expanded", String(!f)); $("#narrow").setAttribute("aria-label", f ? "Show the room list" : "Fold the room list");
 }
 $("#narrow").onclick = () => { localStorage.setItem("kiln-rooms", folded() ? "full" : "fold"); bench(); };
-function changes(open) { localStorage.setItem("kiln-changes", open ? "open" : "shut"); if (route.page === "changes" && !open) go(`#/room/${route.id}`, false); show(route); if (open) $("#changes h1").focus({ preventScroll: true }); else $("#todiff").focus({ preventScroll: true }); }
+function changes(open) { if (!tools.mayLeave()) return; panel = null; if (route.page === "tool" && current) { history.pushState(null, "", `#/room/${current.id}`); route = parse(); } localStorage.setItem("kiln-changes", open ? "open" : "shut"); if (route.page === "changes" && !open) go(`#/room/${route.id}`, false); show(route); if (open) $("#changes h1").focus({ preventScroll: true }); else $("#todiff").focus({ preventScroll: true }); }
 $("#shut").onclick = () => changes(false);
 const setDiff = (w) => { w ? $("#site").style.setProperty("--diff", `${Math.round(w)}px`) : $("#site").style.removeProperty("--diff"); w ? localStorage.setItem("kiln-diff", Math.round(w)) : localStorage.removeItem("kiln-diff"); };
 if (kept("diff")) setDiff(+kept("diff"));
 const span = () => { const pad = 48 + 16, side = $("#rooms").offsetWidth; return [380, innerWidth - side - 420 - pad]; };
 const resize = (w) => { const [lo, hi] = span(); setDiff(Math.min(hi, Math.max(lo, w))); };
-$("#grip").onpointerdown = (e) => {
-  e.preventDefault(); $("#grip").setPointerCapture(e.pointerId); root.classList.add("dragging");
-  let x = e.clientX, width = $("#changes").offsetWidth;
-  $("#grip").onpointermove = (m) => { // panels are centred, so while there is spare room the edge moves half as far as the width
+for (const grip of document.querySelectorAll(".grip")) {
+const panelNow = grip.parentElement;
+grip.onpointerdown = (e) => {
+  e.preventDefault(); grip.setPointerCapture(e.pointerId); root.classList.add("dragging");
+  let x = e.clientX, width = panelNow.offsetWidth;
+  grip.onpointermove = (m) => { // panels are centred, so while there is spare room the edge moves half as far as the width
     const loose = $("#rooms").getBoundingClientRect().left > 18, dx = (x - m.clientX) * (loose ? 2 : 1);
     const [lo, hi] = span();
     x = m.clientX; width = Math.min(hi, Math.max(lo, width + dx)); setDiff(width);
   };
-  $("#grip").onpointerup = $("#grip").onpointercancel = () => { $("#grip").onpointermove = null; root.classList.remove("dragging"); };
+  grip.onpointerup = grip.onpointercancel = () => { grip.onpointermove = null; root.classList.remove("dragging"); };
 };
-$("#grip").ondblclick = () => setDiff(0);
-$("#grip").onkeydown = (e) => { const d = { ArrowLeft: 40, ArrowRight: -40 }[e.key]; if (d) { e.preventDefault(); resize($("#changes").offsetWidth + d); } if (e.key === "Home") setDiff(0); };
+grip.ondblclick = () => setDiff(0);
+grip.onkeydown = (e) => { const d = { ArrowLeft: 40, ArrowRight: -40 }[e.key]; if (d) { e.preventDefault(); resize(panelNow.offsetWidth + d); } if (e.key === "Home") setDiff(0); };
+}
 new ResizeObserver(([e]) => { const now = e.contentRect.width >= 1080; if (now !== split) { split = now; if (FILES.length) file(shown); } }).observe($(".work"));
 $("#text").addEventListener("focus", () => { if (!wide.matches) $("#room").classList.add("typing"); });
-$("#text").addEventListener("blur", () => { $("#room").classList.remove("typing"); if (!$("#text").value.trim()) $("#room").classList.remove("replying"); });
+$("#text").addEventListener("blur", () => { $("#room").classList.remove("typing"); if (!$("#text").value.trim()) $("#room").classList.remove("replying"); slash.hide(); });
 
 /* ---- pages ---------------------------------------------------------------- */
 let route = { page: "", id: "" };
+let panel = null; // the tool beside the chat on a wide screen; it stays while you move between rooms
 function parse() {
-  const [, page = "rooms", id = "", sub = ""] = location.hash.split("/");
+  const [, page = "rooms", id = "", sub = "", arg = ""] = location.hash.split("/");
+  if (page === "room" && tools.isTool(sub) && able()) { let a = ""; try { a = decodeURIComponent(arg); } catch {} return { page: "tool", id: byId(id) ? +id : "", tool: sub, arg: a }; }
   if (page === "room" && byId(id)) return { page: sub === "changes" ? "changes" : "room", id: +id };
   return ["rooms", "new", "devices"].includes(page) ? { page, id: "" } : { page: "rooms", id: "" };
 }
@@ -732,26 +777,30 @@ function show(r) {
   const was = route, { page, id } = r, big = wide.matches;
   route = r;
   $("#room").classList.remove("typing");
+  if (page === "tool") panel = { tool: r.tool, arg: r.arg }; else if (!big || !["room", "rooms"].includes(page)) panel = null;
   const on = new Set([page]);
   let room = id && byId(id);
   if (big && page !== "pair") {
     on.add("rooms");
     // On a wide screen the list is never alone: beside it sits the room you were in, or the one that wants you.
-    if (page === "rooms") room = byId(lastRoom) || order()[0];
-    if (page === "rooms" && !room) { on.add("new"); drawNew(); }
+    if (page === "rooms" || (page === "tool" && !room)) room = byId(lastRoom) || order()[0];
+    if ((page === "rooms" || page === "tool") && !room) { on.add("new"); drawNew(); }
     if (room) { on.add("room"); !room.helper && (page === "changes" || diffOpen()) ? on.add("changes") : on.delete("changes"); }
+    if (panel) { on.add("tool"); on.delete("changes"); }
   }
   for (const v of document.querySelectorAll(".view")) v.classList.toggle("on", on.has(v.id));
-  $("#site").classList.toggle("in", page !== "pair"); $("#site").classList.toggle("three", on.has("changes") && big);
+  $("#site").classList.toggle("in", page !== "pair"); $("#site").classList.toggle("three", (on.has("changes") || on.has("tool")) && big); $("#site").classList.toggle("tooled", on.has("tool"));
+  if (big && on.has("tool")) $("#site").classList.add("small"); else if (on.has("changes") && FILES.length) $("#site").classList.toggle("small", FILES.length < 2);
   if (page === "pair") { $("#pair").classList.remove("go"); $("#pair .slab").classList.remove("lit"); $("#pair").inert = false; land.working(false); }
   if (room) { lastRoom = room.id; openRoom(room); $("#diff-back").href = `#/room/${room.id}`; wantDiff(); }
   else { if (current) { current = null; kiln.open(null); } land.working(false); }
+  if (on.has("tool")) { $("#tool-back").href = room ? `#/room/${room.id}` : "#/rooms"; $("#tool-back").setAttribute("aria-label", room ? "Back to the room" : "Back to rooms"); tools.show(panel.tool, panel.arg, room?.id || 0); } else tools.hide();
   if (page === "new") drawNew();
   if (page === "devices") drawDevices();
   if (big && page === "rooms" && room) route = { page, id: room.id };
   list(); bench();
   travel(room ? room.id : page);
-  titled = `${{ pair: "Connect", rooms: "Rooms", new: "New chat", devices: "Devices" }[page] || room.title} \u00b7 kiln`; list();
+  titled = `${{ pair: "Connect", rooms: "Rooms", new: "New chat", devices: "Devices", tool: tools.titleOf(r.tool) }[page] || room.title} \u00b7 kiln`; list();
   if (page === "pair") document.title = titled;
   if (!big && (page !== was.page || id !== was.id)) scrollTo(0, 0);
   if (room && !big && page === "room") requestAnimationFrame(() => { if (stuck) toEnd(false); });
@@ -808,11 +857,14 @@ async function fly(r, next, open) {
   const t = thumb(); if (t) t.style.visibility = "";
 }
 
+let shownHash = "";
 function go(hash, animate = true) {
   if (!kiln.state) return;
+  if (hash !== shownHash && !tools.mayLeave()) { if (location.hash !== shownHash) history.pushState(null, "", shownHash || "#/rooms"); return; }
   if (location.hash !== hash) history.pushState(null, "", hash);
+  shownHash = hash;
   const next = parse(), from = route;
-  if (next.page === from.page && next.id === from.id) return;
+  if (next.page === from.page && next.id === from.id && next.tool === from.tool && next.arg === from.arg && (next.page !== "tool" || panel)) return;
   if (!animate || still.matches || !from.page || from.page === "pair") return show(next);
   const pair = `${from.page}>${next.page}`;
   if (!wide.matches && scrollY < 160 && !$(".leaving") && (pair === "rooms>room" || pair === "room>rooms") && $(`[data-thumb="${next.id || from.id}"]`)) return fly(byId(next.id || from.id), next, next.page === "room");
@@ -828,12 +880,12 @@ addEventListener("click", (e) => {
 });
 const moved = () => { takeToken(); if (token) return askPair(); go(location.hash || "#/rooms"); };
 addEventListener("popstate", moved); addEventListener("hashchange", moved);
-const tools = [...document.querySelectorAll("#rooms .bar > .round:not(#narrow)")];
-const stow = () => (wide.matches ? $("#dock") : $("#rooms .bar")).append(...tools); // by the thumb on a phone, out of the title's way on a desk
+const stowed = [...document.querySelectorAll("#rooms .bar > .round:not(#narrow)")];
+const stow = () => (wide.matches ? $("#dock") : $("#rooms .bar")).append(...stowed); // by the thumb on a phone, out of the title's way on a desk
 stow();
 wide.addEventListener("change", () => { stow(); if (kiln.state) show(parse()); });
 let sized;
-addEventListener("resize", () => { clearTimeout(sized); sized = setTimeout(() => { if (route.page) travel(current?.id || route.page, 0); if (stuck && current) toEnd(false); }, 160); });
+addEventListener("resize", () => { clearTimeout(sized); sized = setTimeout(() => { bench(); if (route.page) travel(current?.id || route.page, 0); if (stuck && current) toEnd(false); }, 160); });
 addEventListener("pointerover", (e) => {
   const r = byId(e.target.closest?.(".room")?.dataset.room);
   if (r) preload(form(r)).catch(() => {});
@@ -846,11 +898,81 @@ async function warmUp() { // one at a time, in the gaps, once the first page has
   await idle(); await scene("new").warm("pick").catch(() => {});
 }
 
+/* ---- the toolbox ---------------------------------------------------------- */
+/** An older kiln knows nothing of the panels, so they stay out of sight. */
+const able = () => kiln.state?.pages >= 1;
+let kitFrom = null;
+/** Hang a list under the button that opened it. On a phone it is a sheet from the bottom. */
+function hang(el, from) {
+  const b = from?.getBoundingClientRect(), w = el.id === "menu" ? 280 : 320;
+  if (!wide.matches || !b?.width) { el.style.cssText = ""; return; }
+  const down = b.top < innerHeight / 2;
+  el.style.cssText = `right:auto;left:${Math.max(12, Math.min(innerWidth - w - 12, b.right - w))}px;${down ? `top:${b.bottom + 8}px;bottom:auto;max-height:${innerHeight - b.bottom - 24}px` : `top:auto;bottom:${innerHeight - b.top + 8}px`}`;
+}
+addEventListener("click", (e) => { const b = e.target.closest('[popovertarget="toolbox"]'); if (b) kitFrom = b; }, true);
+$("#toolbox").addEventListener("beforetoggle", (e) => { if (e.newState !== "open") return; $("#toolbox").innerHTML = tools.menuHtml(!!current && !current.helper); hang($("#toolbox"), kitFrom || $("#kit-open")); });
+$("#toolbox").onclick = (e) => { const b = e.target.closest("[data-tool]"); if (b) { $("#toolbox").hidePopover(); tools.pick(b.dataset.tool); } };
+$("#tool-shut").onclick = () => { if (!tools.mayLeave()) return; panel = null; if (route.page === "tool") go(current ? `#/room/${current.id}` : "#/rooms", false); else show(route); };
+const toolLink = (t, a = "") => `#/room/${current?.id || 0}/${t}${a ? `/${encodeURIComponent(a)}` : ""}`;
+/** A room kiln has just made or brought back: wait for it to be on the list, then open it. */
+async function enter(id) {
+  if (!id) return;
+  const from = shownHash;
+  for (let i = 0; i < 100 && !byId(id); i++) await wait(50);
+  if (shownHash !== from) return; // you have gone somewhere else meanwhile
+  if (byId(id)) go(`#/room/${id}`); else toast("That room is taking a while to open. Look for it in the list.");
+}
+async function jump(id, n) {
+  for (let i = 0; i < 160 && !(current?.id === id && kiln.room(id)?.ready); i++) await wait(50);
+  const r = kiln.room(id);
+  if (current?.id !== id || !r?.ready) return;
+  const had = r.from;
+  try { while (r.from > n && await kiln.earlier(id)); } catch (e) { return toast(e.message); }
+  if (current?.id !== id) return;
+  if (r.from !== had) { talk.clear(); talk.show(r, true); $("#older").hidden = !r.from; }
+  const el = talk.find(n);
+  if (!el) return;
+  stuck = false; await wait(still.matches ? 0 : 60);
+  el.scrollIntoView({ block: "center" }); el.classList.add("found"); setTimeout(() => el.classList.remove("found"), 2600);
+}
+tools.setup(kiln, {
+  toast, go, able, ago, byId, nameOf, enter, jump, write, name, theme, link: toolLink,
+  current: () => current, meta: () => kiln.room()?.meta, big: () => wide.matches,
+  open: (t, a) => go(toolLink(t, a)),
+  menu: () => { kitFrom = $("#kit-open"); $("#toolbox").showPopover(); },
+  models: () => $("#models").showPopover(),
+  closing: () => { mine = current?.id; },
+  image: () => $("#attach").click(),
+  send: () => $("#say").requestSubmit(),
+  changes: () => { if (!current) return toast("Open a room first."); wide.matches ? changes(true) : go(`#/room/${current.id}/changes`); },
+  async rename() { const t = prompt("Room name", current?.title); if (t?.trim()) await kiln.act("rename", { text: t }); },
+  async copyLast() { const b = kiln.room()?.blocks.findLast((b) => b?.kind === "says"); if (!b) return toast("There is no reply to copy yet."); try { await navigator.clipboard.writeText(b.text); toast("Copied the last reply"); } catch { toast("This browser only allows copying over https."); } },
+  scenery(a) {
+    const names = LANDS.map((l) => l.name);
+    if (!a) return $("#places").showPopover();
+    if (a === "next") return scenery(names[(names.indexOf(place?.name) + 1) % names.length]);
+    if (["mix", "auto", "on"].includes(a)) return scenery("");
+    names.includes(a) ? scenery(a) : toast(a === "off" || a.startsWith("weather") ? "That one works only in kiln on your computer." : `The places are ${names.join(", ")}.`);
+  },
+  mention(path) { if (!current) return toast("Open a room first."); const was = $("#text").value.trimEnd(); if (!wide.matches) go(`#/room/${current.id}`); write(`${was ? `${was} ` : ""}${path} `, true); },
+});
+let heard = null;
+function hearTools() {
+  $("#quick").hidden = $("#kit-open").hidden = !able();
+  if (!able()) return;
+  const n = kiln.state.todos, note = kiln.state.note;
+  $("#todos").hidden = !n; $("#todos").textContent = n;
+  if (heard !== null && note && note.n !== heard) toast(note.text);
+  heard = note?.n || 0;
+  tools.news(); drawCards();
+}
+
 /* ---- live ----------------------------------------------------------------- */
 let first = true;
 kiln.addEventListener("state", () => {
+  hearTools();
   if (line && line.pc.name !== kiln.state.computer) { line.pc.name = kiln.state.computer; computers.put(line.pc).catch(() => {}); }
-  if (first) { first = false; show(parse()); warmUp(); return; }
+  if (first) { first = false; shownHash = location.hash; show(parse()); warmUp(); return; }
   if (!route.page || route.page === "pair") return;
   if (current) {
     const r = byId(current.id);
@@ -861,7 +983,8 @@ kiln.addEventListener("state", () => {
   if (route.page === "devices") drawDevices();
 });
 kiln.addEventListener("room", (e) => { if (e.detail.id === current?.id) { drawRoom(e.detail.fresh); wantDiff(); } });
-kiln.addEventListener("gone", () => { toast("That room was closed in kiln."); current = null; go("#/rooms"); });
+let mine = 0; // the room you are closing yourself
+kiln.addEventListener("gone", (e) => { if (e.detail !== mine) toast("That room was closed in kiln."); current = null; go("#/rooms"); });
 /** Away is not the same as lost: a sleeping computer keeps your messages waiting, so the page stays usable and says so. */
 function lineIs() {
   const away = !kiln.online && kiln.asleep, el = $("#line");
@@ -872,7 +995,7 @@ function lineIs() {
   if (away !== wasAway) { wasAway = away; heat(); if (current) { head(); composer(); drawAway(); } if (route.page === "devices") drawDevices(); list(); if (!away && kiln.state) setTimeout(() => heat(), 400); }
 }
 let wasAway = false;
-kiln.addEventListener("line", () => { lineIs(); if (kiln.online) { wantDiff(); talk.retry(); } });
+kiln.addEventListener("line", () => { lineIs(); if (kiln.online) { wantDiff(); talk.retry(); tools.refresh(); } });
 setInterval(() => { if (!kiln.online) { lineIs(); drawAway(); } }, 5000);
 kiln.addEventListener("signedout", async () => { const was = !!kiln.state; if (line) { await computers.drop(line.pc.id).catch(() => {}); line.drop(); line = null; use(null); if (await openLine()) return kiln.reset(); } kiln.state = null; kiln.hash = 0; kiln.seq = null; kiln.rooms.clear(); kiln.id = null; current = null; first = true; askPair(token ? "" : was ? "This browser was signed out. Run /remote in kiln for a new link." : ""); });
 

@@ -12,6 +12,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 #[path = "app_remote.rs"]
 mod remote;
+#[path = "app_pages.rs"]
+mod pages;
 pub use remote::LID_CARE;
 
 use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Msg, ThreadId};
@@ -1629,6 +1631,11 @@ pub struct App {
     /// This laptop has not been asked yet whether to keep working with its lid closed.
     pub lid_ask: bool,
     pub remote_popup_area: Option<Rect>,
+    /// When a browser last ran a command, and what it should hear since.
+    web_at: Option<Instant>,
+    web_note: Option<(u64, String)>,
+    /// Browsers waiting for a worktree job in this repo.
+    web_trees: Vec<(PathBuf, tokio::sync::oneshot::Sender<serde_json::Value>)>,
     pub devices_popup: bool,
     pub devices_popup_area: Option<Rect>,
     pub devices_query: String,
@@ -1851,6 +1858,9 @@ impl App {
             awake: None,
             lid_ask: false,
             remote_popup_area: None,
+            web_at: None,
+            web_note: None,
+            web_trees: Vec::new(),
             devices_popup: false,
             devices_popup_area: None,
             devices_query: String::new(),
@@ -5099,6 +5109,7 @@ impl App {
             self.ringing.push(*id);
             self.notify.push(text.clone());
         }
+        self.web_say(&format!("Reminder: {}", due.iter().map(|d| d.1.as_str()).collect::<Vec<_>>().join(", ")));
         self.say(format!("⏰ {}", due.iter().map(|d| d.1.as_str()).collect::<Vec<_>>().join(" · ")));
         self.reload_todos();
         self.dirty = true;
@@ -6818,10 +6829,21 @@ impl App {
 
     pub fn on_msg(&mut self, msg: Msg) {
         // A browser asking changes nothing by itself, so it must not wake the browsers again.
-        if let Msg::Remote(req, reply) = msg {
-            let _ = reply.send(self.remote_req(req));
-            return;
-        }
+        let msg = match msg {
+            Msg::Remote(crate::remote::Req::Page(v, readonly), reply) => return self.remote_page(&v, readonly, reply),
+            Msg::Remote(crate::remote::Req::Action(a), reply) => {
+                if let Some(reply) = self.remote_do(&a, reply) {
+                    let _ = reply.send(self.remote_req(crate::remote::Req::Action(a)));
+                }
+                return;
+            }
+            Msg::Remote(req, reply) => {
+                let _ = reply.send(self.remote_req(req));
+                return;
+            }
+            Msg::RemoteThen(f) => return f(self),
+            msg => msg,
+        };
         self.take_msg(msg);
         if let Some(r) = &self.remote {
             r.poke();
@@ -6832,7 +6854,7 @@ impl App {
     fn take_msg(&mut self, msg: Msg) {
         self.dirty = true;
         match msg {
-            Msg::Remote(..) => {}
+            Msg::Remote(..) | Msg::RemoteThen(_) => {}
             Msg::RemoteEvent(ev) => self.remote_event(ev),
             Msg::Attachment(result) => self.finish_attachment(result),
             Msg::Explorer(update) => self.explorer.update(update),
@@ -6978,17 +7000,18 @@ impl App {
                     }
                 }
             }
-            Msg::WorktreeDone { removed, res } => {
-                let repo = match &self.view {
-                    View::Worktrees { repo, .. } => repo.clone(),
-                    _ => None,
-                };
+            Msg::WorktreeDone { repo, removed, res } => {
+                self.web_tree_done(&repo, &res);
                 match res {
                     Ok(msg) => {
                         if let Some(removed_path) = removed {
-                            let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                            // The folder itself is gone, so follow links through its parent.
+                            let canon = |p: &Path| std::fs::canonicalize(p).ok()
+                                .or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))
+                                .unwrap_or_else(|| p.to_path_buf());
                             let rem_canon = canon(&removed_path);
-                            if let Some(main_dir) = repo.or_else(|| git::root(&self.cwd)) {
+                            {
+                                let main_dir = repo;
                                 let main_branch = git::branch(&main_dir);
                                 let mut updated = Vec::new();
                                 for (i, t) in self.threads.iter_mut().enumerate() {
@@ -7248,6 +7271,9 @@ impl App {
                 }
             }
             Msg::Note(text) => {
+                if self.web_waiting() {
+                    self.web_say(&text);
+                }
                 // Multi-line status lands in the room; one line (or no room) flashes.
                 let f = self.focus;
                 match self.threads.get_mut(f) {
@@ -11566,7 +11592,7 @@ impl App {
         let out = self.out.clone();
         tokio::task::spawn_blocking(move || {
             let res = git::merge_worktree(&repo, &branch);
-            let _ = out.send(Msg::WorktreeDone { removed: None, res });
+            let _ = out.send(Msg::WorktreeDone { repo, removed: None, res });
         });
     }
 
@@ -11607,6 +11633,8 @@ impl App {
             *error = None;
             *busy = true;
         }
+        // Opened from the worktree being removed, `repo` is about to vanish: work from the main checkout.
+        let repo = git::main_checkout(&repo).unwrap_or(repo);
         let mut waiters = Vec::new();
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let wt_canon = canon(&item.wt.path);
@@ -11659,7 +11687,7 @@ impl App {
                 }
             })
             .await;
-            let path_bg = path.clone();
+            let (path_bg, at) = (path.clone(), repo.clone());
             let res = tokio::task::spawn_blocking(move || {
                 let res = git::remove_worktree(&repo, &path_bg, branch.as_deref(), force, delete_branch);
                 if res.is_ok() {
@@ -11669,7 +11697,7 @@ impl App {
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
-            let _ = out.send(Msg::WorktreeDone { removed: Some(path), res });
+            let _ = out.send(Msg::WorktreeDone { repo: at, removed: Some(path), res });
         });
     }
 
@@ -11719,7 +11747,7 @@ impl App {
                     Ok(format!("pruned {count} orphaned worktree(s)"))
                 }
             })();
-            let _ = out.send(Msg::WorktreeDone { removed: None, res });
+            let _ = out.send(Msg::WorktreeDone { repo, removed: None, res });
         });
     }
 
@@ -18255,6 +18283,9 @@ mod tests {
             awake: None,
             lid_ask: false,
             remote_popup_area: None,
+            web_at: None,
+            web_note: None,
+            web_trees: Vec::new(),
             devices_popup: false,
             devices_popup_area: None,
             devices_query: String::new(),

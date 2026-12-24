@@ -79,6 +79,8 @@ pub enum Req {
     /// Path of the image in block `n`.
     Image(ThreadId, usize),
     Action(Value),
+    /// What a panel shows, and whether this browser may only look.
+    Page(Value, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -591,11 +593,13 @@ impl Conn {
     }
 
     async fn ask(&self, req: Req) -> Value {
+        // Git, search and a push take longer than a glance at the rooms.
+        let limit = Duration::from_secs(if matches!(req, Req::Page(..) | Req::Action(_)) { 180 } else { 15 });
         let (tx, rx) = oneshot::channel();
         if self.out.send(Msg::Remote(req, tx)).is_err() {
             return json!({ "error": "kiln is closing" });
         }
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        match tokio::time::timeout(limit, rx).await {
             Ok(Ok(v)) => v,
             _ => json!({ "error": "kiln did not answer. Try again" }),
         }
@@ -688,7 +692,26 @@ impl Conn {
                 }
                 re
             }
-            "/api/action" | "/api/image" if readonly => Reply::err("403 Forbidden", "This link can look but not touch. Start /remote without view only to change things."),
+            "/api/action" | "/api/image" | "/api/file" if readonly => Reply::err("403 Forbidden", "This link can look but not touch. Start /remote without view only to change things."),
+            "/api/page" => {
+                let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Reply::err("400 Bad Request", "bad page") };
+                Reply::ok(&self.ask(Req::Page(v, readonly)).await)
+            }
+            // A picture to show, or any file to save. Never a type the browser would run.
+            "/api/file" => {
+                let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Reply::err("400 Bad Request", "bad file") };
+                let v = self.ask(Req::Page(json!({ "page": "path", "room": v["room"], "text": v["path"] }), false)).await;
+                let Some(p) = v["path"].as_str().map(PathBuf::from) else { return Reply::ok(&v) };
+                match tokio::fs::metadata(&p).await {
+                    Ok(m) if m.is_file() && m.len() <= 4 * MAX_UPLOAD as u64 => {}
+                    Ok(m) if m.is_file() => return Reply::err("400 Bad Request", "That file is over 40 MB, too big to send here."),
+                    _ => return Reply::err("404 Not Found", "That file is gone."),
+                }
+                match tokio::fs::read(&p).await {
+                    Ok(b) => Reply { status: "200 OK", kind: image_kind(&p).unwrap_or("application/octet-stream").into(), extra: vec![("Cache-Control", "no-store".into()), ("Content-Disposition", "attachment".into())], body: b.into() },
+                    Err(_) => Reply::err("404 Not Found", "That file could not be read."),
+                }
+            }
             "/api/image" => match save_image(&r.body, r.header("content-type")).await {
                 Ok(p) => Reply::ok(&json!({ "path": p })),
                 Err(e) => Reply::err("400 Bad Request", &e),

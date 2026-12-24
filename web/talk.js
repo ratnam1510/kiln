@@ -209,6 +209,14 @@ export class Talk {
     this.time();
   }
 
+  /** The words of one block, opened if they were folded away. */
+  find(n) {
+    for (const [k, it] of this.items) {
+      if (it.rows?.has(n)) { this.fold(it, k, true, true); return it.rows.get(n).el; }
+      if (+k.slice(1) === n) return it.el;
+    }
+  }
+
   user(it, g) {
     const [b, ...pics] = g.blocks;
     it.el.innerHTML = `${pics.map((p) => (p.picture ? `<img class="pic" alt="${esc(p.name)}" data-n="${p.n}">` : `<span class="chip">${icon("clip")}${esc(p.name)}</span>`)).join("")}<div class="me">${esc(b.text)}</div>`;

@@ -128,7 +128,7 @@ export class Kiln extends EventTarget {
       this.tell("state");
       this.keep();
     }
-    if (v.gone) { this.rooms.delete(v.gone); if (this.id === v.gone) this.tell("gone", v.gone); }
+    if (v.gone) { this.rooms.delete(v.gone); if (this.id === v.gone) { this.id = null; this.tell("gone", v.gone); } }
     const u = v.room, r = u && this.rooms.get(u.id);
     if (!r) return;
     if (u.fresh) { r.blocks = u.blocks; r.from = u.from; }
@@ -159,6 +159,15 @@ export class Kiln extends EventTarget {
   }
 
   act(op, v = {}) { return post("/api/action", { op, room: this.id, ...v }); }
+  /** What one of the panels shows, for the open room. */
+  page(page, v = {}) { return post("/api/page", { page, room: this.id, ...v }); }
+  /** A file from the room's folder, whole. */
+  async file(path) {
+    const o = { method: "POST", body: JSON.stringify({ room: this.id, path }) };
+    let r; try { r = line ? await line.fetch("/api/file", o) : await fetch("/api/file", { credentials: "same-origin", ...o }); } catch (e) { throw new Error(e.asleep ? "That works when your computer is awake." : "Can't reach your computer. Check that kiln is running."); }
+    if (r.ok) return r.blob();
+    throw new Error((await r.json().catch(() => ({}))).error || "That file could not be read.");
+  }
   diff(id, turn) { return call(`/api/diff/${id}?turn=${turn ? 1 : 0}`); }
   pair(token) { return post("/api/pair", { token }); }
   signOut(id) { return post("/api/signout", { id }); }

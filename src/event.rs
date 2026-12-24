@@ -152,7 +152,7 @@ pub enum Msg {
     Worktrees(Result<Vec<crate::git::Worktree>, String>),
     /// A room's checkout has uncommitted changes, or not.
     Dirty(ThreadId, bool),
-    WorktreeDone { removed: Option<std::path::PathBuf>, res: Result<String, String> },
+    WorktreeDone { repo: std::path::PathBuf, removed: Option<std::path::PathBuf>, res: Result<String, String> },
     /// A room-close worktree remove finished. `note` is present only when something
     /// notable happened (dirty tree kept, unmerged branch kept, or remove failed).
     WorktreeReleased {
@@ -207,4 +207,6 @@ pub enum Msg {
     /// A paired browser asks for something (see `remote.rs`).
     Remote(crate::remote::Req, tokio::sync::oneshot::Sender<serde_json::Value>),
     RemoteEvent(crate::remote::Event),
+    /// Slow work for a browser is done; finish it here and answer.
+    RemoteThen(Box<dyn FnOnce(&mut crate::app::App) + Send>),
 }

@@ -1,5 +1,5 @@
 //! What a paired browser sees of kiln, and what it may do (the server is in `remote.rs`).
-//! It never moves the terminal: focus, view and typing here stay as they were.
+//! It never moves the terminal: focus, view and typing here stay as they were (`aside` in `app_pages.rs`).
 
 use serde_json::{json, Value};
 
@@ -176,6 +176,7 @@ impl App {
                 Some(Block::Image(p)) => json!({ "path": p }),
                 _ => gone(),
             },
+            Req::Page(..) => json!({ "error": "Try again." }),
             Req::Action(a) => {
                 self.dirty = true;
                 self.remote_action(&a)
@@ -263,6 +264,11 @@ impl App {
             "awake": self.awake.as_ref().and_then(|a| a.state()).map(|h| json!({ "word": h.word(), "says": h.says() })),
             "dir": folder_name(&self.cwd),
             "git": crate::git::root(&self.cwd).is_some(),
+            // The page is newer or older than kiln at times: this says which panels kiln can fill.
+            "pages": 1,
+            "todos": self.todos.iter().filter(|t| !t.done).count(),
+            "cards": self.cards_json(),
+            "note": self.web_note.as_ref().map(|(n, s)| json!({ "n": n, "text": s })),
         })
     }
 
@@ -274,6 +280,9 @@ impl App {
             "title": a.title, "detail": clip_text(&a.detail, OUTPUT), "permission": a.allow.is_some(),
             "choices": a.choices.iter().map(|c| json!({ "key": c.key.to_string(), "label": c.label, "allow": a.allow.as_ref() == Some(&c.value) })).collect::<Vec<_>>(),
         })).collect();
+        let r = &self.threads[self.root_of(i)].meta;
+        let modes: Vec<&str> = [("python", self.python_of(i)), ("native", r.native), ("orchestrate", r.orchestrate), ("octopus", r.octopus.on), ("bili", m.bili), ("research", m.research)]
+            .into_iter().filter(|x| x.1).map(|x| x.0).collect();
         json!({
             "id": m.id, "title": m.title, "agent": m.kind.name(), "model": m.model, "effort": m.effort, "dir": folder_name(&m.cwd), "branch": m.branch,
             "busy": t.busy, "starting": t.starting, "auto": self.auto_of(i), "helper": m.lane.is_some(),
@@ -281,6 +290,8 @@ impl App {
             "queue": t.queue.iter().map(|(s, im)| json!({ "text": clip_text(s, 600), "images": im.len() })).collect::<Vec<_>>(),
             "plan": t.plan,
             "changes": t.live, "context": t.ctx, "usage": t.usage, "quota": t.quota,
+            "drive": t.meta.drive.as_ref().map(drive_json), "standing": self.threads[self.root_of(i)].meta.standing.is_some(),
+            "modes": modes,
             "running": t.procs.iter().map(|p| clip_text(&p.1, 160)).collect::<Vec<_>>(),
         })
     }
@@ -353,10 +364,7 @@ impl App {
             }
             "model" => {
                 let agent = self.threads[i].meta.kind.name().to_string();
-                let was = self.focus;
-                self.focus = i;
-                self.use_model(&agent, a["model"].as_str().unwrap_or(""), a["effort"].as_str().map(str::to_string));
-                self.focus = was;
+                self.aside(Some(i), |app| app.use_model(&agent, a["model"].as_str().unwrap_or(""), a["effort"].as_str().map(str::to_string)));
             }
             "rename" if !text.is_empty() => {
                 self.threads[i].meta.title = clip_text(&text, 120);
@@ -364,7 +372,7 @@ impl App {
                 self.save(i);
             }
             "auto" => self.set_auto(i, a["on"].as_bool() == Some(true)),
-            "archive" => self.remove_room(i, true),
+            "archive" => { self.aside(Some(i), |app| app.remove_room(i, true)); }
             _ => return fail("kiln does not know that action. Reload the page."),
         }
         json!({ "ok": true, "room": id })
@@ -378,17 +386,21 @@ impl App {
             return json!({ "error": "Write a message first." });
         }
         let pick = |k: &str| a[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
-        let (was, first) = (self.threads.get(self.focus).map(|t| t.meta.id), self.threads.is_empty());
-        let i = self.new_thread_with(kind, pick("model"), pick("effort"), a["worktree"].as_bool() == Some(true), false, None, None);
-        let id = self.threads[i].meta.id;
-        let kept = std::mem::take(&mut self.attach);
-        self.deliver_prompt(i, text);
-        self.attach = kept;
-        // Whoever sits at the terminal keeps their place.
-        if let (Some(f), false) = (was.and_then(|id| self.idx(id)), first) {
-            self.focus = f;
-        }
+        let (id, _, _) = self.aside(None, |app| {
+            let i = app.new_thread_with(kind, pick("model"), pick("effort"), a["worktree"].as_bool() == Some(true), false, None, None);
+            app.deliver_prompt(i, text);
+            app.threads[i].meta.id
+        });
         json!({ "ok": true, "room": id })
+    }
+}
+
+/// A loop or goal, without anything that ticks: a countdown would count as news every second.
+fn drive_json(d: &crate::drive::Drive) -> Value {
+    use crate::drive::Drive;
+    match d {
+        Drive::Loop { prompt, every, runs, max, next, paused } => json!({ "kind": "loop", "text": clip_text(prompt, 300), "n": runs, "of": max, "next": every.map(|_| next), "paused": paused }),
+        Drive::Goal { text, turns, budget, status, paused, .. } => json!({ "kind": "goal", "text": clip_text(text, 300), "n": turns, "of": budget, "status": status, "paused": paused }),
     }
 }
 
@@ -397,7 +409,7 @@ fn ours(p: &str) -> bool {
     p.parent() == Some(upload_dir().as_path()) && p.is_file()
 }
 
-fn folder_name(p: &Path) -> String {
+pub(super) fn folder_name(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 

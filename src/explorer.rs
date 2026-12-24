@@ -434,7 +434,7 @@ pub(crate) fn contained(root: &Path, path: &Path) -> io::Result<PathBuf> {
     Ok(canonical)
 }
 
-fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Entry>> {
+pub(crate) fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(contained(root, path)?)? {
         let entry = entry?;
@@ -546,7 +546,7 @@ pub fn contents_to_copy(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "not UTF-8 text".into())
 }
 
-fn read_text(path: &Path) -> io::Result<Text> {
+pub(crate) fn read_text(path: &Path) -> io::Result<Text> {
     let mut bytes = Vec::new();
     File::open(path)?.take((PREVIEW_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
     let truncated = bytes.len() > PREVIEW_LIMIT;

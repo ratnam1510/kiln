@@ -38,6 +38,7 @@ static FILES: &[(&str, &[u8])] = files! {
     "lands/storm-night.webp"
     "mode.js"
     "relay.js"
+    "tools.js"
     "net.js"
     "obj/bowl.alpha.webp"
     "obj/bowl.day.webp"
@@ -140,5 +141,15 @@ mod tests {
             assert!(super::get(&format!("/{}", p.strip_prefix("web").unwrap().display())).is_some(), "{} is not in src/web.rs", p.display());
         }
         assert_eq!(on_disk.len(), super::FILES.len());
+    }
+
+    /// Two things with one id: the page fills whichever comes first, and the other stays empty.
+    #[test]
+    fn no_id_is_used_twice() {
+        let html = include_str!("../web/index.html");
+        let mut seen = std::collections::HashSet::new();
+        for id in html.split(" id=\"").skip(1).filter_map(|s| s.split('"').next()) {
+            assert!(seen.insert(id), "{id} is used twice in web/index.html");
+        }
     }
 }
