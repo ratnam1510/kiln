@@ -202,4 +202,9 @@ pub enum Msg {
     SideFilePdfPage { serial: u64, page: usize, result: Result<crate::explorer::Picture, String> },
     LiveWeb { serial: u64, ev: crate::webshot::LiveEvent },
     MacVm(crate::macvm::Event),
+    DeviceReq(crate::devices::DeviceReq, tokio::sync::oneshot::Sender<serde_json::Value>),
+    DeviceEvent(crate::devices::DeviceEvent),
+    /// A paired browser asks for something (see `remote.rs`).
+    Remote(crate::remote::Req, tokio::sync::oneshot::Sender<serde_json::Value>),
+    RemoteEvent(crate::remote::Event),
 }

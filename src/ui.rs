@@ -206,6 +206,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             (true, _) if matches!(app.view, View::File) => column(f, b, app, &pal, None, Body::File, true),
             (true, _) if matches!(app.view, View::Worktrees { .. }) => column(f, b, app, &pal, None, Body::Worktrees, true),
             (true, _) if matches!(app.view, View::MacVm) => column(f, b, app, &pal, None, Body::MacVm, true),
+            (true, _) if matches!(app.view, View::Peer) => column(f, b, app, &pal, None, Body::Peer, true),
             (true, _) => column(f, b, app, &pal, None, Body::Usage, true),
             (false, Some(j)) => column(f, b, app, &pal, Some(Some(j)), Body::Room(j, Tabs::Panel), true),
             (false, None) => column(f, b, app, &pal, None, Body::Launcher(left), true),
@@ -223,6 +224,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             View::Docs { .. } => Body::Docs,
             View::Worktrees { .. } => Body::Worktrees,
             View::MacVm => Body::MacVm,
+            View::Peer => Body::Peer,
             View::GitGraph(_) => Body::GitGraph,
             _ if app.threads.is_empty() => Body::Empty,
             View::Chat => Body::Room(app.focus, Tabs::Lanes),
@@ -279,6 +281,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     draw_video(f.buffer_mut(), area, app, &pal);
     draw_image_popup(f.buffer_mut(), area, app, &pal);
+    draw_devices_popup(f.buffer_mut(), area, app, &pal);
+    draw_remote_popup(f.buffer_mut(), area, app, &pal);
     draw_update_overlay(f.buffer_mut(), area, app, &pal);
     if app.secret_for.is_some() {
         draw_secret(f, area, app, &pal);
@@ -1109,6 +1113,8 @@ fn side_footer_items(app: &App, pal: &Pal) -> Vec<(String, Hit)> {
     if app.macvm.installed() {
         items.push((" ▣ mac vm ".into(), Hit::Run("mac".into())));
     }
+    let dev_mark = if app.active_peer.is_some() || app.device_host.is_some() { "●" } else { "○" };
+    items.push((format!(" {dev_mark} devices "), Hit::DevicesOpen));
     items.push(((if dark { " ☼ " } else { " ☾ " }).into(), Hit::Run((if dark { "day" } else { "night" }).into())));
     items
 }
@@ -1276,6 +1282,7 @@ enum Body {
     Docs,
     Worktrees,
     MacVm,
+    Peer,
     GitGraph,
     Launcher(usize),
     Empty,
@@ -1411,6 +1418,10 @@ fn column(f: &mut Frame, r: Rect, app: &mut App, pal: &Pal, stack: Option<Option
         Body::MacVm => {
             app.body_h = body_r.height;
             draw_macvm(buf, body_r, app, pal);
+        }
+        Body::Peer => {
+            app.body_h = body_r.height;
+            draw_peer(buf, body_r, app, pal);
         }
         Body::GitGraph => {
             app.body_h = body_r.height;
@@ -2636,7 +2647,7 @@ impl Fold {
 }
 
 /// What the row should say. `use_tool` / `kiln__read` is just "Read"; a real path or command stays.
-fn tool_face(title: &str, detail: &str) -> (String, String) {
+pub(crate) fn tool_face(title: &str, detail: &str) -> (String, String) {
     if let Some(name) = crate::app::kiln_name_in(title, detail) {
         let verb = crate::app::kiln_label(name).map(str::to_string).unwrap_or_else(|| tool_verb(name));
         let shown = if matches!(title, "use_tool" | "search_tool") { String::new() } else { detail.to_string() };
@@ -3657,6 +3668,7 @@ fn draw_dock_tabs(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal, side_view
             View::File => ("▤", app.side_file.as_ref().and_then(|sf| sf.path.file_name()).and_then(|n| n.to_str()).unwrap_or("File").to_string()),
             View::Worktrees { .. } => ("⎇", "Worktrees".to_string()),
             View::MacVm => ("▣", "Mac VM".to_string()),
+            View::Peer => ("🖥", app.active_peer_name()),
             _ => ("$", "Usage".to_string()),
         }
     } else if let Some(j) = lane {
@@ -6404,6 +6416,330 @@ fn draw_worktree_confirm_bar(
     *body = Rect::new(body.x, body.y + 1, body.width, body.height - 1);
 }
 
+/// The website: its link as a QR code, who is signed in, and the keys that manage it.
+fn draw_remote_popup(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    app.remote_popup_area = None;
+    if !app.remote_popup {
+        return;
+    }
+    let Some(rem) = app.remote.as_ref() else {
+        app.remote_popup = false;
+        return;
+    };
+    let (anywhere, note) = rem.reach();
+    let (public, starting) = (anywhere == Some(true), anywhere.is_none());
+    let link = rem.link();
+    let clients = rem.clients();
+    let code = link.as_ref().filter(|_| !starting).and_then(|(u, _)| crate::qr::Qr::encode(u.as_bytes()).ok()).map(|q| q.render_half_blocks()).unwrap_or_default();
+    let qw = code.first().map_or(0, |l| l.chars().count()) as u16;
+    let w = (qw + 6).max(62).min(area.width.saturating_sub(2));
+    let inner = w.saturating_sub(4) as usize;
+
+    let mut text: Vec<(String, Color)> = Vec::new();
+    match (&link, starting) {
+        (_, true) => text.push(("Connecting to kiln.jpdz.app\u{2026}".into(), pal.beacon)),
+        (Some((_, left)), _) => {
+            let how = if public { "Scan it with your phone's camera." } else { "Open it in a browser that can reach this computer." };
+            text.push((how.into(), pal.ink));
+            text.push((format!("Signs in one browser. Works for {} more min.", left.div_ceil(60)), pal.dim));
+        }
+        (None, _) => text.push(("The link was used or has expired. n makes a new one.".into(), pal.ink)),
+    }
+    if let Some(n) = &note {
+        text.extend(words(n, inner).into_iter().map(|l| (l, pal.ember)));
+    }
+    if rem.readonly {
+        text.push(("View only: browsers can look but not act.".into(), pal.beacon));
+    }
+    match app.awake.as_ref().map(|a| a.state()) {
+        _ if app.lid_ask => {
+            text.push((String::new(), pal.ink));
+            text.push(("Keep working when the lid is closed?".into(), pal.ink));
+            text.extend(words(crate::app::LID_CARE, inner).into_iter().map(|l| (l, pal.dim)));
+        }
+        None => text.push(("Sleeps when idle or closed.".into(), pal.dim)),
+        Some(Some(h)) => text.push((format!("{}.", h.says()), if matches!(h, crate::awake::Hold::Held | crate::awake::Hold::NoLid | crate::awake::Hold::Open) { pal.ok } else { pal.beacon })),
+        Some(None) => {}
+    }
+    for (c, on) in clients.iter().take(4) {
+        text.push((format!("{} {}{}", if *on { "\u{25cf}" } else { "\u{25cb}" }, c.name, if *on { ", connected" } else { "" }), if *on { pal.ok } else { pal.dim }));
+    }
+    // A short terminal keeps the words and the keys; the link can still be copied.
+    let fits = area.height >= code.len() as u16 + text.len() as u16 + 7 && area.width >= qw + 4;
+    let qh = if fits { code.len() as u16 + 1 } else { 0 };
+    let h = (qh + text.len() as u16 + 6).min(area.height);
+    let card = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    app.remote_popup_area = Some(card);
+
+    fade_cells(buf, area, pal.ground, 0.25);
+    let base = Style::new().bg(pal.wall).fg(pal.ink);
+    for y in card.top()..card.bottom() {
+        buf.set_string(card.x, y, " ".repeat(card.width as usize), base);
+    }
+    let x = card.x + 2;
+    buf.set_string(x, card.y + 1, "kiln in your browser", base.add_modifier(Modifier::BOLD));
+    let close = Rect::new(card.right() - 4, card.y + 1, 3, 1);
+    buf.set_string(close.x, close.y, " \u{d7} ", base.fg(pal.dim));
+    app.hits.push((close, Hit::Remote('x')));
+    let mut y = card.y + 3;
+    if fits {
+        for l in &code {
+            buf.set_string(card.x + (w - qw) / 2, y, l, Style::new().bg(Color::Rgb(255, 255, 255)).fg(Color::Rgb(0, 0, 0)));
+            y += 1;
+        }
+        y += u16::from(!code.is_empty());
+    }
+    for (l, c) in &text {
+        if y + 2 >= card.bottom() {
+            break;
+        }
+        buf.set_string(x, y, fit(l, inner), base.fg(*c));
+        y += 1;
+    }
+    let mut kx = x;
+    let keys: &[(char, &str)] = if app.lid_ask { &[('Y', "yes"), ('N', "no"), ('c', "copy link"), ('o', "turn off")] } else { &[('c', "copy link"), ('n', "new link"), ('s', "sign out"), ('l', "lid"), ('o', "turn off")] };
+    for &(hit, l) in keys {
+        let k = hit.to_ascii_lowercase();
+        let s = format!("{k} {l}");
+        let r = Rect::new(kx, card.bottom() - 2, s.width() as u16, 1);
+        if r.right() >= card.right() {
+            break;
+        }
+        buf.set_string(r.x, r.y, k.to_string(), base.fg(pal.beacon).add_modifier(Modifier::BOLD));
+        buf.set_string(r.x + 1, r.y, &s[1..], base.fg(pal.dim));
+        app.hits.push((r, Hit::Remote(hit)));
+        kx = r.right() + 3;
+    }
+}
+
+fn draw_devices_popup(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
+    if !app.devices_popup {
+        app.devices_popup_area = None;
+        return;
+    }
+    let items = app.devices_filtered();
+    let w = area.width.saturating_sub(6).clamp(36, 54);
+    let list_h = (items.len().max(1) as u16).min(10);
+    let host_extra = u16::from(app.device_host.is_some());
+    let h = (5 + list_h + host_extra).min(area.height.saturating_sub(2));
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 3;
+    let card = Rect::new(x, y, w, h);
+    app.devices_popup_area = Some(card);
+
+    let bg = Style::new().bg(pal.wall).fg(pal.ink);
+    let dim = bg.fg(pal.dim);
+    fade_cells(buf, area, pal.ground, 0.35);
+    buf.set_style(card, bg);
+    for col in card.x..card.right() {
+        buf.set_string(col, card.y, "─", dim);
+        buf.set_string(col, card.bottom() - 1, "─", dim);
+    }
+    for row in card.y + 1..card.bottom() - 1 {
+        buf.set_string(card.x, row, "│", dim);
+        buf.set_string(card.right() - 1, row, "│", dim);
+    }
+    buf.set_string(card.x, card.y, "╭", dim);
+    buf.set_string(card.right() - 1, card.y, "╮", dim);
+    buf.set_string(card.x, card.bottom() - 1, "╰", dim);
+    buf.set_string(card.right() - 1, card.bottom() - 1, "╯", dim);
+
+    // Search bar matching Zeron's device switcher
+    let sy = card.y + 1;
+    buf.set_string(card.x + 2, sy, "⌕ ", dim);
+    let query_txt = if app.devices_query.is_empty() {
+        ("Search devices…".to_string(), dim)
+    } else {
+        (app.devices_query.clone(), bg)
+    };
+    buf.set_string(card.x + 4, sy, fit(&query_txt.0, card.width.saturating_sub(9) as usize), query_txt.1);
+    let close_x = card.right().saturating_sub(4);
+    buf.set_string(close_x, sy, " × ", dim);
+    app.hits.push((Rect::new(close_x, sy, 3, 1), Hit::DevicesClose));
+
+    // Separator
+    for col in card.x + 1..card.right() - 1 {
+        buf.set_string(col, card.y + 2, "─", dim);
+    }
+
+    // Device rows
+    let sel = app.devices_sel.min(items.len().saturating_sub(1));
+    let mut ry = card.y + 3;
+    if items.is_empty() {
+        buf.set_string(card.x + 2, ry, "No matching devices", dim);
+    } else {
+        for (idx, (slot, name, online, active)) in items.iter().take(list_h as usize).enumerate() {
+            let row_rect = Rect::new(card.x + 1, ry, card.width - 2, 1);
+            let is_sel = idx == sel;
+            let rst = if is_sel {
+                Style::new().bg(mix(pal.wall, pal.ink, 0.12)).fg(pal.ink)
+            } else {
+                bg
+            };
+            buf.set_style(row_rect, rst);
+            let tag = match slot {
+                None => ("You", rst.fg(if *active { pal.beacon } else { pal.dim })),
+                Some(_) if *online => ("● online", rst.fg(pal.ok)),
+                Some(_) => ("○ offline", rst.fg(pal.dim)),
+            };
+            let rm_w: u16 = if is_sel && slot.is_some() { 2 } else { 0 };
+            let tag_w = tag.0.width() as u16;
+            buf.set_string(row_rect.x + 1, ry, "▣ ", rst.fg(if *active { pal.beacon } else { pal.dim }));
+            buf.set_string(
+                row_rect.x + 3,
+                ry,
+                fit(name, row_rect.width.saturating_sub(tag_w + rm_w + 5) as usize),
+                if *active || is_sel { rst.add_modifier(Modifier::BOLD) } else { rst },
+            );
+            let tag_x = row_rect.right().saturating_sub(tag_w + rm_w + 1);
+            buf.set_string(tag_x, ry, tag.0, tag.1);
+            app.hits.push((row_rect, Hit::DeviceSelect(*slot)));
+            if let Some(i) = slot.filter(|_| is_sel) {
+                let rx = row_rect.right().saturating_sub(2);
+                buf.set_string(rx, ry, "×", rst.fg(pal.ember));
+                app.hits.push((Rect::new(rx, ry, 2, 1), Hit::DeviceRemove(i)));
+            }
+            ry += 1;
+        }
+    }
+
+    // Optional active host line
+    if let Some(h) = &app.device_host {
+        let hy = card.bottom() - 3;
+        let code = h.current_pair_code().unwrap_or_else(|| "expired".into());
+        let line = format!("hosting {} · code {code}", h.url());
+        buf.set_string(card.x + 2, hy, fit(&line, card.width.saturating_sub(4) as usize), bg.fg(pal.ok));
+    }
+
+    // Footer actions
+    let fy = card.bottom() - 2;
+    let mut fx = card.x + 2;
+    let actions: Vec<(&str, Hit, Color)> = if app.device_host.is_some() {
+        vec![("[c] code", Hit::DeviceNewCode, pal.ink), ("[h] stop", Hit::DeviceStop, pal.ember)]
+    } else {
+        vec![("[h] host", Hit::DeviceHost, pal.beacon)]
+    };
+    for (lbl, hit, fg) in actions {
+        let lw = lbl.width() as u16;
+        if fx + lw + 2 >= card.right() { break; }
+        buf.set_string(fx, fy, lbl, bg.fg(fg));
+        app.hits.push((Rect::new(fx, fy, lw, 1), hit));
+        fx += lw + 2;
+    }
+    let hint = "esc";
+    buf.set_string(card.right().saturating_sub(hint.width() as u16 + 2), fy, hint, dim);
+}
+
+fn draw_peer(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
+    if r.height < 6 || r.width < 24 {
+        return;
+    }
+    let header = Style::new().bg(pal.wall).fg(pal.ink);
+    let plain = Style::new().bg(pal.ground).fg(pal.ink);
+    buf.set_style(r, plain);
+
+    let bar = Rect::new(r.x, r.y, r.width, 1);
+    buf.set_style(bar, header);
+    let peer_name = app.active_peer_name();
+    let online = app.active_peer.as_deref().and_then(|id| app.peer_online.get(id)).copied().unwrap_or(false);
+    buf.set_string(bar.x + 1, bar.y, if online { "● " } else { "○ " }, header.fg(if online { pal.ok } else { pal.ember }));
+    buf.set_string(bar.x + 3, bar.y, fit(&peer_name, bar.width.saturating_sub(24) as usize), header.add_modifier(Modifier::BOLD));
+
+    let back = " ← You ";
+    let bx = bar.right().saturating_sub(back.width() as u16 + 1);
+    buf.set_string(bx, bar.y, back, header.fg(pal.beacon));
+    app.hits.push((Rect::new(bx, bar.y, back.width() as u16, 1), Hit::PeerBack));
+
+    let body = Rect::new(r.x, r.y + 1, r.width, r.height.saturating_sub(3));
+    let list_w = if body.width >= 60 { 26u16 } else { 0 };
+    if list_w > 0 {
+        let lr = Rect::new(body.x, body.y, list_w, body.height);
+        buf.set_style(lr, Style::new().bg(pal.ground).fg(pal.ink));
+        for y in lr.y..lr.bottom() {
+            buf.set_string(lr.right(), y, "│", plain.fg(pal.haze));
+        }
+        let mut y = lr.y + 1;
+        if let Some(threads) = app.peer_state.as_ref().and_then(|s| s["threads"].as_array()) {
+            for t in threads {
+                if y >= lr.bottom() { break; }
+                let id = t["id"].as_u64().unwrap_or(0);
+                let title = t["title"].as_str().unwrap_or("room");
+                let busy = t["busy"].as_bool().unwrap_or(false);
+                let wait = t["needs_you"].as_bool().unwrap_or(false);
+                let sel = app.peer_thread_id == Some(id);
+                let st = if sel { Style::new().bg(pal.wall).fg(pal.ink) } else { plain };
+                buf.set_style(Rect::new(lr.x, y, lr.width, 1), st);
+                let dot = if wait { ("● ", pal.signal) } else if busy { ("● ", pal.beacon) } else { ("○ ", pal.dim) };
+                buf.set_string(lr.x + 1, y, dot.0, st.fg(dot.1));
+                buf.set_string(lr.x + 3, y, fit(title, lr.width.saturating_sub(4) as usize), st);
+                app.hits.push((Rect::new(lr.x, y, lr.width, 1), Hit::PeerThread(id)));
+                y += 1;
+            }
+        } else {
+            buf.set_string(lr.x + 1, y, "Loading rooms…", plain.fg(pal.dim));
+        }
+    }
+
+    let chat_r = Rect::new(body.x + if list_w > 0 { list_w + 1 } else { 0 }, body.y, body.width.saturating_sub(if list_w > 0 { list_w + 1 } else { 0 }), body.height);
+    if let Some(err) = &app.peer_error {
+        buf.set_string(chat_r.x + 2, chat_r.y + 1, fit(&format!("Peer error: {err}"), chat_r.width.saturating_sub(4) as usize), plain.fg(pal.ember));
+    } else if let Some(detail) = &app.peer_thread_detail {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let w = chat_r.width.saturating_sub(4).max(16) as usize;
+        for b in detail["blocks"].as_array().into_iter().flatten() {
+            let txt = b["text"].as_str().unwrap_or("");
+            match b["type"].as_str().unwrap_or("") {
+                "user" => {
+                    lines.push(Line::from(Span::styled(format!("› {txt}"), Style::new().fg(pal.beacon).add_modifier(Modifier::BOLD))));
+                    lines.push(Line::raw(""));
+                }
+                "assistant" => {
+                    lines.extend(md::render(txt, w, pal));
+                    lines.push(Line::raw(""));
+                }
+                "tool" => {
+                    let t = b["title"].as_str().unwrap_or("tool");
+                    let d = b["detail"].as_str().unwrap_or("");
+                    lines.push(Line::from(Span::styled(format!("  · {t} {d}"), Style::new().fg(pal.dim))));
+                }
+                "error" => lines.push(Line::from(Span::styled(format!("  ! {txt}"), Style::new().fg(pal.ember)))),
+                _ => {}
+            }
+        }
+        let max_h = chat_r.height.saturating_sub(2) as usize;
+        let skip = lines.len().saturating_sub(max_h);
+        for (i, l) in lines.into_iter().skip(skip).take(max_h).enumerate() {
+            buf.set_line(chat_r.x + 2, chat_r.y + 1 + i as u16, &l, chat_r.width.saturating_sub(4));
+        }
+        if let Some(req) = detail["approvals"].as_array().and_then(|a| a.first()) {
+            let ay = chat_r.bottom().saturating_sub(1);
+            buf.set_style(Rect::new(chat_r.x, ay, chat_r.width, 1), header);
+            let title = req["title"].as_str().unwrap_or("Approval needed");
+            buf.set_string(chat_r.x + 2, ay, fit(title, chat_r.width.saturating_sub(26) as usize), header.fg(pal.signal));
+            let mut ax = chat_r.right().saturating_sub(1);
+            for (lbl, k, fg) in [(" [n] Deny ", 'n', pal.ember), (" [a] Always ", 'a', pal.ink), (" [y] Allow ", 'y', pal.ok)] {
+                let lw = lbl.width() as u16;
+                ax = ax.saturating_sub(lw);
+                buf.set_string(ax, ay, lbl, header.fg(fg).add_modifier(Modifier::BOLD));
+                app.hits.push((Rect::new(ax, ay, lw, 1), Hit::PeerApprove(k)));
+            }
+        }
+    } else {
+        buf.set_string(chat_r.x + 2, chat_r.y + 1, "Connecting…", plain.fg(pal.dim));
+    }
+
+    // Composer row for sending messages straight to the peer room
+    let cy = r.bottom().saturating_sub(2);
+    buf.set_style(Rect::new(r.x, cy, r.width, 2), header);
+    buf.set_string(r.x + 2, cy, "› ", header.fg(pal.beacon));
+    let prompt = if app.peer_input.is_empty() {
+        (format!("Message {}… (enter sends, esc returns to You)", peer_name), header.fg(pal.dim))
+    } else {
+        (app.peer_input.clone(), header)
+    };
+    buf.set_string(r.x + 4, cy, fit(&prompt.0, r.width.saturating_sub(6) as usize), prompt.1);
+}
+
 fn draw_macvm(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     use crate::macvm::{State, INSTALL_CMD};
     if r.height < 4 || r.width < 16 {
@@ -7917,6 +8253,13 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
             } else {
                 left = vec![("↻", "Check again", Hit::MacVmCheck)];
             }
+        }
+        View::Peer => {
+            left = vec![
+                ("←", "You", Hit::PeerBack),
+                ("↻", "Refresh", Hit::PeerRefresh),
+                ("▣", "Devices", Hit::DevicesOpen),
+            ];
         }
         View::Chat => {}
     }
@@ -11393,6 +11736,64 @@ index 111..222 100644
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let html_raw = screen_text(&terminal);
         assert!(html_raw.contains("<h1>Title</h1>"), "{html_raw}");
+    }
+
+    #[tokio::test]
+    async fn the_website_panel_asks_about_the_lid_first() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), std::path::PathBuf::from("/tmp"), tx.clone(), None);
+        app.remote = Some(crate::remote::Handle::start(crate::remote::Opts { readonly: false, lan: false, anywhere: false, port: 0 }, None, tx).unwrap());
+        app.welcome = false;
+        app.remote_popup = true;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 60)).unwrap();
+        for (ask, there) in [(true, true), (false, false)] {
+            app.lid_ask = ask;
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert_eq!(text.contains("Keep working when the lid is closed?") && text.contains("y yes") && text.contains("n no"), there, "{text}");
+            assert_eq!(text.contains("n new link"), !there);
+            assert!(text.contains("o turn off"), "{text}");
+            assert_eq!(app.hits.iter().any(|(_, h)| matches!(h, Hit::Remote('Y'))), there);
+        }
+    }
+
+    #[tokio::test]
+    async fn devices_popup_renders_local_and_peer_with_remove_hit() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Pal::night(), dir.path().to_path_buf(), tx, None);
+        app.welcome = false;
+        app.device_store.local.name = "Ratnam's Mac Mini".into();
+        app.device_store.peers.push(crate::devices::Peer {
+            id: "peer1".into(),
+            name: "Ratnam MBA".into(),
+            url: "http://100.64.0.2:4789".into(),
+            token: "tok".into(),
+            ssh_host: None,
+            ssh_port: None,
+            added_at: 0,
+            last_seen: None,
+        });
+        app.peer_online.insert("peer1".into(), true);
+        app.devices_popup = true;
+        app.devices_sel = 1;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen = (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("Search devices…"), "{screen}");
+        assert!(screen.contains("Ratnam's Mac Mini"), "{screen}");
+        assert!(screen.contains("You"), "{screen}");
+        assert!(screen.contains("Ratnam MBA"), "{screen}");
+        assert!(screen.contains("● online"), "{screen}");
+        assert!(app.hits.iter().any(|(_, h)| matches!(h, Hit::DeviceRemove(0))));
     }
 }
 

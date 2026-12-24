@@ -28,6 +28,7 @@
 - **Your logins, not ours.** kiln drives each agent's own CLI and reuses its sign-in and plan. No API keys, no proxy.
 - **Rooms, side by side.** One conversation per room. Fork it, open a side chat on another agent, or hand off work (*"have codex review this on gpt-5.5"*).
 - **A side panel that does things.** Live diffs, todos and reminders, usage across every agent, and **docs and papers**: PDFs, epub, docx, pptx, xlsx and Markdown, figures and logos included, read right beside the chat. Drop any file on the window to attach it.
+- **In your browser too.** `/remote` shows a QR code. Scan it to follow and steer your agents from your phone at [kiln.jpdz.app](https://kiln.jpdz.app), encrypted end to end. If your computer is asleep, messages wait for it.
 - **Agents get kiln's tools.** Todos, reminders, hand-offs and document reading (`doc_read`) arrive over a built-in MCP server. Just ask. No slash commands needed.
 - **Loops, goals, standing jobs.** `/goal all tests pass check: cargo test` keeps going until it's true.
 - **Smooth and alive.** Pixel-art skies, a kiln that lights when you arrive, and a renderer that only redraws when something changes. Sub-millisecond keypresses, even with agents streaming.
@@ -73,6 +74,8 @@ The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, ful
 ## Changelog
 
 Newest first. The full notes are in [CHANGELOG.md](CHANGELOG.md), and each install is on the [releases](https://github.com/ratnam1510/kiln/releases) page.
+
+**[0.1.8](https://github.com/ratnam1510/kiln/releases/tag/v0.1.8)** · kiln in your browser: `/remote` opens your rooms on a phone or any computer, encrypted end to end, with messages that wait while your computer sleeps. MacBooks can keep working with the lid closed. `kiln serve` for a computer you leave on, and `/devices` to switch between paired ones.
 
 **[0.1.6](https://github.com/ratnam1510/kiln/releases/tag/v0.1.6)** · Real webpage previews for HTML files inside the terminal (WebKit/Chromium with zoom, scroll, and raw toggle), HTML/CSS syntax highlighting, inline/block HTML rendering in chat, and `/swarm` for parallel multi-agent runs with unified synthesis.
 

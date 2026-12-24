@@ -63,6 +63,8 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("video", "", "[path]", "play a video in this room (esc stops)"),
     ("preview", "web", "[url|port|path]", "open a live interactive HTML or localhost preview"),
     ("mac", "vm", "[status|up|stop|refresh|install]", "open the terminal-mac VM sidebar panel"),
+    ("remote", "web", "[on|view|lan|local|new|signout|off]", "open kiln in your phone or any browser: link and QR code"),
+    ("devices", "device", "[host|code|pair|rename|remove|stop]", "switch between paired kiln devices (Mac mini, MacBook)"),
     ("update", "", "[now|check|preview]", "check for updates, preview forge, or upgrade kiln"),
     ("swarm", "", "[agents|xN] [--shared] <task> · status · stop", "run multiple agents in parallel on a task, then synthesize"),
     ("night", "", "", "dark theme"),

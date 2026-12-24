@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.8
+
+- **kiln in your browser.** `/remote` shows a QR code that opens your rooms on a phone or any computer at [kiln.jpdz.app](https://kiln.jpdz.app): live replies, thinking and tool steps, approvals, diffs (side by side when there is room), images, plans, queued messages, new chats, and model and effort. Each room has the landscape it has in the terminal, redrawn for the web, with light and dark themes.
+- A link signs in one browser, once, and stops working after ten minutes. `/remote signout` ends every browser's access, and the website can end one at a time. `/remote view` starts a link that can look but not act.
+- Nothing to install and no open ports: kiln dials out to a small relay (`relay/`). What the browser and kiln say to each other is encrypted between the two of them, so the relay carries it without being able to read it. `/remote lan` and `/remote local` skip the relay. `KILN_RELAY` points kiln at your own.
+- When the computer is asleep or offline the page says so and still shows your recent rooms. Messages you write wait at the relay, encrypted, and are delivered once each, in order, when it wakes.
+- A MacBook can keep working with its lid closed while the website is on. `/remote` asks the first time. If you say yes: always when plugged in, and on battery while an agent works or for half an hour after you last looked. It lets go at 20% battery or when the Mac runs hot, and puts the lid back to normal however kiln ends. `l` in the `/remote` panel changes your answer. `kiln lid` tests it on your Mac; this has not been tried on every model yet.
+- `kiln serve` runs kiln without a terminal, for a computer you leave on.
+- `/devices`, `kiln host` and `kiln pair` switch the terminal between paired computers over your network or SSH.
+
 ## 0.1.6
 
 - HTML files (`.html`, `.htm`, `.xhtml`) now render as the actual webpage inside the terminal via Apple WebKit (`WKWebView`, compiled once to `data_dir/bin/kiln-webshot-v1`) on macOS or headless Chromium elsewhere, complete with CSS, SVG, webfonts, and JavaScript. Open them in the Files tab or right-hand side panel with `−`/`+`/`0` zoom, smooth scroll/pan, `Copy`, and `r` / `Raw text` to switch to editable syntax-highlighted source. Falls back to Markdown preview when no web engine is available.

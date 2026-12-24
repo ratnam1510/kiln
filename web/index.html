@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>kiln</title>
+<meta name="description" content="Follow and steer your coding agents from any browser.">
+<meta name="theme-color" content="#F3F6F9">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/FunnelDisplay.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/FunnelSans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<svg style="display:none">
+  <symbol id="back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="M12 19V5M5.5 11.5L12 5l6.5 6.5"/></symbol>
+  <symbol id="square" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/></symbol>
+  <symbol id="clip" viewBox="0 0 24 24"><path d="M20 11.5l-8.2 8.2a5 5 0 01-7-7L13 4.4a3.3 3.3 0 014.7 4.7l-8.2 8.2a1.7 1.7 0 01-2.4-2.4l7.6-7.5"/></symbol>
+  <symbol id="dots" viewBox="0 0 24 24"><path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="2.600"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8.500" y="8.500" width="11" height="11" rx="2.500"/><path d="M15.500 5.500v-.5a1.500 1.500 0 00-1.500-1.500H6A2.500 2.500 0 003.500 6v8A1.500 1.500 0 005 15.500h.5"/></symbol>
+  <symbol id="alert" viewBox="0 0 24 24"><path d="M12 4l9 15.500H3z"/><path d="M12 10v4M12 16.700v.1"/></symbol>
+  <symbol id="spark" viewBox="0 0 24 24"><path d="M12 3.500c.6 5 3.500 7.900 8.500 8.500-5 .6-7.900 3.500-8.500 8.500-.6-5-3.500-7.900-8.500-8.500 5-.6 7.900-3.500 8.500-8.500z"/></symbol>
+  <symbol id="file" viewBox="0 0 24 24"><path d="M13.500 3.500h-7v17h11v-13z"/><path d="M13.500 3.500v4h4"/></symbol>
+  <symbol id="pencil" viewBox="0 0 24 24"><path d="M4.500 19.500l1-4L16 5l3 3L8.500 18.500z"/></symbol>
+  <symbol id="lens" viewBox="0 0 24 24"><circle cx="10.500" cy="10.500" r="6"/><path d="M15 15l5 5"/></symbol>
+  <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.500"/><path d="M3.500 12h17M12 3.500c5 5 5 12 0 17-5-5-5-12 0-17z"/></symbol>
+  <symbol id="prompt" viewBox="0 0 24 24"><path d="M5 7l5 5-5 5M12.500 17.500H19"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.500"/><path d="M12 7v5.300l3.300 2"/></symbol>
+  <symbol id="x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="side" viewBox="0 0 24 24"><rect x="3.500" y="4.500" width="17" height="15" rx="3"/><path d="M9.500 4.500v15"/></symbol>
+  <symbol id="hills" viewBox="0 0 24 24"><path d="M2.500 19l6.200-9.500 4 6 2.600-3.700L21.500 19z"/><circle cx="16.500" cy="6.500" r="2"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M20 14.2A8.3 8.3 0 019.8 4 8.3 8.3 0 1020 14.200z"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.500v2M12 19.500v2M2.500 12h2M19.500 12h2M5.300 5.300l1.400 1.400M17.300 17.300l1.400 1.400M5.300 18.700l1.400-1.400M17.300 6.700l1.400-1.400"/></symbol>
+</svg>
+
+<canvas id="land" aria-hidden="true"></canvas>
+<main id="site">
+  <section class="view" id="pair" aria-labelledby="pair-h">
+    <div class="sky"><div class="bar"><span class="mark">kiln</span><span class="gap"></span><button class="round theme" aria-label="Switch between light and dark"><svg class="i moon"><use href="#moon"/></svg><svg class="i sun"><use href="#sun"/></svg></button></div><span class="foot"></span><canvas class="piece" aria-hidden="true"></canvas></div>
+    <div class="slab"><div class="words">
+      <h1 id="pair-h">Open kiln here</h1>
+      <p id="pair-p">Looking for your computer.</p>
+      <form id="paste" hidden><input id="link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Link from kiln" placeholder="Paste the link from kiln"><button class="btn">Open</button></form>
+      <button class="btn main" id="connect" hidden>Connect this browser</button>
+    </div></div>
+  </section>
+
+  <section class="view" id="rooms" aria-label="Rooms">
+    <div class="sky"><div class="bar"><button class="round" id="narrow" aria-label="Fold the room list" aria-expanded="true"><svg class="i"><use href="#side"/></svg></button><h1 tabindex="-1" class="over">Rooms</h1><span class="gap"></span>
+      <a class="pill" href="#/devices"><span class="dot"></span><span class="computer">Computer</span></a>
+      <button class="round" popovertarget="places" aria-label="Change the scenery"><svg class="i"><use href="#hills"/></svg></button><button class="round theme" aria-label="Switch between light and dark"><svg class="i moon"><use href="#moon"/></svg><svg class="i sun"><use href="#sun"/></svg></button></div>
+      <canvas class="piece" id="group" aria-hidden="true"></canvas><div id="spots"></div><div class="off" id="tag">Needs you</div></div>
+    <div class="slab"><label id="find" hidden><svg class="i"><use href="#lens"/></svg><input type="search" aria-label="Find a room" placeholder="Find a room"></label><div id="list"></div>
+    <div id="dock"><a class="btn main fab" href="#/new"><svg class="i"><use href="#plus"/></svg><span class="sr">New chat</span></a></div></div>
+  </section>
+
+  <section class="view" id="room" aria-label="Room">
+    <div class="bar"><a class="round back" href="#/rooms" aria-label="Back to rooms"><svg class="i"><use href="#back"/></svg></a><div class="over"><h1 tabindex="-1" id="room-h"></h1><small id="room-dir"></small></div><span class="gap"></span><a class="pill" id="todiff"></a><button class="round" id="more" popovertarget="menu" aria-label="Room options"><svg class="i"><use href="#dots"/></svg></button></div>
+    <div class="sky"><div class="now over" id="now" aria-live="polite"></div><span class="foot"></span><canvas class="piece" aria-hidden="true"></canvas></div>
+    <div class="slab"><div id="scroll"><div class="talk"><button id="older" class="btn quiet" hidden>Show earlier messages</button><div id="talk"></div><div id="ask"></div><div id="plan"></div><div id="away"></div></div></div>
+    <button id="latest" class="pill" hidden><svg class="i"><use href="#down"/></svg><span>Latest</span></button>
+    <div class="composer"><div id="queue"></div><form id="say"><div id="pics"></div><button type="button" class="round" id="attach" aria-label="Attach an image"><svg class="i"><use href="#clip"/></svg></button><textarea id="text" rows="1" aria-label="Message"></textarea><button type="button" id="brain" popovertarget="models"></button><button type="button" id="when" hidden></button><input type="file" id="pick" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden><button id="go" aria-label="Send"><svg class="i send"><use href="#up"/></svg><span><svg class="i"><use href="#square"/></svg>Stop</span></button></form></div></div>
+  </section>
+
+  <section class="view" id="changes" aria-label="Changes">
+    <div id="grip" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of changes"></div>
+    <div class="slab"><header><a class="round back" id="diff-back" aria-label="Back to the room"><svg class="i"><use href="#back"/></svg></a><h1 tabindex="-1">Changes</h1><p id="total"></p><button id="scope" class="btn" hidden></button><button class="round" id="shut" aria-label="Close changes"><svg class="i"><use href="#x"/></svg></button></header>
+    <div class="work"><button id="which" aria-expanded="false" aria-controls="files"></button><div class="files" id="files"></div>
+    <pre class="diff" id="diff" tabindex="0" aria-label="Changed lines"></pre></div></div>
+  </section>
+
+  <section class="view" id="new" aria-label="New chat">
+    <div class="sky"><div class="bar"><a class="round back" href="#/rooms" aria-label="Back to rooms"><svg class="i"><use href="#back"/></svg></a><h1 tabindex="-1" class="over">New chat</h1></div><canvas class="piece" aria-hidden="true"></canvas></div>
+    <div class="slab"><form id="start"></form></div>
+  </section>
+
+  <section class="view" id="devices" aria-label="Devices">
+    <div class="sky"><div class="bar"><a class="round back" href="#/rooms" aria-label="Back to rooms"><svg class="i"><use href="#back"/></svg></a><h1 tabindex="-1" class="over">Devices</h1></div><span class="foot f1"></span><canvas class="piece home" aria-hidden="true"></canvas></div>
+    <div class="slab lit"><div class="body" id="devices-body"></div></div>
+  </section>
+</main>
+<div id="places" popover aria-label="Scenery"></div>
+<div id="models" popover aria-label="Model and effort"></div>
+<div id="menu" popover></div>
+<div id="line" role="status" hidden><span class="arc"></span>Reconnecting to your computer</div>
+<div id="flash"></div>
+<div id="toast" role="status"></div>
+</body>
+</html>

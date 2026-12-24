@@ -1,6 +1,6 @@
 [package]
 name = "kiln"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 description = "Every coding agent you're signed in to, in one terminal"
 license = "MIT"
@@ -20,6 +20,9 @@ pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfi
 pulldown-cmark = "0.13.6"
 ratatui = { version = "0.30.2", features = ["unstable-backend-writer"] }
 regex = "1"
+ring = "0.17"
+# Names the crypto rustls uses for the relay's TLS; without exactly one it panics on the first connection.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 roxmltree = "0.21.2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,6 +30,7 @@ serde_json = "1.0.154"
 sha2 = "0.11.3"
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 unicode-width = "0.2.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

@@ -463,6 +463,44 @@ environment. Firecrawl handles Kiln's batched searches and can render public
 pages that need JavaScript; those queries and URLs are sent to Firecrawl and may
 use Firecrawl credits. Without a key, the built-in research tools still work.
 
+## In your browser
+
+`/remote` turns on the website and shows a QR code. Scan it, or press `c` to
+copy the link, and your rooms open at kiln.jpdz.app. A link signs in one
+browser, once, within ten minutes; `n` makes another.
+
+```
+/remote            reach it from anywhere, through kiln.jpdz.app
+/remote view       look only: no messages, answers or changes
+/remote lan        this network only, over plain http
+/remote local      this computer only
+/remote new        a new link
+/remote signout    sign every browser out
+/remote off
+```
+
+kiln connects out to the relay, so there is no port to open. The browser and
+kiln agree on a key when they pair, using the secret after the `#` in the link,
+which browsers do not send to any server. Everything after that is encrypted
+between the two. The relay sees when messages pass and how big they are, not
+what they say. As with any website, you trust the page it serves; its code is
+in `web/` and the relay's in `relay/`. To run your own, deploy `relay/` and set
+`KILN_RELAY` to its address.
+
+**Asleep or offline.** The page still opens and shows your recent rooms. What
+you write waits at the relay, encrypted, for up to a week, and goes to its room
+when the computer is back.
+
+**With the lid closed.** The first time, `/remote` asks whether to keep a
+MacBook working with its lid closed. If you say yes, it does so while the
+website is on: always when plugged in, and on battery while an agent is
+working or for half an hour after you last looked. It stops at 20% battery or
+when the Mac runs hot. Don't put a working MacBook in a bag. `l` in the
+`/remote` panel changes your answer. `kiln lid` tests it on your Mac.
+
+**Without a terminal.** `kiln serve` runs the same thing on a computer you
+leave on, and prints the link. See `kiln serve --help`.
+
 ## Commands
 
 ```
@@ -477,6 +515,7 @@ use Firecrawl credits. Without a key, the built-in research tools still work.
 /import                resume a claude or codex session from this project as a room
 /export [json]         save the room as Markdown (or JSON) under exports/
 /bili on|off           toggle compression (agent restarts, session resumes)
+/remote                open kiln in your phone or any browser
 /research <question>   public-web research with citations
 /side [agent]          a side chat (or just ask: "open a codex side chat")
 /fork [agent]          a copy of this conversation (or: "fork this to agy")

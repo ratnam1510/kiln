@@ -5,6 +5,7 @@
 //! Agent I/O runs on its own tasks, so a chatty agent never blocks input.
 
 mod app;
+mod awake;
 mod attachment;
 mod connect;
 mod csv;
@@ -19,6 +20,11 @@ mod pic;
 mod video;
 mod chrome;
 mod computer;
+mod devices;
+mod qr;
+mod relay;
+mod remote;
+mod web;
 mod macvm;
 mod octopus;
 mod pix;
@@ -149,6 +155,29 @@ async fn run() -> anyhow::Result<()> {
     {
         return update::cli(&args[1..]).await;
     }
+    match args.first().map(String::as_str) {
+        Some("__awake") => return Ok(awake::guard(args.get(1).is_some_and(|a| a == "lid"))),
+        Some("lid") if !std::path::Path::new("lid").is_dir() => return awake::test(),
+        _ => {}
+    }
+    if args.first().map(String::as_str) == Some("serve") && !std::path::Path::new("serve").is_dir() {
+        return serve_headless(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("host") && !std::path::Path::new("host").is_dir() {
+        return host_headless(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("pair") && !std::path::Path::new("pair").is_dir() {
+        let code = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: kiln pair <code> <url|ssh://host>"))?;
+        let target = args.get(2).ok_or_else(|| anyhow::anyhow!("usage: kiln pair <code> <url|ssh://host>"))?;
+        let mut st = devices::DeviceStore::load();
+        let peer = devices::pair_with(code, target, &st.local).map_err(|e| anyhow::anyhow!(e))?;
+        let name = peer.name.clone();
+        let url = peer.url.clone();
+        st.upsert_peer(peer);
+        st.save().map_err(|e| anyhow::anyhow!(e))?;
+        println!("Paired with {name} ({url}). Open kiln and run /devices to switch.");
+        return Ok(());
+    }
     let mut night = !std::env::var("KILN_THEME").is_ok_and(|v| v == "day");
     let mut cwd = std::env::current_dir()?;
     let mut ephemeral = false;
@@ -159,7 +188,7 @@ async fn run() -> anyhow::Result<()> {
             "--day" => night = false,
             "--ephemeral" => ephemeral = true,
             "-h" | "--help" => {
-                println!("kiln [dir] [--night|--day] [--ephemeral]\nkiln update [--check|--demo]\nkiln run --help\nkiln run --evolve [--k n] [--mode sequential|parallel] [--check cmd] <task>\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
+                println!("kiln [dir] [--night|--day] [--ephemeral]\nkiln serve [--view] [--lan] [--local] [--port <n>] [--url <https url>] [dir]\nkiln lid   (test whether this laptop keeps working with its lid closed)\nkiln host [--lan] [--port <n>] [dir]\nkiln pair <code> <url|ssh://host>\nkiln update [--check|--demo]\nkiln run --help\nkiln run --evolve [--k n] [--mode sequential|parallel] [--check cmd] <task>\n\nEvery coding-agent CLI you are signed in to, in one terminal: claude, codex, agy\n(Antigravity), opencode, cursor, copilot, grok and any ACP agent listed in\n~/.config/kiln/agents.json. Each conversation is a room.");
                 return Ok(());
             }
             "gate" if is_named_subcommand("gate", &args, None, is_dir) => return gate(),
@@ -374,6 +403,7 @@ async fn run() -> anyhow::Result<()> {
     .await;
 
     if !exit_after_first {
+        app.stop_remote();
         app.save_all();
         app.finish_pending_worktrees().await;
     }
@@ -399,6 +429,210 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     result
+}
+
+/// kiln without a terminal: the website and the rooms behind it.
+async fn serve_headless(args: &[String]) -> anyhow::Result<()> {
+    let mut opts = remote::Opts::default();
+    let mut public = None;
+    let mut cwd = std::env::current_dir()?;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| it.next().cloned().ok_or_else(|| anyhow::anyhow!("{a} needs {what}"));
+        match a.as_str() {
+            "--view" => opts.readonly = true,
+            "--lan" => opts.lan = true,
+            "--local" => opts.anywhere = false,
+            "--port" => opts.port = value("a port")?.parse().map_err(|_| anyhow::anyhow!("--port needs a number from 1 to 65535"))?,
+            "--url" => public = Some(value("the https address that reaches this port")?),
+            "-h" | "--help" => {
+                println!(
+                    "kiln serve [options] [dir]\n\nRun kiln without a terminal and open it in a browser. Prints a link and QR code that sign in one browser.\n\n  \
+                     --view         look only: no messages, answers or changes\n  \
+                     --lan          reach it from this network instead of kiln.jpdz.app (plain http)\n  \
+                     --local        this computer only\n  \
+                     --port <n>     listen here (default {})\n  \
+                     --url <url>    your own https address for that port, such as a tunnel you run\n\nPress Enter for a new link.",
+                    remote::DEFAULT_PORT
+                );
+                return Ok(());
+            }
+            p if p.starts_with('-') => anyhow::bail!("unknown option {p}; see kiln serve --help"),
+            p => cwd = PathBuf::from(p).canonicalize()?,
+        }
+    }
+    let store = store::Store::open().ok();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = app::App::new(theme::Pal::night(), cwd, tx, store);
+    app.start_remote(opts, public)?;
+    let show = |app: &app::App| {
+        use std::io::{IsTerminal, Write};
+        let Some(r) = &app.remote else { return };
+        let (anywhere, note) = r.reach();
+        if anywhere.is_none() {
+            println!("Connecting to kiln.jpdz.app\u{2026}");
+        } else if let Some((url, left)) = r.link() {
+            if let Some(q) = qr::Qr::encode(url.as_bytes()).ok().filter(|_| stdout().is_terminal()) {
+                for l in q.render_half_blocks() {
+                    println!("  \x1b[30;107m{l}\x1b[0m");
+                }
+            }
+            println!("\n{url}\n\nSigns in one browser. Works for {} more minutes; press Enter for a new link.", left.div_ceil(60));
+        }
+        if let Some(n) = note {
+            println!("{n}");
+        }
+        if app.lid_ask {
+            println!("\nKeep working when the lid is closed? Type y or n, then Enter.\n{}", app::LID_CARE);
+        } else if let Some(h) = app.awake.as_ref().and_then(|a| a.state()).filter(|h| *h != awake::Hold::NoLid) {
+            println!("{}.", h.says());
+        }
+        let _ = stdout().flush();
+    };
+    show(&app);
+    let (mut line, mut shown) = (None, false);
+
+    let mut keys = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(tokio::io::stdin()));
+    let mut typing = true;
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    while !app.quit {
+        app.heal_socket();
+        let reap_in = app.reap();
+        let reap_due = tokio::time::sleep(reap_in.unwrap_or(Duration::from_secs(3600)) + Duration::from_millis(50));
+        let remind_at = [app.next_reminder(), app.next_loop(), app.next_standing(), app.next_kernel()].into_iter().flatten().min();
+        let remind_due = tokio::time::sleep(Duration::from_secs(remind_at.map(|t| (t - todo::now()).clamp(0, 86400) as u64).unwrap_or(3600)) + Duration::from_millis(200));
+        tokio::select! {
+            Some(msg) = rx.recv() => {
+                let mut told = None;
+                let mut next = Some(msg);
+                while let Some(m) = next {
+                    if let event::Msg::RemoteEvent(e) = &m {
+                        told = Some(e.clone());
+                    }
+                    app.on_msg(m);
+                    next = rx.try_recv().ok();
+                }
+                match told {
+                    // The line drops and returns with sleep and Wi-Fi; only the first time is news.
+                    Some(remote::Event::Line(up, _)) if line != Some(up) && (up || line.is_none()) => {
+                        if line != Some(false) || up && !shown { show(&app); }
+                        shown |= up;
+                        line = Some(up);
+                    }
+                    Some(remote::Event::Line(up, _)) => line = Some(up),
+                    Some(remote::Event::Note(n)) => println!("{n}"),
+                    Some(remote::Event::Paired(who)) => println!("{who} signed in."),
+                    _ => {}
+                }
+            }
+            line = keys.next_line(), if typing => match line {
+                Ok(Some(l)) if app.lid_ask && matches!(l.trim(), "y" | "Y" | "yes" | "n" | "N" | "no") => {
+                    app.set_lid(l.trim().to_lowercase().starts_with('y'));
+                    println!("{}", if app.lid_on() { "Yes: it keeps working with the lid closed." } else { "No: closing the lid lets it sleep." });
+                }
+                Ok(Some(_)) => {
+                    if let Some(r) = &app.remote {
+                        r.new_link()?;
+                    }
+                    show(&app);
+                }
+                _ => typing = false,
+            },
+            _ = tick.tick(), if app.animating() => app.on_tick(),
+            _ = reap_due, if reap_in.is_some() => {}
+            _ = remind_due, if remind_at.is_some() => {
+                app.fire_reminders();
+                app.fire_loops();
+                app.fire_standing();
+                app.fire_kernel();
+                app.notify.clear();
+            }
+            _ = hup.recv() => break,
+            _ = term.recv() => break,
+            _ = int.recv() => break,
+        }
+    }
+    app.stop_remote();
+    app.save_all();
+    app.finish_pending_worktrees().await;
+    Ok(())
+}
+
+async fn host_headless(args: &[String]) -> anyhow::Result<()> {
+    let mut lan = false;
+    let mut port = devices::DEFAULT_PORT;
+    let mut cwd = std::env::current_dir()?;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lan" => lan = true,
+            "--port" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    port = p.parse().map_err(|_| anyhow::anyhow!("invalid --port {p}"))?;
+                }
+            }
+            "-h" | "--help" => {
+                println!(
+                    "kiln host [--lan] [--port <n>] [dir]\n\n\
+                     Host this kiln machine for direct paired-device access over LAN, Tailscale, or SSH (free, zero cloud)."
+                );
+                return Ok(());
+            }
+            p => cwd = PathBuf::from(p).canonicalize()?,
+        }
+        i += 1;
+    }
+    let store = store::Store::open().ok();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = app::App::new(theme::Pal::night(), cwd, tx, store);
+    app.start_device_host(lan, port).map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(h) = &app.device_host {
+        let code = h.current_pair_code().unwrap_or_default();
+        println!("kiln host: {} ({})", h.local.name, h.url());
+        println!("Pair from another machine:");
+        println!("  kiln pair {code} {}", h.url());
+        if !lan {
+            println!("  (or via SSH: kiln pair {code} ssh://<this-host>:{})", h.addr.port());
+        }
+        println!("Press Ctrl+C to stop.");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    loop {
+        app.heal_socket();
+        let reap_in = app.reap();
+        let reap_due = tokio::time::sleep(reap_in.unwrap_or(Duration::from_secs(3600)) + Duration::from_millis(50));
+        tokio::select! {
+            Some(msg) = rx.recv() => {
+                app.on_msg(msg);
+                while let Ok(m) = rx.try_recv() {
+                    app.on_msg(m);
+                }
+            }
+            _ = tick.tick(), if app.animating() => app.on_tick(),
+            _ = reap_due, if reap_in.is_some() => {}
+            _ = hup.recv() => break,
+            _ = term.recv() => break,
+            _ = sigint.recv() => break,
+        }
+        if app.quit {
+            break;
+        }
+    }
+    app.stop_device_host();
+    app.save_all();
+    app.finish_pending_worktrees().await;
+    Ok(())
 }
 
 /// Bell plus a desktop notification (OSC 9 — iTerm2, kitty, WezTerm, Ghostty).

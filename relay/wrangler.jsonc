@@ -1,0 +1,13 @@
+{
+  // Deploy: npx wrangler@4 deploy  (from this folder, signed in to the Cloudflare account that has jpdz.app)
+  "name": "kiln",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "routes": [{ "pattern": "kiln.jpdz.app", "custom_domain": true }],
+  "workers_dev": false,
+  "assets": { "directory": "../web", "binding": "ASSETS", "run_worker_first": ["/r/*", "/mode.js"] },
+  "durable_objects": { "bindings": [{ "name": "COMPUTER", "class_name": "Computer" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Computer"] }],
+  "ratelimits": [{ "name": "KNOCK", "namespace_id": "4790", "simple": { "limit": 60, "period": 60 } }],
+  "observability": { "enabled": false }
+}

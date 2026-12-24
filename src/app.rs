@@ -10,6 +10,10 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use tokio::sync::mpsc::UnboundedSender;
 
+#[path = "app_remote.rs"]
+mod remote;
+pub use remote::LID_CARE;
+
 use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Msg, ThreadId};
 use crate::menu::{self, Act, Data as MenuData, Folders, Item, Kind as MenuKind, Menu};
 use crate::git;
@@ -93,6 +97,19 @@ pub enum Hit {
     MacVmStop,
     MacVmRefresh,
     MacVmClick,
+    /// The website panel: its letter key, or `p` to open it.
+    Remote(char),
+    DevicesOpen,
+    DevicesClose,
+    DeviceSelect(Option<usize>),
+    DeviceHost,
+    DeviceNewCode,
+    DeviceStop,
+    DeviceRemove(usize),
+    PeerThread(u64),
+    PeerApprove(char),
+    PeerRefresh,
+    PeerBack,
     FileAct(usize),
     RefreshChanges,
     DiffFile(usize),
@@ -858,6 +875,7 @@ pub enum View {
     },
     GitGraph(Box<GitGraphState>),
     MacVm,
+    Peer,
     File,
 }
 
@@ -1600,6 +1618,30 @@ pub struct App {
     swarms: Vec<Swarm>,
     /// Optional `terminal-mac` isolated macOS VM sidebar panel.
     pub macvm: crate::macvm::MacVm,
+    /// Local-first paired devices (Mac mini ↔ MacBook, zero cloud).
+    pub device_store: crate::devices::DeviceStore,
+    pub device_host: Option<crate::devices::HostHandle>,
+    /// The website, while it is on.
+    pub remote: Option<crate::remote::Handle>,
+    pub remote_popup: bool,
+    /// Keeps a laptop working with its lid closed while the website is on.
+    pub awake: Option<crate::awake::Awake>,
+    /// This laptop has not been asked yet whether to keep working with its lid closed.
+    pub lid_ask: bool,
+    pub remote_popup_area: Option<Rect>,
+    pub devices_popup: bool,
+    pub devices_popup_area: Option<Rect>,
+    pub devices_query: String,
+    pub devices_sel: usize,
+    pub peer_online: std::collections::HashMap<String, bool>,
+    pub active_peer: Option<String>,
+    pub peer_state: Option<serde_json::Value>,
+    pub peer_thread_id: Option<u64>,
+    pub peer_thread_detail: Option<serde_json::Value>,
+    pub peer_error: Option<String>,
+    pub peer_input: String,
+    peer_tunnel: Option<crate::devices::SshTunnel>,
+    peer_poll_at: Option<Instant>,
 }
 
 impl App {
@@ -1802,6 +1844,26 @@ impl App {
             update_restart: false,
             swarms: Vec::new(),
             macvm: crate::macvm::MacVm::new(),
+            device_store: crate::devices::DeviceStore::load(),
+            device_host: None,
+            remote: None,
+            remote_popup: false,
+            awake: None,
+            lid_ask: false,
+            remote_popup_area: None,
+            devices_popup: false,
+            devices_popup_area: None,
+            devices_query: String::new(),
+            devices_sel: 0,
+            peer_online: std::collections::HashMap::new(),
+            active_peer: None,
+            peer_state: None,
+            peer_thread_id: None,
+            peer_thread_detail: None,
+            peer_error: None,
+            peer_input: String::new(),
+            peer_tunnel: None,
+            peer_poll_at: None,
         };
         if app.motion_ok && app.welcome {
             app.entrance_at = Some(Instant::now());
@@ -2567,6 +2629,12 @@ impl App {
                 _ => [15, 16, 17],
             };
             self.macvm.refresh_async(under, self.out.clone());
+        }
+        if matches!(self.view, View::Peer)
+            && self.active_peer.is_some()
+            && self.peer_poll_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
+        {
+            self.refresh_active_peer();
         }
         self.dirty |= self.hovered_control().is_some() && self.hover_since.elapsed() < Duration::from_millis(200);
         // Exponential glide on wall time (τ ≈ 55 ms): the same feel at 120 fps or
@@ -6749,8 +6817,23 @@ impl App {
     // ---------------------------------------------------------------- agents
 
     pub fn on_msg(&mut self, msg: Msg) {
+        // A browser asking changes nothing by itself, so it must not wake the browsers again.
+        if let Msg::Remote(req, reply) = msg {
+            let _ = reply.send(self.remote_req(req));
+            return;
+        }
+        self.take_msg(msg);
+        if let Some(r) = &self.remote {
+            r.poke();
+        }
+        self.keep_awake();
+    }
+
+    fn take_msg(&mut self, msg: Msg) {
         self.dirty = true;
         match msg {
+            Msg::Remote(..) => {}
+            Msg::RemoteEvent(ev) => self.remote_event(ev),
             Msg::Attachment(result) => self.finish_attachment(result),
             Msg::Explorer(update) => self.explorer.update(update),
             Msg::FileTransfer(update) => match update {
@@ -7332,6 +7415,78 @@ impl App {
             }
             Msg::MacVm(ev) => {
                 self.macvm.apply(ev);
+                self.dirty = true;
+            }
+            Msg::DeviceReq(req, reply) => {
+                let res = self.device_host_req(req);
+                let _ = reply.send(res);
+            }
+            Msg::DeviceEvent(ev) => {
+                match ev {
+                    crate::devices::DeviceEvent::Online(id, online, name) => {
+                        self.peer_online.insert(id.clone(), online);
+                        if online
+                            && let Some(n) = name
+                            && let Some(p) = self.device_store.peers.iter_mut().find(|p| p.id == id)
+                        {
+                            p.name = n;
+                            p.last_seen = Some(crate::devices::now_secs());
+                        }
+                    }
+                    crate::devices::DeviceEvent::Paired(peer) => {
+                        let name = peer.name.clone();
+                        self.peer_online.insert(peer.id.clone(), true);
+                        self.device_store.upsert_peer(peer);
+                        let _ = self.device_store.save();
+                        self.say(format!("paired with {name} · /devices to switch"));
+                    }
+                    crate::devices::DeviceEvent::HostPaired(rec) => {
+                        let name = rec.name.clone();
+                        if let Some(c) = self.device_store.clients.iter_mut().find(|c| c.id == rec.id) {
+                            *c = rec;
+                        } else {
+                            self.device_store.clients.push(rec);
+                        }
+                        let _ = self.device_store.save();
+                        self.say(format!("{name} paired with this device"));
+                    }
+                    crate::devices::DeviceEvent::State { peer_id, snap } => {
+                        if self.active_peer.as_deref() == Some(peer_id.as_str()) {
+                            self.peer_online.insert(peer_id, true);
+                            self.peer_error = None;
+                            if self.peer_thread_id.is_none() {
+                                self.peer_thread_id = snap["threads"]
+                                    .as_array()
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|t| t["id"].as_u64());
+                            }
+                            self.peer_state = Some(snap);
+                        }
+                    }
+                    crate::devices::DeviceEvent::Thread { peer_id, thread_id, detail } => {
+                        if self.active_peer.as_deref() == Some(peer_id.as_str())
+                            && self.peer_thread_id == Some(thread_id)
+                        {
+                            self.peer_thread_detail = Some(detail);
+                            self.peer_error = None;
+                        }
+                    }
+                    crate::devices::DeviceEvent::ActionResult { peer_id, res } => {
+                        if self.active_peer.as_deref() == Some(peer_id.as_str()) {
+                            if let Err(e) = res {
+                                self.peer_error = Some(e);
+                            } else {
+                                self.refresh_active_peer();
+                            }
+                        }
+                    }
+                    crate::devices::DeviceEvent::Error { peer_id, msg } => {
+                        if self.active_peer.as_deref() == Some(peer_id.as_str()) {
+                            self.peer_online.insert(peer_id, false);
+                            self.peer_error = Some(msg);
+                        }
+                    }
+                }
                 self.dirty = true;
             }
             Msg::GitDone(id, res) => {
@@ -8415,7 +8570,7 @@ impl App {
                 }
                 Action::None
             }
-            View::File | View::MacVm => Action::None,
+            View::File | View::MacVm | View::Peer => Action::None,
         };
         match action {
             Action::None => {}
@@ -10754,6 +10909,437 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn active_peer_name(&self) -> String {
+        self.active_peer
+            .as_deref()
+            .and_then(|id| self.device_store.peers.iter().find(|p| p.id == id))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Peer".into())
+    }
+
+    /// Filtered device list entries: `None` is the local device ("You"), `Some(idx)` is a peer index.
+    pub fn devices_filtered(&self) -> Vec<(Option<usize>, String, bool, bool)> {
+        let q = self.devices_query.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        let local_name = self.device_store.local.name.clone();
+        if q.is_empty() || local_name.to_ascii_lowercase().contains(&q) || "you".contains(&q) {
+            out.push((None, local_name, true, self.active_peer.is_none()));
+        }
+        for (i, p) in self.device_store.peers.iter().enumerate() {
+            if q.is_empty()
+                || p.name.to_ascii_lowercase().contains(&q)
+                || p.url.to_ascii_lowercase().contains(&q)
+            {
+                let online = self.peer_online.get(&p.id).copied().unwrap_or(false);
+                let active = self.active_peer.as_deref() == Some(p.id.as_str());
+                out.push((Some(i), p.name.clone(), online, active));
+            }
+        }
+        out
+    }
+
+    pub fn open_devices_popup(&mut self) {
+        self.devices_popup = true;
+        self.devices_query.clear();
+        self.devices_sel = 0;
+        self.menu = None;
+        self.probe_peers_async();
+        self.dirty = true;
+    }
+
+    fn probe_peers_async(&self) {
+        let peers = self.device_store.peers.clone();
+        let out = self.out.clone();
+        for p in peers {
+            let out_c = out.clone();
+            std::thread::spawn(move || {
+                let res = crate::devices::ping(&p.url, &p.token);
+                let ev = match res {
+                    Ok(name) => crate::devices::DeviceEvent::Online(p.id, true, Some(name)),
+                    Err(_) => crate::devices::DeviceEvent::Online(p.id, false, None),
+                };
+                let _ = out_c.send(Msg::DeviceEvent(ev));
+            });
+        }
+    }
+
+    pub fn start_device_host(&mut self, lan: bool, port: u16) -> Result<(), String> {
+        self.stop_device_host();
+        let handle = crate::devices::HostHandle::start(lan, port, self.device_store.clone(), self.out.clone())?;
+        self.device_host = Some(handle);
+        Ok(())
+    }
+
+    pub fn stop_device_host(&mut self) {
+        self.device_host = None;
+    }
+
+    pub fn select_device(&mut self, peer_id: Option<String>) {
+        self.peer_tunnel = None;
+        self.peer_error = None;
+        self.peer_input.clear();
+        match peer_id {
+            None => {
+                self.active_peer = None;
+                self.peer_state = None;
+                self.peer_thread_id = None;
+                self.peer_thread_detail = None;
+                if matches!(self.view, View::Peer) {
+                    self.view = View::Chat;
+                }
+            }
+            Some(id) => {
+                self.welcome = false;
+                self.launcher = false;
+                self.active_peer = Some(id.clone());
+                self.peer_state = None;
+                self.peer_thread_id = None;
+                self.peer_thread_detail = None;
+                self.view = View::Peer;
+                if let Some(p) = self.device_store.peers.iter().find(|p| p.id == id).cloned()
+                    && let (Some(ssh_host), Some(ssh_port)) = (p.ssh_host, p.ssh_port)
+                {
+                    match crate::devices::SshTunnel::open(&ssh_host, ssh_port) {
+                        Ok(t) => self.peer_tunnel = Some(t),
+                        Err(e) => self.peer_error = Some(e),
+                    }
+                }
+                self.refresh_active_peer();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn active_peer_endpoint(&self) -> Option<(String, String, String)> {
+        let id = self.active_peer.as_deref()?;
+        let p = self.device_store.peers.iter().find(|p| p.id == id)?;
+        let url = self.peer_tunnel.as_ref().map(|t| t.local_url.clone()).unwrap_or_else(|| p.url.clone());
+        Some((p.id.clone(), url, p.token.clone()))
+    }
+
+    pub fn refresh_active_peer(&mut self) {
+        let Some((peer_id, url, token)) = self.active_peer_endpoint() else { return };
+        self.peer_poll_at = Some(Instant::now());
+        let tid = self.peer_thread_id;
+        let out = self.out.clone();
+        std::thread::spawn(move || {
+            match crate::devices::fetch_state(&url, &token) {
+                Ok(snap) => {
+                    let pick_id = tid.or_else(|| {
+                        snap["threads"].as_array().and_then(|a| a.first()).and_then(|t| t["id"].as_u64())
+                    });
+                    let _ = out.send(Msg::DeviceEvent(crate::devices::DeviceEvent::State { peer_id: peer_id.clone(), snap }));
+                    if let Some(thread_id) = pick_id {
+                        if let Ok(detail) = crate::devices::fetch_thread(&url, &token, thread_id) {
+                            let _ = out.send(Msg::DeviceEvent(crate::devices::DeviceEvent::Thread { peer_id, thread_id, detail }));
+                        }
+                    }
+                }
+                Err(msg) => {
+                    let _ = out.send(Msg::DeviceEvent(crate::devices::DeviceEvent::Error { peer_id, msg }));
+                }
+            }
+        });
+    }
+
+    fn send_peer_action(&mut self, payload: serde_json::Value) {
+        let Some((peer_id, url, token)) = self.active_peer_endpoint() else { return };
+        let out = self.out.clone();
+        std::thread::spawn(move || {
+            let res = crate::devices::send_action(&url, &token, &payload);
+            let _ = out.send(Msg::DeviceEvent(crate::devices::DeviceEvent::ActionResult { peer_id, res }));
+        });
+    }
+
+    pub fn device_cmd(&mut self, rest: &str) {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        match parts.first().copied().unwrap_or("") {
+            "" | "list" | "switch" => self.open_devices_popup(),
+            "host" => {
+                let lan = parts.iter().any(|p| *p == "lan" || *p == "--lan");
+                let port = parts
+                    .iter()
+                    .find_map(|p| p.parse::<u16>().ok())
+                    .unwrap_or(crate::devices::DEFAULT_PORT);
+                match self.start_device_host(lan, port) {
+                    Ok(()) => {
+                        let h = self.device_host.as_ref().unwrap();
+                        let code = h.current_pair_code().unwrap_or_default();
+                        self.say(format!("hosting {} · pair with: /device pair {code} {}", h.url(), h.url()));
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+            "code" => {
+                if let Some(h) = &self.device_host {
+                    let pc = h.mint_pair_code();
+                    self.say(format!("new pairing code: {} · /device pair {} {}", pc.code, pc.code, h.url()));
+                } else {
+                    self.say("not hosting yet · run /device host");
+                }
+            }
+            "stop" => {
+                self.stop_device_host();
+                self.say("stopped hosting this device");
+            }
+            "rename" => {
+                let name = parts[1..].join(" ").trim().to_string();
+                if name.is_empty() {
+                    self.say("usage: /device rename <name>");
+                } else {
+                    self.device_store.local.name = name.clone();
+                    let _ = self.device_store.save();
+                    self.say(format!("this device is now named {name}"));
+                }
+            }
+            "remove" | "revoke" => {
+                let needle = parts[1..].join(" ");
+                if needle.is_empty() {
+                    self.say("usage: /device remove <name|id>");
+                } else if let Some(rem) = self.device_store.remove_peer(&needle) {
+                    let _ = self.device_store.save();
+                    if let Some(h) = &self.device_host {
+                        h.sync_clients(self.device_store.clients.clone());
+                    }
+                    if self.active_peer.as_deref() == Some(rem.id.as_str()) {
+                        self.select_device(None);
+                    }
+                    self.say(format!("removed peer {}", rem.name));
+                } else {
+                    self.say(format!("no paired device named {needle}"));
+                }
+            }
+            "pair" => {
+                if parts.len() < 3 {
+                    self.say("usage: /device pair <code> <url|ssh://host>");
+                    return;
+                }
+                let code = parts[1].to_string();
+                let target = parts[2].to_string();
+                let local = self.device_store.local.clone();
+                let out = self.out.clone();
+                self.say(format!("pairing with {target}…"));
+                std::thread::spawn(move || match crate::devices::pair_with(&code, &target, &local) {
+                    Ok(peer) => {
+                        let _ = out.send(Msg::DeviceEvent(crate::devices::DeviceEvent::Paired(peer)));
+                    }
+                    Err(e) => {
+                        let _ = out.send(Msg::Note(format!("pair failed: {e}")));
+                    }
+                });
+            }
+            _ => self.say("usage: /devices | /device host [lan] | code | pair <code> <url> | rename <name> | remove <name> | stop"),
+        }
+    }
+
+    fn devices_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let items = self.devices_filtered();
+        match k.code {
+            KeyCode::Esc => self.devices_popup = false,
+            KeyCode::Char('c') if ctrl => self.devices_popup = false,
+            KeyCode::Up => self.devices_sel = self.devices_sel.saturating_sub(1),
+            KeyCode::Down => {
+                if !items.is_empty() {
+                    self.devices_sel = (self.devices_sel + 1).min(items.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some((slot, _, _, _)) = items.get(self.devices_sel) {
+                    let target = slot.and_then(|i| self.device_store.peers.get(i).map(|p| p.id.clone()));
+                    self.devices_popup = false;
+                    self.select_device(target);
+                }
+            }
+            KeyCode::Backspace => {
+                self.devices_query.pop();
+                self.devices_sel = 0;
+            }
+            KeyCode::Char('h') if self.devices_query.is_empty() && !ctrl => self.device_cmd("host"),
+            KeyCode::Char('c') if self.devices_query.is_empty() && !ctrl => self.device_cmd("code"),
+            KeyCode::Char('x') if self.devices_query.is_empty() && !ctrl => {
+                if let Some((Some(i), _, _, _)) = items.get(self.devices_sel) {
+                    let id = self.device_store.peers[*i].id.clone();
+                    self.device_cmd(&format!("remove {id}"));
+                    self.devices_sel = 0;
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.devices_query.push(c);
+                self.devices_sel = 0;
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn peer_key(&mut self, k: KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(k.code, KeyCode::Char('k' | 'K')) {
+            self.open_devices_popup();
+            return true;
+        }
+        match k.code {
+            KeyCode::Esc => {
+                if !self.peer_input.is_empty() {
+                    self.peer_input.clear();
+                } else {
+                    self.select_device(None);
+                }
+                true
+            }
+            KeyCode::Enter => {
+                let text = self.peer_input.trim().to_string();
+                if !text.is_empty()
+                    && let Some(tid) = self.peer_thread_id
+                {
+                    self.peer_input.clear();
+                    self.send_peer_action(serde_json::json!({"op": "send", "thread_id": tid, "text": text}));
+                }
+                true
+            }
+            KeyCode::Backspace => {
+                self.peer_input.pop();
+                true
+            }
+            KeyCode::Char('r') if ctrl => {
+                self.refresh_active_peer();
+                true
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.peer_input.push(c);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn device_host_req(&mut self, req: crate::devices::DeviceReq) -> serde_json::Value {
+        use serde_json::json;
+        match req {
+            crate::devices::DeviceReq::State => {
+                let threads: Vec<serde_json::Value> = self
+                    .threads
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "id": t.meta.id,
+                            "title": t.meta.title,
+                            "kind": t.meta.kind.name(),
+                            "branch": t.meta.branch,
+                            "dirty": t.dirty,
+                            "busy": t.busy,
+                            "needs_you": t.needs_you(),
+                            "done": t.meta.done,
+                            "updated": t.updated,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "device_id": self.device_store.local.id,
+                    "device_name": self.device_store.local.name,
+                    "threads": threads,
+                })
+            }
+            crate::devices::DeviceReq::Thread(id) => {
+                let Some(i) = self.idx(id) else {
+                    return json!({"error": "thread not found"});
+                };
+                let t = &self.threads[i];
+                let blocks: Vec<serde_json::Value> = t
+                    .blocks
+                    .iter()
+                    .rev()
+                    .take(120)
+                    .rev()
+                    .map(|b| match b {
+                        Block::User(s) => json!({"type": "user", "text": s}),
+                        Block::Assistant(s) => json!({"type": "assistant", "text": s}),
+                        Block::Thinking(s) => json!({"type": "thinking", "text": s}),
+                        Block::Tool { title, detail, state, output, .. } => json!({
+                            "type": "tool", "title": title, "detail": detail,
+                            "state": match state { ToolState::Running => "running", ToolState::Ok => "ok", ToolState::Failed => "failed" },
+                            "output": output,
+                        }),
+                        Block::Notice(s) => json!({"type": "notice", "text": s}),
+                        Block::Error(s) => json!({"type": "error", "text": s}),
+                        Block::Image(p) => json!({"type": "image", "path": p}),
+                    })
+                    .collect();
+                let approvals: Vec<serde_json::Value> = t
+                    .approvals
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "title": a.title,
+                            "detail": a.detail,
+                            "choices": a.choices.iter().map(|c| json!({"key": c.key.to_string(), "label": c.label})).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": t.meta.id,
+                    "title": t.meta.title,
+                    "busy": t.busy,
+                    "blocks": blocks,
+                    "approvals": approvals,
+                })
+            }
+            crate::devices::DeviceReq::Diff(id) => {
+                let Some(i) = self.idx(id) else {
+                    return json!({"error": "thread not found"});
+                };
+                let cwd = self.threads[i].meta.cwd.clone();
+                let diff = std::process::Command::new("git")
+                    .args(["diff"])
+                    .current_dir(&cwd)
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                json!({"id": id, "diff": diff})
+            }
+            crate::devices::DeviceReq::Action(a) => {
+                let op = a["op"].as_str().unwrap_or("");
+                let tid = a["thread_id"].as_u64();
+                match op {
+                    "send" => {
+                        let Some(id) = tid.and_then(|x| self.idx(x)) else { return json!({"error": "thread not found"}) };
+                        let text = a["text"].as_str().unwrap_or("").trim().to_string();
+                        if text.is_empty() { return json!({"error": "empty message"}); }
+                        self.send_as(id, text, Vec::new(), None);
+                        json!({"ok": true})
+                    }
+                    "steer" => {
+                        let Some(id) = tid.and_then(|x| self.idx(x)) else { return json!({"error": "thread not found"}) };
+                        let text = a["text"].as_str().unwrap_or("").trim().to_string();
+                        if text.is_empty() { return json!({"error": "empty message"}); }
+                        if let Some(tx) = &self.threads[id].tx {
+                            let _ = tx.send(Cmd::Steer { text, images: Vec::new() });
+                        } else {
+                            self.send_as(id, text, Vec::new(), None);
+                        }
+                        json!({"ok": true})
+                    }
+                    "stop" => {
+                        let Some(id) = tid.and_then(|x| self.idx(x)) else { return json!({"error": "thread not found"}) };
+                        if let Some(tx) = &self.threads[id].tx {
+                            let _ = tx.send(Cmd::Interrupt);
+                        }
+                        json!({"ok": true})
+                    }
+                    "approve" => {
+                        let Some(id) = tid.and_then(|x| self.idx(x)) else { return json!({"error": "thread not found"}) };
+                        let Some(ch) = a["key"].as_str().and_then(|s| s.chars().next()) else { return json!({"error": "missing key"}) };
+                        let ok = self.answer_at(id, ch);
+                        json!({"ok": ok})
+                    }
+                    _ => json!({"error": format!("unknown op {op}")}),
+                }
+            }
+        }
+    }
+
     pub fn mac_cmd(&mut self, rest: &str) {
         let arg = rest.trim().to_ascii_lowercase();
         let under = match self.pal.ground {
@@ -11929,6 +12515,13 @@ impl App {
     }
 
     pub fn on_event(&mut self, ev: Event) {
+        self.take_event(ev);
+        if let Some(r) = &self.remote {
+            r.poke();
+        }
+    }
+
+    fn take_event(&mut self, ev: Event) {
         let input = matches!(ev, Event::Key(_) | Event::Paste(_) | Event::Mouse(crossterm::event::MouseEvent { kind: crossterm::event::MouseEventKind::Down(_) | crossterm::event::MouseEventKind::ScrollUp | crossterm::event::MouseEventKind::ScrollDown | crossterm::event::MouseEventKind::ScrollLeft | crossterm::event::MouseEventKind::ScrollRight, .. }));
         if input {
             // Any key or click lands the entrance at once; nothing waits on art.
@@ -12024,6 +12617,40 @@ impl App {
                     return;
                 }
                 let hit = |r: &Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+                if self.remote_popup {
+                    if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        let on = self.hits.iter().rev().find(|(r, h)| hit(r) && matches!(h, Hit::Remote(_))).map(|p| p.1.clone());
+                        match on {
+                            Some(h) => self.click(h, m.column, m.row),
+                            None if self.remote_popup_area.is_some_and(|r| !hit(&r)) => self.remote_popup = false,
+                            None => {}
+                        }
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                if self.devices_popup {
+                    match m.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let target = self.hits.iter().rev().find(|(r, h)| {
+                                hit(r) && matches!(h, Hit::DevicesClose | Hit::DeviceSelect(_) | Hit::DeviceHost | Hit::DeviceNewCode | Hit::DeviceStop | Hit::DeviceRemove(_))
+                            }).map(|p| p.1.clone());
+                            if let Some(h) = target {
+                                self.click(h, m.column, m.row);
+                            } else if self.devices_popup_area.is_some_and(|r| !hit(&r)) {
+                                self.devices_popup = false;
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Right) => {
+                            if self.devices_popup_area.is_some_and(|r| !hit(&r)) {
+                                self.devices_popup = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return;
+                }
                 if self.image_popup.is_some() {
                     match m.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
@@ -12662,7 +13289,7 @@ impl App {
                 Some(o) => o.scroll = (o.scroll as isize - d).max(0) as usize,
                 None => *scroll = (*scroll as isize - d).max(0) as usize,
             },
-            View::Chat | View::MacVm => {
+            View::Chat | View::MacVm | View::Peer => {
                 if let Some(t) = self.threads.get_mut(self.focus) {
                     t.scroll = (t.scroll as isize + d).max(0) as usize;
                 }
@@ -12690,6 +13317,16 @@ impl App {
         }
         if self.secret_for.is_some() {
             return self.secret_key(k);
+        }
+        if self.remote_popup {
+            return self.remote_key(k);
+        }
+        if self.devices_popup {
+            self.devices_key(k);
+            return;
+        }
+        if matches!(self.view, View::Peer) && self.menu.is_none() && self.peer_key(k) {
+            return;
         }
         if self.image_popup.is_some() {
             match k.code {
@@ -15272,6 +15909,48 @@ impl App {
                     }
                 }
             }
+            Hit::Remote('c') => self.remote_copy(),
+            Hit::Remote('x') => self.remote_popup = false,
+            Hit::Remote('n') => self.remote_cmd("new"),
+            Hit::Remote('s') => self.remote_cmd("signout"),
+            Hit::Remote('o') => self.remote_cmd("off"),
+            Hit::Remote('l') => self.set_lid(!self.lid_on()),
+            Hit::Remote('Y') => self.set_lid(true),
+            Hit::Remote('N') => self.set_lid(false),
+            Hit::Remote(_) => self.remote_cmd("on"),
+            Hit::DevicesOpen => self.open_devices_popup(),
+            Hit::DevicesClose => self.devices_popup = false,
+            Hit::DeviceSelect(idx) => {
+                self.devices_popup = false;
+                match idx {
+                    None => self.select_device(None),
+                    Some(i) => {
+                        if let Some(id) = self.device_store.peers.get(i).map(|p| p.id.clone()) {
+                            self.select_device(Some(id));
+                        }
+                    }
+                }
+            }
+            Hit::DeviceHost => self.device_cmd("host"),
+            Hit::DeviceNewCode => self.device_cmd("code"),
+            Hit::DeviceStop => self.device_cmd("stop"),
+            Hit::DeviceRemove(i) => {
+                if let Some(p) = self.device_store.peers.get(i).map(|p| p.id.clone()) {
+                    self.device_cmd(&format!("remove {p}"));
+                }
+            }
+            Hit::PeerThread(id) => {
+                self.peer_thread_id = Some(id);
+                self.peer_thread_detail = None;
+                self.refresh_active_peer();
+            }
+            Hit::PeerApprove(key) => {
+                if let Some(tid) = self.peer_thread_id {
+                    self.send_peer_action(serde_json::json!({"op": "approve", "thread_id": tid, "key": key.to_string()}));
+                }
+            }
+            Hit::PeerRefresh => self.refresh_active_peer(),
+            Hit::PeerBack => self.select_device(None),
             Hit::FileAct(k) => self.file_act(k),
             Hit::FileSideCsvCell { row: r, col: c } => {
                 let commit_prev = self.side_file.as_ref().is_some_and(|sf| {
@@ -16121,6 +16800,8 @@ impl App {
                 }
             }
             "mac" => self.mac_cmd(&rest),
+            "remote" => self.remote_cmd(&rest),
+            "devices" => self.device_cmd(&rest),
             "update" => match rest.as_str() {
                 "" | "now" => self.start_update(false),
                 "preview" | "demo" => self.start_update(true),
@@ -17141,7 +17822,7 @@ fn evolve_preview(name: &str, args: &serde_json::Value) -> String {
 mod tests {
     use super::*;
 
-    fn test_meta(id: u64, title: &str, parent: Option<u64>, lane: Option<&str>) -> ThreadMeta {
+    pub(super) fn test_meta(id: u64, title: &str, parent: Option<u64>, lane: Option<&str>) -> ThreadMeta {
         ThreadMeta {
             id,
             title: title.into(),
@@ -17393,7 +18074,7 @@ mod tests {
         }
     }
 
-    fn test_app(cwd: PathBuf) -> (App, tokio::sync::mpsc::UnboundedReceiver<Msg>) {
+    pub(super) fn test_app(cwd: PathBuf) -> (App, tokio::sync::mpsc::UnboundedReceiver<Msg>) {
         let (out, rx) = tokio::sync::mpsc::unbounded_channel();
         let prompts = crate::prompts::discover_in(&crate::prompts::project_dirs(&cwd), &[]);
         let app = App {
@@ -17567,6 +18248,26 @@ mod tests {
             update_restart: false,
             swarms: Vec::new(),
             macvm: crate::macvm::MacVm::new(),
+            device_store: crate::devices::DeviceStore::load(),
+            device_host: None,
+            remote: None,
+            remote_popup: false,
+            awake: None,
+            lid_ask: false,
+            remote_popup_area: None,
+            devices_popup: false,
+            devices_popup_area: None,
+            devices_query: String::new(),
+            devices_sel: 0,
+            peer_online: std::collections::HashMap::new(),
+            active_peer: None,
+            peer_state: None,
+            peer_thread_id: None,
+            peer_thread_detail: None,
+            peer_error: None,
+            peer_input: String::new(),
+            peer_tunnel: None,
+            peer_poll_at: None,
         };
         (app, rx)
     }
