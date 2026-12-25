@@ -7,7 +7,7 @@ use anyhow::anyhow;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::{command, one_line, preview, tail_lines, Emitter, Kind, Proc, Spec};
+use super::{command, one_line, preview, step_ended, Emitter, Kind, Proc, Spec};
 use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo};
 
 enum Purpose {
@@ -534,7 +534,7 @@ fn finish_if_done(u: &Value, id: String, emit: &Emitter) {
                 .join("\n")
         })
         .unwrap_or_default();
-    emit.send(AgentEvent::ToolEnd { id, ok: status == "completed", output: tail_lines(&output, 8) });
+    step_ended(id, status == "completed", &output, |e| emit.send(e));
 }
 
 /// True while a prompt or a steer is still waiting on the agent.

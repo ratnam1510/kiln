@@ -1,5 +1,6 @@
 // Everything in kiln beside the conversation: slash commands, todos, search, files, git, usage and the
 // rest. Each panel asks kiln for its contents when it opens and again when something it shows changed.
+import { lamp, wake } from "./dots.js";
 import { code, esc, files as parseDiff, icon, markdown } from "./talk.js";
 
 const $ = (q, el = document) => el.querySelector(q);
@@ -28,7 +29,7 @@ const HERE = {
   stop: () => K.act("stop"),
   day: () => X.theme("light"),
   night: () => X.theme("dark"),
-  scene: (a) => X.scenery(a),
+  scene: only("Landscapes show"),
   video: only("Videos play"),
   preview: only("Live previews open"),
   mac: only("The Mac VM opens"),
@@ -53,7 +54,7 @@ const BARE = {
 };
 
 let commands = null;
-async function known() {
+export async function known() {
   if (commands && Date.now() - commands.at < 60000) return commands.rows;
   const was = commands?.rows;
   try { commands = { rows: (await K.page("commands")).rows, at: Date.now() }; } catch (e) { if (!was) throw e; }
@@ -102,8 +103,8 @@ function download(blob, name) {
 
 /** The list that opens over the message box after a slash. */
 export class Slash {
-  constructor(box, text) {
-    this.box = box; this.text = text; this.at = 0; this.rows = []; this.turn = 0;
+  constructor(box, text, keep) {
+    this.box = box; this.text = text; this.keep = keep; this.at = 0; this.rows = []; this.turn = 0;
     box.onmousedown = (e) => e.preventDefault(); // the message box keeps the cursor
     box.onclick = (e) => { const b = e.target.closest("[data-i]"); if (b) this.take(+b.dataset.i, true); };
     text.setAttribute("aria-controls", box.id); text.setAttribute("aria-autocomplete", "list");
@@ -131,12 +132,12 @@ export class Slash {
     if (mine !== this.turn) return;
     this.rows = rows; this.at = 0; this.of = v;
     if (!rows.length) return this.hide();
-    this.box.innerHTML = rows.map((r, i) => `<div role="option" class="cmdrow ${r.hint ? "hint" : ""}" id="slash-${i}" ${r.hint ? "" : `data-i="${i}"`}><b>${esc(r.name)}</b>${r.args ? `<i>${esc(r.args)}</i>` : ""}<span>${esc(r.about)}</span></div>`).join("");
-    this.box.hidden = false; this.box.scrollTop = 0; this.text.setAttribute("aria-expanded", "true");
+    this.box.innerHTML = (this.keep?.() || "") + rows.map((r, i) => `<div role="option" class="cmdrow ${r.hint ? "hint" : ""}" id="slash-${i}" ${r.hint ? "" : `data-i="${i}"`}><b>${esc(r.name)}</b>${r.args ? `<i>${esc(r.args)}</i>` : ""}<span>${esc(r.about)}</span></div>`).join("");
+    this.box.hidden = false; this.box.scrollTop = 0; wake(); this.text.setAttribute("aria-expanded", "true");
     this.mark();
   }
   mark() {
-    for (const [i, el] of [...this.box.children].entries()) { el.setAttribute("aria-selected", i === this.at); if (i === this.at) el.scrollIntoView({ block: "nearest" }); }
+    for (const [i, el] of [...this.box.querySelectorAll("[role=option]")].entries()) { el.setAttribute("aria-selected", i === this.at); if (i === this.at) el.scrollIntoView({ block: "nearest" }); }
     this.text.setAttribute("aria-activedescendant", `slash-${this.at}`);
   }
   /** Put a row in the box, and run it when it needs nothing more. */
@@ -309,7 +310,7 @@ const TOOLS = {
         if (curve) return `<path stroke="${hue(c)}" d="M${end[d[0]]}Q${x} ${m} ${end[d[1]]}"/>`;
         return [...d].map((k) => `<path stroke="${hue(c)}" d="M${x} ${m}L${end[k]}"/>`).join("");
       }).join("");
-      const dot = (cells) => cells.map(([ch, c], i) => ("\u25cf\u25c9\u25c6\u25cb".includes(ch) ? `<circle cx="${i * W + W / 2}" cy="${H / 2}" r="${ch === "\u25c9" ? 5 : 4}" stroke="${hue(c)}" fill="${ch === "\u25cf" || ch === "\u25c6" ? hue(c) : "var(--panel)"}"/>` : "")).join("");
+      const dot = (cells) => cells.map(([ch, c], i) => ("\u25cf\u25c9\u25c6\u25cb".includes(ch) ? `<circle cx="${i * W + W / 2}" cy="${H / 2}" r="${ch === "\u25c9" ? 5 : 4}" stroke="${hue(c)}" fill="${ch === "\u25cf" || ch === "\u25c6" ? hue(c) : "var(--pane)"}"/>` : "")).join("");
       let up = null;
       return `<ul class="list graph">${v.rows.map((r) => { const under = r.under.length ? r.under : r.lines.map(([ch, c]) => [ch === "\u2502" ? ch : " ", c]), first = !up, svg = `${draw(r.lines, 0, first ? null : up)}${draw(under, H)}${dot(r.lines)}`; up = under; return `<li><a class="row" href="${X.link("graph", r.hash || "now")}"><svg width="${wide}" height="${H * 2}" viewBox="0 0 ${wide} ${H * 2}" fill="none" stroke-width="2" aria-hidden="true">${svg}</svg><span class="grow"><b>${r.refs.slice(0, 4).map((f) => `<span class="ref ${f.kind} ${f.here ? "here" : ""}">${esc(f.name)}</span>`).join("")}${esc(r.subject)}</b><small>${r.loose ? "Not committed yet" : `${esc(r.author)}, ${esc(X.ago(r.at))}, <code>${esc(r.short)}</code>`}</small></span></a></li>`; }).join("")}</ul>${v.rows.length >= 200 ? none("The latest 200 commits.") : ""}`;
     },
@@ -420,14 +421,14 @@ function diffHtml(text) {
     for (const h of f.hunks) {
       if (total > 4000) break;
       let o = h.o, n = h.n; total += h.lines.length;
-      body += `<p class="gap">${esc(h.at) || "\u22ef"}</p>${h.lines.map((l) => { const k = l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""; return `<div class="${k}"><span>${k === "d" ? (o++, "") : (k || o++, n++)}</span><span>${k === "a" ? "+" : k === "d" ? "\u2212" : ""}</span><span>${code(l.slice(1), lang) || " "}</span></div>`; }).join("")}`;
+      body += `<p class="gapline">${esc(h.at) || "\u22ef"}</p>${h.lines.map((l) => { const k = l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""; return `<div class="${k}"><span>${k === "d" ? (o++, "") : (k || o++, n++)}</span><span>${k === "a" ? "+" : k === "d" ? "\u2212" : ""}</span><span>${code(l.slice(1), lang) || " "}</span></div>`; }).join("")}`;
     }
     return `<details class="fdiff" ${F.length < 8 || i < 3 ? "open" : ""}><summary><code><bdi>${esc(f.f)}</bdi></code>${f.how ? `<span class="how">${f.how}</span>` : ""}<span class="stat"><span class="plus">+${f.add}</span> <span class="minus">\u2212${f.del}</span></span>${icon("down", "chev")}</summary>${body ? `<pre class="diff">${body}</pre>` : none(f.binary ? "A binary file." : f.hunks.length ? "Too long to show here." : "No lines changed.")}</details>`;
   }).join("");
 }
 
 /* ---- questions agents leave for you --------------------------------------- */
-export const cardHtml = (c, from) => `<div class="askcard qcard" data-q="${c.id}">${from ? `<p class="from">${esc(from)}</p>` : ""}<h2>${esc(c.question)}</h2>${c.facts.length ? `<ul>${c.facts.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>` : ""}${c.recommend ? `<p><b>It suggests:</b> ${esc(c.recommend)}</p>` : ""}${K.readonly ? "" : `<div class="pair-btns"><button class="btn" data-card="no" data-id="${c.id}">No</button><button class="btn main" data-card="yes" data-id="${c.id}">Yes</button></div><div class="pair-btns"><button class="btn quiet" data-card="later" data-id="${c.id}">Later</button><button class="btn quiet" data-card="own" data-id="${c.id}">Answer in words</button></div>`}</div>`;
+export const cardHtml = (c, from) => `<div class="ask qcard" data-q="${c.id}">${from ? `<p class="from">${esc(from)}</p>` : ""}<div class="head">${lamp("ask", 17)}<h2>${esc(c.question)}</h2></div>${c.facts.length ? `<ul>${c.facts.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>` : ""}${c.recommend ? `<p class="fine"><b>It suggests:</b> ${esc(c.recommend)}</p>` : ""}${K.readonly ? "" : `<div class="do"><button class="btn main" data-card="yes" data-id="${c.id}">Yes</button><button class="btn" data-card="no" data-id="${c.id}">No</button><span class="gap"></span><button class="btn quiet" data-card="own" data-id="${c.id}">Answer in words</button><button class="btn quiet" data-card="later" data-id="${c.id}">Later</button></div>`}</div>`;
 export async function card(b) {
   if (K.asleep) return X.toast("You can answer when your computer is awake.");
   let text = b.dataset.card;
@@ -490,6 +491,8 @@ export function menuHtml(hasRoom) {
   const n = K.state?.todos || 0, cards = K.state?.cards?.length || 0;
   return Object.entries(TOOLS).filter(([, t]) => !t.hidden && !t.hide?.() && (!t.room || hasRoom)).map(([k, t]) => `<button class="opt tool" data-tool="${k}">${icon(t.icon)}<span>${t.title}<small>${t.about}</small></span>${k === "todo" && n ? `<b class="count">${n}</b>` : k === "agents" && cards ? `<b class="count hot">${cards}</b>` : ""}</button>`).join("");
 }
+/** The panels there are, for the finder. */
+export const list = (hasRoom) => Object.entries(TOOLS).filter(([, t]) => !t.hidden && !t.hide?.() && (!t.room || hasRoom)).map(([id, t]) => ({ id, title: t.title, about: t.about, icon: t.icon }));
 export const pick = (t) => (TOOLS[t].go ? TOOLS[t].go() : X.open(t));
 
 /** Something in kiln changed: only the panels that show such things look again. */

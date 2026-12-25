@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.10
+
+- **The website, redesigned around the run.** Every run is drawn as dots from what the agent did: width is time, height is how much changed, colour is the result. The list groups runs by what they want from you: needs you, ready to merge, working, finished. Point at a strip to see a step, click to go to it, drag a long one to look back.
+- **Proof beside the trace.** The latest test, build and lint, with counts, marked out of date as soon as files change after them. A failure hidden by a pipe, or by a command that exits badly without its tool saying so, counts as a failure. Work that was never checked says so, with a button to ask for proof.
+- When the same check fails three times with nothing passing between, the page says the agent is going in circles, and offers a hint, another agent, or a stop.
+- Commit and merge a room's own copy in one press. A merge, from the browser or the terminal, is now noted in the room it came from.
+- ⌘K finds any run, changed file, command or panel. Decisions stay in reach while you type a command. Older work in a conversation folds to one line that keeps its shape. `j` and `k` move between runs.
+- kiln now records how long each step took, how many lines it changed, how many tests it ran and how it exited, beside the conversation in its database. Older versions of kiln can still open it.
+- The landscapes and pottery are gone from the website, which is about 1 MB lighter; the terminal keeps its scenery.
+- Fixed on phones: tapping Send while the keyboard was open could miss the button.
+
 ## 0.1.9
 
 - **The rest of kiln, in your browser.** Type `/` in the message box for every command, with your own prompts, arguments and aliases. A command runs in the room you have open there, answers there, and leaves the terminal's room, view and half-typed message alone.

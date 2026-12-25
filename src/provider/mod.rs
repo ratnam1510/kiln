@@ -473,6 +473,15 @@ pub(crate) fn one_line(s: &str, max: usize) -> String {
     }
 }
 
+/// A step ended: its last lines are kept, and what only the whole output can tell is read first.
+pub(crate) fn step_ended(id: String, ok: bool, output: &str, mut send: impl FnMut(AgentEvent)) {
+    let (tests, exit) = (crate::trace::tests_in(output), crate::trace::exit_in(output));
+    if tests.is_some() || exit.is_some() {
+        send(AgentEvent::Seen { id: id.clone(), tests, exit });
+    }
+    send(AgentEvent::ToolEnd { id, ok, output: tail_lines(output, 8) });
+}
+
 pub(crate) fn tail_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let start = lines.len().saturating_sub(n);

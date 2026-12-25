@@ -487,13 +487,29 @@ what they say. As with any website, you trust the page it serves; its code is
 in `web/` and the relay's in `relay/`. To run your own, deploy `relay/` and set
 `KILN_RELAY` to its address.
 
+**Reading a run.** Every run is drawn from what it did. Wider means longer,
+taller means more changed, and the colour is the result: grey looked, white
+edited, green passed, hollow red failed, orange waits for you. Point at the
+strip to see a step, click to go to it, drag a long one to look back. The list
+puts what needs you first, then what is ready to merge.
+
+**Proof.** Beside the trace is the latest test, build and lint the agent ran,
+with counts where the runner prints them. A check is marked out of date as soon
+as files change after it. A run that changed files with nothing to back it up
+says so, and Ask for proof sends the agent to check. When the same check fails
+three times with no pass between, the page says it is going in circles. kiln
+reads this from the commands and their output, so a check it does not recognise
+is not counted. Steps from before 0.1.10 have no times.
+
 **Commands and tools.** Type `/` in the message box for the same commands as
-here. They run in the room open in the browser and leave the terminal where it
-was. The Tools button opens todos, search, files, changes, worktrees, the git
+here, or press ⌘K to find a run, a file, a command or a panel. Commands run in
+the room open in the browser and leave the terminal where it was. More opens
+todos, search, files, changes, worktrees, the git
 graph, usage, standing agents, folders, archived rooms, connections and imports.
-Text files can be edited there, and Changes can commit, push and open a pull
-request. `/quit`, `/split`, `/mac`, `/video`, `/preview` and connecting Linear
-or Slack work only in the terminal. A `/remote view` link opens no files and
+Text files can be edited there. Under Changes you can commit, merge a room's own
+copy into the project, push and open a pull request. `/quit`, `/split`, `/mac`,
+`/video`, `/preview`, `/scene` and connecting Linear or Slack work only in the
+terminal. A `/remote view` link opens no files and
 changes nothing.
 
 **Asleep or offline.** The page still opens and shows your recent rooms. What

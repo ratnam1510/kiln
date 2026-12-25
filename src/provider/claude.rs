@@ -8,7 +8,7 @@ use anyhow::anyhow;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
+use super::{command, one_line, preview, step_ended, tail_lines, Emitter, Proc, Spec};
 use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Window};
 
 pub async fn run(spec: Spec, rx: UnboundedReceiver<Cmd>, emit: Emitter) -> anyhow::Result<()> {
@@ -398,11 +398,7 @@ fn handle(
             for b in v["message"]["content"].as_array()? {
                 if b["type"] == "tool_result" {
                     let text = result_text(&b["content"]);
-                    emit.send(AgentEvent::ToolEnd {
-                        id: b["tool_use_id"].as_str().unwrap_or("").into(),
-                        ok: !b["is_error"].as_bool().unwrap_or(false),
-                        output: tail_lines(&text, 8),
-                    });
+                    step_ended(b["tool_use_id"].as_str().unwrap_or("").into(), !b["is_error"].as_bool().unwrap_or(false), &text, |e| emit.send(e));
                 }
             }
         }
@@ -474,11 +470,7 @@ fn sub_line(v: &Value, lane: &str, emit: &Emitter) {
         }
         Some("user") => {
             for b in content.iter().filter(|b| b["type"] == "tool_result") {
-                to_lane(AgentEvent::ToolEnd {
-                    id: b["tool_use_id"].as_str().unwrap_or("").into(),
-                    ok: !b["is_error"].as_bool().unwrap_or(false),
-                    output: tail_lines(&result_text(&b["content"]), 8),
-                });
+                step_ended(b["tool_use_id"].as_str().unwrap_or("").into(), !b["is_error"].as_bool().unwrap_or(false), &result_text(&b["content"]), &to_lane);
             }
         }
         _ => {}

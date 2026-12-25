@@ -59,6 +59,49 @@ pub struct SearchHit {
     pub updated: u64,
 }
 
+fn read_took(db: &Connection, id: u64, into: &mut [crate::trace::Took]) {
+    let Ok(mut q) = db.prepare_cached("SELECT seq,at,ms,lines,done,total,failed,exit FROM took WHERE thread=?1") else { return };
+    let Ok(rows) = q.query_map(params![id as i64], |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u32, r.get::<_, i64>(3)? as u32, r.get::<_, Option<u32>>(4)?, r.get::<_, Option<u32>>(5)?, r.get::<_, Option<u32>>(6)?, r.get::<_, Option<i32>>(7)?))) else { return };
+    for (seq, at, ms, lines, done, total, failed, exit) in rows.flatten() {
+        if let Some(t) = into.get_mut(seq) {
+            let n = |v: Option<u32>| v.unwrap_or(0);
+            let tests = total.map(|total: u32| crate::trace::Tests { total, done: n(done), failed: n(failed) });
+            *t = crate::trace::Took { at, ms, lines, tests, exit };
+        }
+    }
+}
+
+fn read_blocks(db: &Connection, id: u64) -> anyhow::Result<Vec<Block>> {
+    let mut bq = db.prepare_cached("SELECT kind,a,b,c FROM blocks WHERE thread=?1 ORDER BY seq")?;
+    let blocks = bq
+            .query_map(params![id as i64], |r| {
+                let k: String = r.get(0)?;
+                let a: String = r.get(1)?;
+                let b: String = r.get(2)?;
+                let c: String = r.get(3)?;
+                Ok(match k.as_str() {
+                    "user" => Block::User(a),
+                    "image" => Block::Image(a),
+                    "assistant" => Block::Assistant(a),
+                    "thinking" => Block::Thinking(a),
+                    "error" => Block::Error(a),
+                    "tool" => {
+                        let (st, output) = c.split_once('\n').unwrap_or((&c, ""));
+                        Block::Tool {
+                            id: String::new(),
+                            title: a,
+                            detail: b,
+                            state: if st == "ok" { ToolState::Ok } else { ToolState::Failed },
+                            output: output.to_string(),
+                        }
+                    }
+                    _ => Block::Notice(a),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+    Ok(blocks)
+}
+
 /// Where kiln keeps its database and worktrees (`$KILN_DATA` overrides).
 pub fn data_dir() -> PathBuf {
     match std::env::var_os("KILN_DATA").filter(|d| !d.is_empty()) {
@@ -484,6 +527,8 @@ impl Store {
         db.execute_batch("CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, question TEXT NOT NULL, bullets TEXT NOT NULL, recommend TEXT NOT NULL, at INTEGER NOT NULL, answer TEXT, snooze INTEGER, delivered INTEGER NOT NULL DEFAULT 0)")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS recipes(project TEXT PRIMARY KEY, instructions TEXT NOT NULL,lesson TEXT NOT NULL,revision INTEGER NOT NULL)")?;
         db.execute_batch(HARNESS_HISTORY_SQL)?;
+        // Beside the blocks rather than in them: an older kiln reads and writes this database too.
+        db.execute_batch("CREATE TABLE IF NOT EXISTS took(thread INTEGER, seq INTEGER, at INTEGER, ms INTEGER, lines INTEGER, done INTEGER, total INTEGER, failed INTEGER, exit INTEGER, PRIMARY KEY(thread, seq)) WITHOUT ROWID")?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS handoffs(thread INTEGER PRIMARY KEY, context TEXT NOT NULL)")?;
         Ok(Store { db, path })
     }
@@ -805,7 +850,9 @@ impl Store {
 
     pub fn delete(&mut self, id: u64) -> anyhow::Result<()> {
         // The room and its lanes, with every block.
-        self.db.execute("DELETE FROM blocks WHERE thread=?1 OR thread IN (SELECT id FROM threads WHERE parent=?1)", params![id as i64])?;
+        for table in ["blocks", "took"] {
+            self.db.execute(&format!("DELETE FROM {table} WHERE thread=?1 OR thread IN (SELECT id FROM threads WHERE parent=?1)"), params![id as i64])?;
+        }
         self.db.execute("DELETE FROM threads WHERE id=?1 OR parent=?1", params![id as i64])?;
         Ok(())
     }
@@ -966,35 +1013,38 @@ impl Store {
         Ok(out)
     }
 
+    /// How long each block took, from index `from` on.
+    pub fn save_took(&mut self, id: u64, took: &[crate::trace::Took], from: usize) -> anyhow::Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM took WHERE thread=?1 AND seq>=?2", params![id as i64, from.min(took.len()) as i64])?;
+        {
+            let mut ins = tx.prepare_cached("INSERT INTO took VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
+            for (i, t) in took.iter().enumerate().skip(from).filter(|(_, t)| t.at > 0) {
+                ins.execute(params![id as i64, i as i64, t.at as i64, t.ms, t.lines, t.tests.map(|t| t.done), t.tests.map(|t| t.total), t.tests.map(|t| t.failed), t.exit])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Fill in what is known; blocks from before kiln kept time stay at zero.
+    pub fn took(&self, id: u64, into: &mut [crate::trace::Took]) {
+        read_took(&self.db, id, into);
+    }
+
+    /// A room's trace, read beside the one that writes, for a room nobody has opened yet.
+    pub fn trace_at(path: &Path, id: u64) -> Option<crate::trace::Trace> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+        let _ = db.busy_timeout(std::time::Duration::from_millis(500));
+        let blocks = read_blocks(&db, id).ok()?;
+        let mut took = vec![Default::default(); blocks.len()];
+        read_took(&db, id, &mut took);
+        let mut t = crate::trace::Trace::default();
+        t.read(&blocks, &took);
+        Some(t)
+    }
+
     pub fn blocks(&self, id: u64) -> anyhow::Result<Vec<Block>> {
-        let mut bq = self.db.prepare_cached("SELECT kind,a,b,c FROM blocks WHERE thread=?1 ORDER BY seq")?;
-        let blocks = bq
-                .query_map(params![id as i64], |r| {
-                    let k: String = r.get(0)?;
-                    let a: String = r.get(1)?;
-                    let b: String = r.get(2)?;
-                    let c: String = r.get(3)?;
-                    Ok(match k.as_str() {
-                        "user" => Block::User(a),
-                        "image" => Block::Image(a),
-                        "assistant" => Block::Assistant(a),
-                        "thinking" => Block::Thinking(a),
-                        "error" => Block::Error(a),
-                        "tool" => {
-                            let (st, output) = c.split_once('\n').unwrap_or((&c, ""));
-                            Block::Tool {
-                                id: String::new(),
-                                title: a,
-                                detail: b,
-                                state: if st == "ok" { ToolState::Ok } else { ToolState::Failed },
-                                output: output.to_string(),
-                            }
-                        }
-                        _ => Block::Notice(a),
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-        Ok(blocks)
+        read_blocks(&self.db, id)
     }
 
     /// Full-text substring search across active and archived room transcripts.

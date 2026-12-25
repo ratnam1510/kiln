@@ -68,6 +68,9 @@ pub enum AgentEvent {
     ThinkingDelta(String),
     ToolStart { id: String, title: String, detail: String },
     ToolEnd { id: String, ok: bool, output: String },
+    /// What a step's whole output said, before kiln keeps only its last lines: the tests it counted, and
+    /// how the command under it exited (`None`: not said; -1: it was stopped).
+    Seen { id: String, tests: Option<crate::trace::Tests>, exit: Option<i32> },
     Approval(ApprovalReq),
     /// The agent itself resolved or withdrew an approval (e.g. turn interrupted).
     ApprovalGone,

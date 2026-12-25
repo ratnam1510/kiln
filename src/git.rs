@@ -743,6 +743,42 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
     Ok(wts)
 }
 
+/// Where one checkout stands, without looking at every other one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Standing {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    /// A copy beside the main checkout, which can be merged into it.
+    pub own: bool,
+    pub dirty: bool,
+    pub ahead: usize,
+    pub into: Option<String>,
+    pub main_dirty: bool,
+}
+
+pub fn standing(dir: &Path) -> Option<Standing> {
+    let top = root(dir)?;
+    let wts = list_worktrees_raw(&top).ok()?;
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let me = wts.iter().find(|w| real(&w.path) == real(&top))?;
+    let own = !me.is_main;
+    let dirty = |p: &Path| run(p, "git", &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty());
+    let main = wts.iter().find(|w| w.is_main && !w.bare);
+    let ahead = main.filter(|_| own).and_then(|m| {
+        let range = format!("{}..{}", m.branch.as_deref().unwrap_or(&m.head), me.branch.as_deref().unwrap_or(&me.head));
+        run(&top, "git", &["rev-list", "--count", &range]).ok()?.trim().parse().ok()
+    }).unwrap_or(0);
+    Some(Standing {
+        path: me.path.clone(),
+        branch: me.branch.clone(),
+        own,
+        dirty: dirty(&top),
+        ahead,
+        into: main.and_then(|m| m.branch.clone()),
+        main_dirty: own && main.is_some_and(|m| dirty(&m.path)),
+    })
+}
+
 /// Merge `branch` into the repository's main checkout (`git merge --no-edit <branch>`).
 /// On conflict, aborts the merge so the main checkout stays clean and returns a clear error.
 pub fn merge_worktree(repo: &Path, branch: &str) -> Result<String, String> {
@@ -1869,9 +1905,21 @@ mod tests {
         run(&wt, "git", &["add", "feature.txt"]).unwrap();
         run(&wt, "git", &["commit", "-q", "-m", "add feature"]).unwrap();
 
+        let at = standing(&wt).unwrap();
+        assert_eq!((at.own, at.dirty, at.ahead, at.main_dirty, at.branch.as_deref()), (true, false, 1, false, Some("kiln/t1")));
+        assert_eq!(at.into, branch(&repo));
+        std::fs::write(repo.join("loose.txt"), "x").unwrap();
+        std::fs::write(wt.join("loose.txt"), "x").unwrap();
+        let at = standing(&wt).unwrap();
+        assert!(at.dirty && at.main_dirty);
+        std::fs::remove_file(repo.join("loose.txt")).unwrap();
+        std::fs::remove_file(wt.join("loose.txt")).unwrap();
+
         let msg = merge_worktree(&repo, "kiln/t1").unwrap();
-        assert!(msg.contains("kiln/t1"), "{msg}");
+        assert!(msg.starts_with(&format!("{}kiln/t1 into ", crate::trace::MERGED)), "the room's history looks for these words: {msg}");
         assert!(repo.join("feature.txt").exists());
+        assert_eq!(standing(&wt).unwrap().ahead, 0);
+        assert!(!standing(&repo).unwrap().own);
 
         // Now create a conflict on README.md.
         let wt_conflict = dir.path().join("wt-conflict");

@@ -11,6 +11,11 @@ pub const LID_CARE: &str = "It stops at 20% battery or if it gets hot. Don't put
 /// Blocks sent when a room is first opened; older ones load as you scroll back.
 const FIRST: usize = 80;
 const OUTPUT: usize = 8000;
+/// The open room's trace goes out in pieces, so a long run costs only its newest one.
+const PIECE: usize = 64;
+const PIECES: usize = 10;
+/// Steps of a room's small trace in the list.
+const BRIEF: usize = 60;
 
 impl App {
     pub fn start_remote(&mut self, opts: Opts, public: Option<String>) -> anyhow::Result<()> {
@@ -185,7 +190,14 @@ impl App {
     }
 
     fn remote_sync(&mut self, have: Have) -> Value {
-        let mut out = json!({ "news": false });
+        let mut out = json!({ "news": false, "now": unix_ms() });
+        if let Some(have) = &have.briefs {
+            let new = self.remote_briefs(have);
+            if !new.is_empty() {
+                out["briefs"] = json!(new);
+                out["news"] = json!(true);
+            }
+        }
         let state = self.remote_state();
         let h = fingerprint(&state.to_string());
         if h != have.state {
@@ -201,7 +213,9 @@ impl App {
         };
         self.ensure_loaded(i);
         self.threads[i].unread = false;
+        self.threads[i].read_trace();
         let t = &self.threads[i];
+        let trace = have.trace.as_ref().and_then(|h| trace_json(t, h));
         let meta = self.remote_room(i);
         let mh = fingerprint(&meta.to_string());
         let n = t.blocks.len();
@@ -226,17 +240,72 @@ impl App {
                 None => block_json(t, k),
             });
         }
-        if fresh || mh != have.meta || !blocks.is_empty() {
+        if fresh || mh != have.meta || !blocks.is_empty() || trace.is_some() {
             out["news"] = json!(true);
             out["room"] = json!({
                 "id": id, "fresh": fresh, "from": from, "count": n, "blocks": blocks, "meta_hash": mh,
                 "elapsed": if t.busy { Some(t.since.elapsed().as_secs_f32()) } else { None },
             });
+            if let Some(v) = trace {
+                out["room"]["trace"] = v;
+            }
             if fresh || mh != have.meta {
                 out["room"]["meta"] = meta;
             }
         }
         out
+    }
+
+    /// Whether a room works in a copy of the project of its own.
+    fn own_copy(&self, i: usize) -> bool {
+        let m = &self.threads[self.root_of(i)].meta;
+        m.branch.is_some() && m.cwd.starts_with(self.worktrees_dir())
+    }
+
+    /// The list's line for every room that changed since the page last heard.
+    fn remote_briefs(&mut self, have: &HashMap<ThreadId, u32>) -> serde_json::Map<String, Value> {
+        let mut closed = Vec::new();
+        let mut new = serde_json::Map::new();
+        for i in 0..self.threads.len() {
+            let own = self.own_copy(i);
+            let t = &mut self.threads[i];
+            if !t.loaded && !std::mem::replace(&mut t.trace_asked, true) {
+                closed.push(t.meta.id);
+            }
+            let trace = t.read_trace();
+            let ask = t.approvals.front().map(|a| a.title.clone());
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::hash::DefaultHasher::new();
+                (trace, own, t.busy, &ask, t.blocks.last().map(std::mem::discriminant)).hash(&mut h);
+                h.finish()
+            };
+            if t.brief.as_ref().is_none_or(|b| b.0 != key) {
+                let v = brief_json(t, own, ask);
+                t.brief = Some((key, fingerprint(&v.to_string()), v));
+            }
+            let (_, sig, v) = t.brief.as_ref().unwrap();
+            if have.get(&t.meta.id) != Some(sig) {
+                new.insert(t.meta.id.to_string(), json!({ "sig": sig, "is": v }));
+            }
+        }
+        if let Some(path) = self.store.as_ref().map(|s| s.path().to_path_buf()).filter(|_| !closed.is_empty()) {
+            let out = self.out.clone();
+            tokio::task::spawn_blocking(move || {
+                for id in closed {
+                    let Some(t) = crate::store::Store::trace_at(&path, id) else { continue };
+                    let _ = out.send(Msg::RemoteThen(Box::new(move |app: &mut App| {
+                        if let Some(i) = app.idx(id) {
+                            app.threads[i].take_trace(t);
+                        }
+                        if let Some(r) = &app.remote {
+                            r.poke();
+                        }
+                    })));
+                }
+            });
+        }
+        new
     }
 
     /// Every room, and what a new one can be.
@@ -265,7 +334,7 @@ impl App {
             "dir": folder_name(&self.cwd),
             "git": crate::git::root(&self.cwd).is_some(),
             // The page is newer or older than kiln at times: this says which panels kiln can fill.
-            "pages": 1,
+            "pages": 2,
             "todos": self.todos.iter().filter(|t| !t.done).count(),
             "cards": self.cards_json(),
             "note": self.web_note.as_ref().map(|(n, s)| json!({ "n": n, "text": s })),
@@ -292,6 +361,9 @@ impl App {
             "changes": t.live, "context": t.ctx, "usage": t.usage, "quota": t.quota,
             "drive": t.meta.drive.as_ref().map(drive_json), "standing": self.threads[self.root_of(i)].meta.standing.is_some(),
             "modes": modes,
+            "own": self.own_copy(i), "spend": (m.spend * 100.0).round() / 100.0,
+            "proofs": t.trace.proofs.iter().map(proof_json).collect::<Vec<_>>(), "proven": t.trace.proven(), "edited": t.trace.edited(),
+            "circle": t.trace.circle.as_ref().map(|c| json!({ "times": c.times, "cmd": clip_text(&c.cmd, 300), "from": c.from, "to": c.to })),
             "running": t.procs.iter().map(|p| clip_text(&p.1, 160)).collect::<Vec<_>>(),
         })
     }
@@ -404,6 +476,55 @@ fn drive_json(d: &crate::drive::Drive) -> Value {
     }
 }
 
+fn end_code(e: crate::trace::End) -> u8 {
+    use crate::trace::End::*;
+    match e { Live => 0, Ok => 1, Failed => 2, Unsure => 3 }
+}
+
+fn kind_code(k: crate::trace::Kind) -> &'static str {
+    use crate::trace::Kind::*;
+    match k { You => "u", Think => "t", Look => "r", Edit => "e", Run => "x", Other => "o" }
+}
+
+fn proof_json(p: &crate::trace::Proof) -> Value {
+    json!({ "name": p.name, "n": p.n, "cmd": clip_text(&p.cmd, 200), "end": end_code(p.end), "stale": p.stale, "ms": p.ms, "at": p.at,
+        "tests": p.tests.map(|t| json!([t.done, t.total, t.failed])) })
+}
+
+/// The pieces of the open room's trace the page does not hold yet. They are counted from the start of
+/// the run, so one that is full never changes.
+fn trace_json(t: &Thread, (at, sigs): &(usize, Vec<u32>)) -> Option<Value> {
+    let steps = &t.trace.steps;
+    let count = steps.len().div_ceil(PIECE);
+    let first = count.saturating_sub(PIECES);
+    let mut new = Vec::new();
+    for k in first..count {
+        let rows: Vec<Value> = steps[k * PIECE..steps.len().min((k + 1) * PIECE)].iter().map(|s| json!([
+            s.n, kind_code(s.kind), s.ms, s.lines, end_code(s.end), t.took.get(s.n).map_or(0, |t| t.at), s.check.is_some() as u8, s.tests.map(|t| [t.done, t.total, t.failed]),
+        ])).collect();
+        let sig = fingerprint(&json!(rows).to_string());
+        if k.checked_sub(*at).and_then(|i| sigs.get(i)) != Some(&sig) {
+            new.push(json!([k, sig, rows]));
+        }
+    }
+    (!new.is_empty() || at.saturating_add(sigs.len()) > count).then(|| json!({ "first": first, "count": count, "pieces": new }))
+}
+
+/// One room's line in the list: the shape of its last steps, and what it is up to.
+fn brief_json(t: &Thread, own: bool, ask: Option<String>) -> Value {
+    let tr = &t.trace;
+    let steps: Vec<Value> = tr.steps[tr.steps.len().saturating_sub(BRIEF)..].iter().map(|s| json!([kind_code(s.kind), s.ms, s.lines, end_code(s.end), s.check.is_some() as u8])).collect();
+    let live = t.blocks.iter().rev().take(24).position(|b| matches!(b, Block::Tool { state: ToolState::Running, .. })).map(|k| t.blocks.len() - 1 - k).filter(|_| t.busy);
+    json!({
+        "steps": steps, "ask": ask.map(|a| clip_text(&a, 160)), "own": own,
+        "now": live.map(|n| { let v = block_json(t, n); json!([v["verb"], clip_text(v["detail"].as_str().unwrap_or("").lines().next().unwrap_or(""), 120)]) }),
+        "says": matches!(t.blocks.last(), Some(Block::Assistant(_))),
+        "error": match t.blocks.last() { Some(Block::Error(e)) => Some(clip_text(e.lines().next().unwrap_or(""), 160)), _ => None },
+        "proofs": tr.proofs.iter().map(proof_json).collect::<Vec<_>>(),
+        "circle": tr.circle.as_ref().map(|c| c.times), "edited": tr.edited(), "merged": tr.merged.is_some() && !tr.edited(), "proven": tr.proven(),
+    })
+}
+
 fn ours(p: &str) -> bool {
     let p = Path::new(p);
     p.parent() == Some(upload_dir().as_path()) && p.is_file()
@@ -456,7 +577,7 @@ fn block_json(t: &Thread, n: usize) -> Value {
             let (mut verb, what) = crate::ui::tool_face(title, detail);
             // Some agents title a step with a sentence: "Read src/main.rs". The first word is the verb.
             if let Some((first, rest)) = title.split_once(' ').filter(|(f, r)| r.contains(['.', '/']) && f.chars().all(char::is_alphabetic) && !matches!(*f, "run" | "mcp" | "cargo" | "git" | "npm")) {
-                if what.is_empty() || rest.contains(what.as_str()) || what.ends_with(rest) {
+                if what.is_empty() || rest.contains(what.as_str()) || what.ends_with(rest) || matches!(first.to_ascii_lowercase().as_str(), "read" | "edit" | "write" | "search" | "view" | "open" | "create" | "delete") {
                     verb = first.to_string();
                 }
             }
@@ -486,6 +607,7 @@ mod tests {
             from: r["from"].as_u64().unwrap() as usize,
             sigs: r["blocks"].as_array().unwrap().iter().map(|b| b["sig"].as_u64().unwrap() as u32).collect(),
             tail: r["blocks"].as_array().unwrap().last().and_then(|b| b["text"].as_str()).map_or(0, |s| s.encode_utf16().count()),
+            ..Default::default()
         }
     }
 
@@ -527,6 +649,36 @@ mod tests {
         // A transcript that shrank starts over.
         h.sigs.extend([1, 2, 3]);
         assert_eq!(app.remote_req(Req::Sync(h))["room"]["fresh"], true);
+    }
+
+    #[tokio::test]
+    async fn the_trace_goes_out_in_pieces_and_the_list_only_when_a_room_changed() {
+        let tool = |s| Block::Tool { id: "t".into(), title: "Bash".into(), detail: "cargo test".into(), state: s, output: String::new() };
+        let mut app = room((0..200).map(|_| tool(ToolState::Ok)).collect());
+        let id = app.threads[0].meta.id;
+        let ask = |app: &mut App, briefs: HashMap<ThreadId, u32>, trace| app.remote_req(Req::Sync(Have { room: Some(id), briefs: Some(briefs), trace: Some(trace), ..Default::default() }));
+        let v = ask(&mut app, HashMap::new(), (0, vec![]));
+        let tr = &v["room"]["trace"];
+        assert_eq!((tr["first"].as_u64(), tr["count"].as_u64()), (Some(0), Some(4)), "{tr}");
+        let sigs: Vec<u32> = tr["pieces"].as_array().unwrap().iter().map(|p| p[1].as_u64().unwrap() as u32).collect();
+        let line = &v["briefs"][id.to_string()];
+        assert_eq!(line["is"]["steps"].as_array().unwrap().len(), BRIEF);
+        let known = HashMap::from([(id, line["sig"].as_u64().unwrap() as u32)]);
+        let v = ask(&mut app, known.clone(), (0, sigs.clone()));
+        assert!(v["briefs"].is_null() && v["room"]["trace"].is_null(), "nothing new: {v}");
+
+        app.threads[0].push(tool(ToolState::Running));
+        app.threads[0].busy = true;
+        let v = ask(&mut app, known, (0, sigs.clone()));
+        let p = v["room"]["trace"]["pieces"].as_array().unwrap();
+        assert_eq!((p.len(), p[0][0].as_u64()), (1, Some(3)), "only the last piece moved");
+        assert_eq!(v["briefs"][id.to_string()]["is"]["now"], json!(["Bash", "cargo test"]));
+        // A run cut short tells the page to drop what it holds.
+        app.threads[0].set_blocks(vec![tool(ToolState::Ok)]);
+        assert_eq!(ask(&mut app, HashMap::new(), (0, sigs))["room"]["trace"]["count"], 1);
+        // A page from before traces is not sent any.
+        let old = app.remote_req(Req::Sync(Have { room: Some(id), ..Default::default() }));
+        assert!(old["briefs"].is_null() && old["room"]["trace"].is_null());
     }
 
     #[tokio::test]

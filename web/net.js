@@ -43,6 +43,8 @@ const post = (path, v, signal) => call(path, { method: "POST", body: JSON.string
 export class Kiln extends EventTarget {
   state = null; hash = 0; seq = null; me = ""; readonly = false;
   rooms = new Map();           // what we hold of each room we have opened
+  briefs = new Map();          // each room's line in the list: its last steps, and what it is up to
+  skew = 0;                    // how far the computer's clock is ahead of this one, in ms
   id = null;                   // the room on screen
   online = true;
 
@@ -61,7 +63,7 @@ export class Kiln extends EventTarget {
   }
   stop() { this.running = false; this.held?.abort(); }
   /** Start over with another computer. */
-  reset() { this.running = false; this.state = null; this.hash = 0; this.seq = null; this.rooms.clear(); this.id = null; this.online = true; this.running = true; this.loop(); }
+  reset() { this.running = false; this.state = null; this.hash = 0; this.seq = null; this.rooms.clear(); this.briefs.clear(); this.id = null; this.online = true; this.running = true; this.loop(); }
   again() { this.fails = 0; this.nap?.(); this.held?.abort(); }
 
   /** Whether the computer itself is away, as the relay sees it. */
@@ -73,6 +75,7 @@ export class Kiln extends EventTarget {
     if (!line || this.state) return;
     const v = await seen.get(line.pc.id, "state");
     if (!v || this.state) return;
+    for (const [k, b] of (await seen.get(line.pc.id, "briefs")) || []) if (!this.briefs.has(k)) this.briefs.set(k, { ...b, sig: 0 });
     for (const r of (await seen.get(line.pc.id, "rooms")) || []) if (!this.rooms.has(r.id)) this.rooms.set(r.id, { ...r, started: null, ready: true });
     this.state = v; this.tell("state");
   }
@@ -82,8 +85,9 @@ export class Kiln extends EventTarget {
       this.keeping = null;
       if (!this.state) return;
       seen.put(line.pc.id, "state", this.state);
+      seen.put(line.pc.id, "briefs", [...this.briefs]);
       // The rooms opened last, and only their recent part.
-      const last = [...this.rooms.values()].filter((r) => r.ready).slice(-6).map((r) => { const b = r.blocks.slice(-80); return { id: r.id, from: b[0]?.n ?? r.from, blocks: b, meta: r.meta, metaHash: 0 }; });
+      const last = [...this.rooms.values()].filter((r) => r.ready).slice(-6).map((r) => { const b = r.blocks.slice(-80); return { id: r.id, from: b[0]?.n ?? r.from, blocks: b, meta: r.meta, metaHash: 0, steps: r.steps }; });
       seen.put(line.pc.id, "rooms", last);
     }, 1500);
   }
@@ -101,7 +105,7 @@ export class Kiln extends EventTarget {
     while (this.running) {
       const held = (this.held = new AbortController()), limit = setTimeout(() => held.abort(), 45000);
       const r = this.room(), last = r?.blocks.at(-1);
-      const have = { seq: this.seq, state: this.hash, room: this.id, meta: r?.metaHash || 0, from: r?.from || 0, sigs: r?.blocks.map((b) => b.sig) || [], tail: last?.kind === "says" || last?.kind === "thinks" ? last.text.length : 0 };
+      const have = { seq: this.seq, state: this.hash, room: this.id, meta: r?.metaHash || 0, from: r?.from || 0, sigs: r?.blocks.map((b) => b.sig) || [], tail: last?.kind === "says" || last?.kind === "thinks" ? last.text.length : 0, briefs: Object.fromEntries([...this.briefs].map(([k, b]) => [k, b.sig])), trace: r?.trace ? [r.trace.first, r.trace.pieces.map((p) => p.sig)] : [0, []] };
       const asked = this.id;
       try {
         const v = await post("/api/sync", have, held.signal);
@@ -123,11 +127,14 @@ export class Kiln extends EventTarget {
 
   take(v, asked) {
     this.seq = v.seq; this.me = v.me; this.readonly = v.readonly;
+    if (v.now) this.skew = v.now - Date.now();
+    for (const [k, b] of Object.entries(v.briefs || {})) this.briefs.set(+k, { ...b.is, sig: b.sig });
+    if (v.state) for (const k of this.briefs.keys()) if (!v.state.rooms.some((r) => r.id === k)) this.briefs.delete(k);
     if (v.state) {
       this.state = { ...v.state, browsers: v.browsers || [] }; this.hash = v.state_hash;
       this.tell("state");
       this.keep();
-    }
+    } else if (v.briefs) { this.tell("briefs"); this.keep(); }
     if (v.gone) { this.rooms.delete(v.gone); if (this.id === v.gone) { this.id = null; this.tell("gone", v.gone); } }
     const u = v.room, r = u && this.rooms.get(u.id);
     if (!r) return;
@@ -139,6 +146,12 @@ export class Kiln extends EventTarget {
       // If the pieces do not add up, ask for the whole text next time.
       if (fingerprint(text) === b.check) r.blocks[i] = { ...had, text, sig: b.sig };
       else if (had) r.blocks[i] = { ...had, sig: 0, text: "" };
+    }
+    if (u.trace) {
+      const old = r.trace || { first: 0, pieces: [] }, now = new Map(u.trace.pieces.map(([k, sig, rows]) => [k, { sig, rows }])), pieces = [];
+      for (let k = u.trace.first; k < u.trace.count; k++) pieces.push(now.get(k) || old.pieces[k - old.first] || { sig: 0, rows: [] });
+      r.trace = { first: u.trace.first, pieces };
+      r.steps = pieces.flatMap((p) => p.rows).map(([n, k, ms, l, end, at, check, tests]) => ({ n, k, s: ms / 1000, ms, l, end, at, check: !!check, tests }));
     }
     if (u.meta) { r.meta = u.meta; r.metaHash = u.meta_hash; }
     r.started = u.elapsed == null ? null : performance.now() - u.elapsed * 1000;

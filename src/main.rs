@@ -48,6 +48,7 @@ mod standing;
 mod store;
 mod theme;
 mod todo;
+mod trace;
 mod kernel;
 mod kern;
 mod tools;

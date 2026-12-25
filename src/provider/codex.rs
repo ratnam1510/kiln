@@ -5,7 +5,7 @@ use anyhow::anyhow;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::{command, one_line, preview, tail_lines, Emitter, Proc, Spec};
+use super::{command, one_line, preview, step_ended, Emitter, Proc, Spec};
 use crate::event::{AgentEvent, ApprovalReq, Choice, Cmd, ModelInfo, Window};
 
 const INIT: i64 = 1;
@@ -609,7 +609,7 @@ impl Sink for LaneSink<'_> {
     fn send(&self, ev: AgentEvent) {
         match ev {
             // Only the room's own turn has approvals to clear and a turn to end.
-            AgentEvent::ApprovalGone | AgentEvent::TurnDone { .. } | AgentEvent::Quota(_) | AgentEvent::Limits(_) | AgentEvent::Context { .. } | AgentEvent::Spend { .. } => {}
+            AgentEvent::ApprovalGone | AgentEvent::TurnDone { .. } | AgentEvent::Quota(_) | AgentEvent::Limits(_) | AgentEvent::Context { .. } | AgentEvent::Spend { .. } | AgentEvent::Seen { .. } => {}
             ev => self.0.send(AgentEvent::Lane { key: self.1.clone(), ev: Box::new(ev) }),
         }
     }
@@ -662,7 +662,7 @@ fn notification(method: &str, p: &Value, emit: &dyn Sink, turn_id: &mut Option<S
                     let ok = it["exitCode"].as_i64().map(|c| c == 0).unwrap_or(true)
                         && it["status"].as_str() != Some("failed");
                     let out = it["aggregatedOutput"].as_str().unwrap_or("");
-                    emit.send(AgentEvent::ToolEnd { id, ok, output: tail_lines(out, 8) });
+                    step_ended(id, ok, out, |e| emit.send(e));
                 }
                 "fileChange" | "mcpToolCall" | "webSearch" => {
                     let ok = !matches!(it["status"].as_str(), Some("failed") | Some("declined"));

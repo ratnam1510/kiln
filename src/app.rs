@@ -385,6 +385,16 @@ pub struct Thread {
     /// Lowest block index changed since the last save (`usize::MAX`: clean).
     dirty_from: usize,
     vers: Vec<u64>,
+    /// When each block began and how long it took, beside `blocks`.
+    pub took: Vec<crate::trace::Took>,
+    /// The room's changed lines when last measured, so the next edit is credited with the difference.
+    measured: usize,
+    pub trace: crate::trace::Trace,
+    trace_key: u64,
+    /// Asked for from disk, for a room nobody has opened.
+    pub trace_asked: bool,
+    /// What the website's list shows of this room: what it was made from, a fingerprint, and the thing itself.
+    pub brief: Option<(u64, u32, serde_json::Value)>,
     /// Rendered lines per block, kept only near what was last on screen.
     cache: Vec<Option<(u64, u16, Vec<Line<'static>>)>>,
     /// Rendered height per block (version, width, rows); survives cache eviction.
@@ -537,6 +547,12 @@ impl Thread {
             loaded,
             dirty_from: usize::MAX,
             vers: vec![0; n],
+            took: vec![Default::default(); n],
+            measured: 0,
+            trace: Default::default(),
+            trace_key: 0,
+            trace_asked: false,
+            brief: None,
             cache: vec![None; n],
             heights: vec![(u64::MAX, 0, 0); n],
             cached: 0,
@@ -609,11 +625,54 @@ impl Thread {
         self.turns = blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
         self.blocks = blocks;
         self.vers = vec![0; n];
+        self.took = vec![Default::default(); n];
+        self.trace = Default::default();
+        self.trace_key = 0;
         self.cache = vec![None; n];
         self.heights = vec![(u64::MAX, 0, 0); n];
         self.cached = 0;
         self.loaded = true;
         self.search_rev = self.search_rev.wrapping_add(1);
+    }
+
+    /// Bring the trace up to date. Cheap when nothing a trace shows has changed. Returns what it now stands for.
+    pub fn read_trace(&mut self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if !self.loaded {
+            return self.trace_key;
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        self.blocks.len().hash(&mut h);
+        for (b, t) in self.blocks.iter().zip(&self.took).rev().take(64) {
+            (t.at, t.ms, t.lines, t.exit).hash(&mut h);
+            if let Block::Tool { state, output, .. } = b {
+                (*state as u8, output.len()).hash(&mut h);
+            }
+        }
+        let key = h.finish() | 1;
+        if key != self.trace_key {
+            self.trace_key = key;
+            self.trace.read(&self.blocks, &self.took);
+        }
+        key
+    }
+
+    /// A trace read from disk for a room that is still closed.
+    pub fn take_trace(&mut self, t: crate::trace::Trace) {
+        if !self.loaded {
+            (self.trace, self.trace_key) = (t, 1);
+        }
+    }
+
+    /// The words or thoughts at the end are finished: how long they took is known.
+    fn close_took(&mut self) {
+        let last = self.blocks.len().wrapping_sub(1);
+        if let (Some(Block::Thinking(_) | Block::Assistant(_)), Some(t)) = (self.blocks.last(), self.took.last_mut()) {
+            if t.at > 0 && t.ms == 0 {
+                t.ms = unix_ms().saturating_sub(t.at).clamp(1, u32::MAX as u64) as u32;
+                self.dirty_from = self.dirty_from.min(last);
+            }
+        }
     }
 
     fn push(&mut self, b: Block) {
@@ -625,7 +684,10 @@ impl Thread {
         }
         self.dirty_from = self.dirty_from.min(self.blocks.len());
         self.turns += usize::from(matches!(b, Block::User(_)));
+        // Words and thoughts last until the next thing begins; a tool says itself when it ends.
+        self.close_took();
         self.blocks.push(b);
+        self.took.push(crate::trace::Took { at: unix_ms(), ..Default::default() });
         self.vers.push(0);
         self.cache.push(None);
         self.heights.push((u64::MAX, 0, 0));
@@ -641,6 +703,7 @@ impl Thread {
         self.turns -= self.blocks[n..].iter().filter(|b| matches!(b, Block::User(_))).count();
         self.blocks.truncate(n);
         self.vers.truncate(n);
+        self.took.truncate(n);
         self.cache.truncate(n);
         self.heights.truncate(n);
         self.dirty_from = self.dirty_from.min(n);
@@ -2445,7 +2508,7 @@ impl App {
         soonest
     }
 
-    fn worktrees_dir(&self) -> PathBuf {
+    pub(crate) fn worktrees_dir(&self) -> PathBuf {
         #[cfg(test)]
         if let Some(dir) = &self.test_worktrees_dir {
             return dir.clone();
@@ -6736,6 +6799,9 @@ impl App {
             let from = if t.loaded { Some(t.dirty_from.min(t.blocks.len())) } else { None };
             if store.save_at(&t.meta, &t.blocks, from, t.updated).is_ok() {
                 let id = t.meta.id;
+                if let Some(from) = from {
+                    let _ = store.save_took(id, &t.took, from);
+                }
                 let note = t.pending_note.clone();
                 let sides = t.from_side.clone();
                 let _ = store.save_notes(id, note.as_deref(), &sides);
@@ -6808,6 +6874,9 @@ impl App {
         }
         let blocks = self.store.as_ref().and_then(|s| s.blocks(t.meta.id).ok()).unwrap_or_default();
         t.set_blocks(blocks);
+        if let Some(s) = &self.store {
+            s.took(t.meta.id, &mut t.took);
+        }
     }
 
     pub fn save_sessions(&mut self) {
@@ -7031,6 +7100,14 @@ impl App {
                                 }
                             }
                         }
+                        // The room whose work it was keeps it in its history.
+                        if msg.starts_with(crate::trace::MERGED)
+                            && let Some(i) = self.threads.iter().position(|t| t.meta.parent.is_none() && t.meta.branch.as_ref().is_some_and(|b| msg.starts_with(&format!("{}{b} into ", crate::trace::MERGED))))
+                        {
+                            self.ensure_loaded(i);
+                            self.threads[i].push(Block::Notice(msg.clone()));
+                            self.save(i);
+                        }
                         self.say(msg);
                     }
                     Err(e) => {
@@ -7161,6 +7238,17 @@ impl App {
                 if mode == DiffMode::Turn {
                     let stat = diff_stat(&text);
                     t.live = (stat.0 > 0).then_some(stat);
+                    // What moved since the last look is the newest change's doing: an edit, or a command that wrote files.
+                    let now = stat.1 + stat.2;
+                    let moved = now.abs_diff(std::mem::replace(&mut t.measured, now));
+                    if moved > 0
+                        && mode == DiffMode::Turn
+                        && let Some(j) = t.blocks.iter().rposition(|b| matches!(b, Block::Tool { title, detail, state: ToolState::Ok, .. } if matches!(crate::trace::kind_of(title, detail), crate::trace::Kind::Edit | crate::trace::Kind::Run)))
+                        && let Some(k) = t.took.get_mut(j).filter(|k| k.at > 0)
+                    {
+                        k.lines = k.lines.saturating_add(moved as u32);
+                        t.touch(j);
+                    }
                 }
                 let rail_mode = if t.base.is_some() && !self.rail_all { DiffMode::Turn } else { DiffMode::All };
                 if mode == rail_mode {
@@ -7586,6 +7674,11 @@ impl App {
                     }
                 }
             }
+            AgentEvent::Seen { id, tests, exit } => {
+                if let Some(k) = t.blocks.iter().rposition(|b| matches!(b, Block::Tool { id: bid, .. } if *bid == id)).and_then(|j| t.took.get_mut(j)) {
+                    (k.tests, k.exit) = (tests, exit);
+                }
+            }
             AgentEvent::ToolEnd { id, ok, output } => {
                 t.trail.add(bucket, 30.0);
                 if let Some(j) = t.blocks.iter().rposition(|b| matches!(b, Block::Tool { id: bid, .. } if *bid == id)) {
@@ -7594,6 +7687,9 @@ impl App {
                         if !output.is_empty() {
                             *o = output;
                         }
+                    }
+                    if let Some(k) = t.took.get_mut(j).filter(|k| k.at > 0) {
+                        k.ms = unix_ms().saturating_sub(k.at).clamp(1, u32::MAX as u64) as u32;
                     }
                     t.touch(j);
                 }
@@ -7657,6 +7753,7 @@ impl App {
                     t.asleep = true;
                 }
                 let stopped = std::mem::take(&mut t.interrupting);
+                t.close_took();
                 if stopped {
                     t.push(Block::Notice("interrupted".into()));
                 }
@@ -8228,6 +8325,7 @@ impl App {
         // Baseline for this turn's diff: whatever is on disk now is not the agent's doing.
         if !t.meta.research && t.meta.parent.is_none() && crate::git::root(&t.meta.cwd).is_some() {
             t.live = None;
+            t.measured = 0;
             if !self.rail_all {
                 t.files.clear();
             }
@@ -22334,6 +22432,10 @@ fn osc52(text: &str) {
     let mut o = std::io::stdout();
     let _ = o.write_all(seq.as_bytes());
     let _ = o.flush();
+}
+
+pub(crate) fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 pub(crate) fn unix_now() -> u64 {

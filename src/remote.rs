@@ -67,6 +67,10 @@ pub struct Have {
     pub sigs: Vec<u32>,
     /// UTF-16 length of the last block's text, when more may be appended to it.
     pub tail: usize,
+    /// Fingerprint of each room's line in the list. A page that draws no traces does not ask.
+    pub briefs: Option<HashMap<ThreadId, u32>>,
+    /// First piece of the open room's trace it holds, and a fingerprint per piece.
+    pub trace: Option<(usize, Vec<u32>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -643,15 +647,17 @@ impl Conn {
                     if crate::git::root(&dir).is_none() {
                         return Err("This room's folder is not a git repository, so there is no diff to show.");
                     }
-                    Ok(crate::git::diff_from(&dir, base.as_deref()))
+                    Ok((crate::git::diff_from(&dir, base.as_deref()), crate::git::standing(&dir)))
                 }).await;
                 return match text {
-                    Ok(Ok(mut t)) => {
+                    Ok(Ok((mut t, at))) => {
                         let cut = t.len() > MAX_DIFF;
                         if cut {
                             t.truncate((0..=MAX_DIFF).rev().find(|&i| t.is_char_boundary(i)).unwrap_or(0));
                         }
-                        Reply::ok(&json!({ "diff": if t == "no changes" { String::new() } else { t }, "cut": cut, "turn": turn, "has_base": has_base }))
+                        Reply::ok(&json!({ "diff": if t == "no changes" { String::new() } else { t }, "cut": cut, "turn": turn, "has_base": has_base, "git": at.map(|g| json!({
+                            "path": g.path, "branch": g.branch, "own": g.own, "dirty": g.dirty, "ahead": g.ahead, "into": g.into, "main_dirty": g.main_dirty,
+                        })) }))
                     }
                     Ok(Err(e)) => Reply::ok(&json!({ "diff": "", "why": e })),
                     Err(_) => Reply::err("500 Internal Server Error", "git failed"),
