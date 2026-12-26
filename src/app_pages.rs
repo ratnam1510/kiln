@@ -452,13 +452,13 @@ impl App {
                     let _ = reply.send(json!({ "ok": true, "said": "Updating kiln on your computer. Restart it there when it's done." }));
                     return None;
                 }
-                let dir = crate::store::data_dir();
                 tokio::spawn(async move {
-                    let new = crate::update::check_for_update(&dir, true).await;
-                    let _ = reply.send(json!({ "ok": true, "update": new.is_some(), "said": match new {
-                        Some(r) => format!("kiln {} is out. This computer has {}.", r.version.trim_start_matches('v'), crate::update::CURRENT_VERSION),
-                        None => format!("kiln {} is the latest, as far as this computer can tell.", crate::update::CURRENT_VERSION),
-                    } }));
+                    let have = crate::update::CURRENT_VERSION;
+                    let _ = reply.send(match crate::update::fetch_latest_release().await {
+                        Ok(r) if crate::update::is_newer(&r.version, have) => json!({ "ok": true, "update": true, "said": format!("kiln {} is out. This computer has {have}.", r.version) }),
+                        Ok(_) => json!({ "ok": true, "update": false, "said": format!("kiln {have} is the latest.") }),
+                        Err(e) => fail(format!("Could not look for a new kiln: {e}")),
+                    });
                 });
                 return None;
             }

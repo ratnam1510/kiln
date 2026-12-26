@@ -621,7 +621,7 @@ impl Pal {
 }
 
 /// Words to lines of at most `w` columns (long words are cut).
-fn words(s: &str, w: usize) -> Vec<String> {
+pub(crate) fn words(s: &str, w: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     for word in s.split_whitespace() {
@@ -6460,6 +6460,11 @@ fn draw_remote_popup(buf: &mut Buffer, area: Rect, app: &mut App, pal: &Pal) {
         None => text.push(("Sleeps when idle or closed.".into(), pal.dim)),
         Some(Some(h)) => text.push((format!("{}.", h.says()), if matches!(h, crate::awake::Hold::Held | crate::awake::Hold::NoLid | crate::awake::Hold::Open) { pal.ok } else { pal.beacon })),
         Some(None) => {}
+    }
+    // In words too, so it can be read out, typed, or picked up with the terminal's own selection.
+    if let Some((url, _)) = link.as_ref().filter(|_| !starting) {
+        let url: Vec<char> = url.chars().collect();
+        text.extend(url.chunks(inner.max(20)).map(|c| (c.iter().collect(), pal.dim)));
     }
     for (c, on) in clients.iter().take(4) {
         text.push((format!("{} {}{}", if *on { "\u{25cf}" } else { "\u{25cb}" }, c.name, if *on { ", connected" } else { "" }), if *on { pal.ok } else { pal.dim }));

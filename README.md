@@ -75,6 +75,8 @@ The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, ful
 
 Newest first. The full notes are in [CHANGELOG.md](CHANGELOG.md), and each install is on the [releases](https://github.com/ratnam1510/kiln/releases) page.
 
+**[0.1.11](https://github.com/ratnam1510/kiln/releases/tag/v0.1.11)** · two runs side by side in your browser, a live view of what the agent is thinking, every model in one picker, and `/update` and copying that work on every computer.
+
 **[0.1.10](https://github.com/ratnam1510/kiln/releases/tag/v0.1.10)** · the website, redesigned around the run: every step drawn as dots, the latest tests, build and lint as proof beside it, a warning when an agent goes in circles, commit and merge in one press, and ⌘K to find anything.
 
 **[0.1.9](https://github.com/ratnam1510/kiln/releases/tag/v0.1.9)** · the rest of kiln in your browser: every slash command, todos and reminders, search, files you can edit, commit and push, worktrees, the git graph, usage and standing agents.

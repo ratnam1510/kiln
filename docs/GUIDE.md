@@ -501,13 +501,19 @@ three times with no pass between, the page says it is going in circles. kiln
 reads this from the commands and their output, so a check it does not recognise
 is not counted. Steps from before 0.1.10 have no times.
 
+**Two at once.** A side chat opens beside its run, and any run can stand beside
+another: drag it from the list onto the page, use the button on its row, hold ⌥
+and click, or press ⇧↵ on it in ⌘K. Proof, commands and answer keys belong to
+the one you are in; `h` and `l` move between them. Drag the line between them to
+share the width. Side chats and subagents also show as lanes under their run.
+
 **Commands and tools.** Type `/` in the message box for the same commands as
 here, or press ⌘K to find a run, a file, a command or a panel. Commands run in
 the room open in the browser and leave the terminal where it was. More opens
 todos, search, files, changes, worktrees, the git
 graph, usage, standing agents, folders, archived rooms, connections and imports.
 Text files can be edited there. Under Changes you can commit, merge a room's own
-copy into the project, push and open a pull request. `/quit`, `/split`, `/mac`,
+copy into the project, push and open a pull request. `/quit`, `/mac`,
 `/video`, `/preview`, `/scene` and connecting Linear or Slack work only in the
 terminal. A `/remote view` link opens no files and
 changes nothing.

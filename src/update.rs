@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub const REPO: &str = "ratnam1510/kiln";
 pub const HOMEBREW_TAP: &str = "ratnam1510/tap/kiln";
+const TAP: &str = "ratnam1510/tap";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CACHE_TTL_SECS: u64 = 12 * 3600;
 
@@ -179,7 +180,8 @@ fn cache_path(data_dir: &Path) -> PathBuf {
 pub fn load_cached(data_dir: &Path, now: u64) -> Option<Option<ReleaseInfo>> {
     let text = std::fs::read_to_string(cache_path(data_dir)).ok()?;
     let cached: CachedCheck = serde_json::from_str(&text).ok()?;
-    if now.saturating_sub(cached.checked_at) <= CACHE_TTL_SECS {
+    // Older kilns also wrote down that they could not find out.
+    if cached.release.is_some() && now.saturating_sub(cached.checked_at) <= CACHE_TTL_SECS {
         Some(cached.release)
     } else {
         None
@@ -193,26 +195,44 @@ pub fn save_cached(data_dir: &Path, now: u64, release: &Option<ReleaseInfo>) {
     }
 }
 
-pub async fn fetch_latest_release() -> anyhow::Result<Option<ReleaseInfo>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let out = tokio::process::Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "8",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: kiln-updater",
-            &url,
-        ])
-        .output()
-        .await?;
-    if !out.status.success() {
-        return Ok(None);
+/// A child that never waits for a person, never outlives us, and gives up in the end.
+async fn quiet(cmd: &mut tokio::process::Command, secs: u64) -> Result<std::process::Output, String> {
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true).env("GIT_TERMINAL_PROMPT", "0");
+    match tokio::time::timeout(Duration::from_secs(secs), cmd.output()).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("no answer after {} minutes", secs.div_ceil(60))),
     }
-    let body = String::from_utf8_lossy(&out.stdout);
-    Ok(parse_release_json(&body))
+}
+
+async fn curl(args: &[&str], secs: u64) -> Result<String, String> {
+    let max = secs.to_string();
+    let out = quiet(tokio::process::Command::new("curl").args(["-sSL", "--fail", "--retry", "2", "--connect-timeout", "10", "--max-time", &max, "-H", "User-Agent: kiln-updater"]).args(args), secs * 3 + 15).await.map_err(|e| format!("curl: {e}"))?;
+    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
+/// A release known only by its tag. Every one carries the same files.
+fn release_from_tag(tag: &str) -> Option<ReleaseInfo> {
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    parse_semver(&version)?;
+    let assets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"].iter().map(|t| {
+        let name = format!("kiln-{t}.tar.xz");
+        ReleaseAsset { url: format!("https://github.com/{REPO}/releases/download/{tag}/{name}"), name }
+    }).collect();
+    Some(ReleaseInfo { tag: tag.into(), version, url: format!("https://github.com/{REPO}/releases/tag/{tag}"), assets })
+}
+
+/// The newest release. GitHub's API answers 60 times an hour for everyone behind one address, which an
+/// office or VPN uses up, so its ordinary web page is asked when the API will not say.
+pub async fn fetch_latest_release() -> anyhow::Result<ReleaseInfo> {
+    let api = curl(&["-H", "Accept: application/vnd.github+json", &format!("https://api.github.com/repos/{REPO}/releases/latest")], 12).await;
+    if let Some(r) = api.as_deref().ok().and_then(parse_release_json) {
+        return Ok(r);
+    }
+    let page = curl(&["-o", "/dev/null", "-w", "%{url_effective}", &format!("https://github.com/{REPO}/releases/latest")], 15).await;
+    match page {
+        Ok(url) => url.trim().rsplit_once("/tag/").and_then(|(_, t)| release_from_tag(t)).ok_or_else(|| anyhow::anyhow!("GitHub did not name a release")),
+        Err(e) => Err(anyhow::anyhow!("could not reach GitHub: {}", if e.is_empty() { api.err().unwrap_or_default() } else { e })),
+    }
 }
 
 /// Checks GitHub Releases (with a 12-hour disk cache) and returns `Some(info)` if a newer release exists.
@@ -221,25 +241,23 @@ pub async fn check_for_update(data_dir: &Path, force: bool) -> Option<ReleaseInf
         return None;
     }
     let now = now_secs();
-    let rel = if !force {
-        if let Some(cached) = load_cached(data_dir, now) {
-            cached
-        } else {
-            let fetched = fetch_latest_release().await.ok().flatten();
-            save_cached(data_dir, now, &fetched);
+    let rel = match load_cached(data_dir, now).filter(|_| !force) {
+        Some(cached) => cached,
+        // Only an answer is worth remembering; a bad line is tried again at the next start.
+        None => {
+            let fetched = fetch_latest_release().await.ok();
+            if fetched.is_some() {
+                save_cached(data_dir, now, &fetched);
+            }
             fetched
         }
-    } else {
-        let fetched = fetch_latest_release().await.ok().flatten();
-        save_cached(data_dir, now, &fetched);
-        fetched
     };
     rel.filter(|r| is_newer(&r.version, CURRENT_VERSION))
 }
 
 /// `kiln --version` from `exe` on disk (not the running process).
 async fn installed_binary_version(exe: &Path) -> Option<String> {
-    let out = tokio::process::Command::new(exe).arg("--version").output().await.ok()?;
+    let out = quiet(tokio::process::Command::new(exe).arg("--version"), 30).await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -247,16 +265,35 @@ async fn installed_binary_version(exe: &Path) -> Option<String> {
     line.split_whitespace().nth(1).map(|s| s.to_string())
 }
 
+/// The Homebrew a keg belongs to: `/opt/homebrew`, `/usr/local`, `/home/linuxbrew/.linuxbrew` or anywhere else.
+fn brew_prefix(exe: &Path) -> Option<PathBuf> {
+    let text = exe.to_string_lossy();
+    ["/Cellar/", "/Caskroom/"].iter().find_map(|m| text.find(m)).map(|i| PathBuf::from(&text[..i]))
+}
+
 /// `brew upgrade` installs a new keg and retargets `$(prefix)/bin/kiln`.
 /// The running process stays the old Cellar file, so its `--version` does not move.
 fn homebrew_linked_bin(exe: &Path) -> PathBuf {
-    let text = exe.to_string_lossy();
-    for marker in ["/Cellar/", "/Caskroom/"] {
-        if let Some(idx) = text.find(marker) {
-            return Path::new(&text[..idx]).join("bin").join("kiln");
-        }
+    let Some(prefix) = brew_prefix(exe) else { return exe.to_path_buf() };
+    let link = prefix.join("bin/kiln");
+    // Someone may have unlinked it; `opt` points at the current keg either way.
+    let opt = prefix.join("opt/kiln/bin/kiln");
+    if !link.exists() && opt.exists() { opt } else { link }
+}
+
+/// Homebrew's own program, from where kiln is installed: a kiln started by an editor or a launcher often
+/// has no `brew` on its path.
+fn brew(prefix: Option<&Path>) -> tokio::process::Command {
+    let own = prefix.map(|p| p.join("bin/brew")).filter(|p| p.is_file());
+    let mut c = tokio::process::Command::new(own.as_deref().unwrap_or(Path::new("brew")));
+    let path = std::env::var("PATH").unwrap_or_default();
+    let first = prefix.map(|p| format!("{0}/bin:{0}/sbin:", p.display())).unwrap_or_default();
+    c.env("PATH", format!("{first}{path}:/usr/bin:/bin:/usr/sbin:/sbin"));
+    // The kiln that is running keeps its files, so its open rooms keep their tools until you restart.
+    for k in ["HOMEBREW_NO_AUTO_UPDATE", "HOMEBREW_NO_ENV_HINTS", "HOMEBREW_NO_ASK", "HOMEBREW_NO_INSTALL_CLEANUP", "NONINTERACTIVE"] {
+        c.env(k, "1");
     }
-    exe.to_path_buf()
+    c
 }
 
 /// Binary to exec after a successful update. Homebrew must relaunch the prefix
@@ -277,34 +314,102 @@ fn same_release(installed: &str, release: &str) -> bool {
     }
 }
 
-fn brew_output_error(out: &std::process::Output, fallback: &str) -> String {
-    let err = String::from_utf8_lossy(&out.stderr);
-    let mut msg = err.trim().to_string();
-    if msg.is_empty() {
-        msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    }
-    if msg.is_empty() {
-        return fallback.to_string();
-    }
-    const MAX: usize = 320;
-    if msg.chars().count() > MAX {
-        let tail: String = msg.chars().rev().take(MAX).collect::<String>().chars().rev().collect();
-        format!("…{tail}")
-    } else {
-        msg
+/// The line of a command's output that says what went wrong.
+fn gist(out: &std::process::Output) -> String {
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let line = lines.iter().find(|l| l.starts_with("Error:")).or_else(|| lines.iter().rev().find(|l| l.contains("rror") || l.starts_with("fatal"))).or(lines.last()).copied().unwrap_or("it gave no reason");
+    crate::provider::one_line(line.trim_start_matches("Error:").trim(), 220)
+}
+
+/// What brew left on disk, judged by the program it installed rather than by what it printed.
+async fn brew_landed(linked: &Path, release: &str) -> Result<(), String> {
+    match installed_binary_version(linked).await {
+        Some(v) if same_release(&v, release) || is_newer(&v, release) => Ok(()),
+        Some(v) => Err(format!("it left kiln at {v}")),
+        None => Err(format!("{} does not start", linked.display())),
     }
 }
 
-/// `brew` exited 0. Reforged only when the linked binary is the GitHub release.
-fn brew_installed_stage(installed: Option<&str>, release: &str, formula: &str, linked: &Path) -> Stage {
-    match installed {
-        Some(ver) if same_release(ver, release) => Stage::Done { version: release.to_string(), already_latest: false },
-        Some(ver) if is_newer(release, ver) => Stage::Failed(format!(
-            "brew left kiln at v{ver} (release is v{release}). Run: brew update && brew upgrade {formula}"
-        )),
-        Some(ver) => Stage::Done { version: ver.trim().trim_start_matches(['v', 'V']).to_string(), already_latest: true },
-        None => Stage::Failed(format!("brew finished but kiln --version could not be read at {}", linked.display())),
+/// Let Homebrew do it. Only kiln's own tap is refreshed first: someone else's broken tap must not stand in
+/// the way, and it takes a second instead of a minute. The full `brew update` is there if that is not enough.
+async fn upgrade_with_brew(exe: &Path, release: &str, on_stage: &(impl Fn(Stage) + Send + Sync)) -> Result<(), String> {
+    let prefix = brew_prefix(exe);
+    let linked = homebrew_linked_bin(exe);
+    let mut why = String::new();
+    for full in [false, true] {
+        on_stage(Stage::Installing { detail: if full { "refreshing Homebrew".into() } else { "asking Homebrew for the new version".into() }, progress: if full { 0.52 } else { 0.40 } });
+        if full {
+            let _ = quiet(brew(prefix.as_deref()).args(["update", "--quiet"]), 300).await.map_err(|e| why = e.clone());
+        } else {
+            let tap = quiet(brew(prefix.as_deref()).args(["--repository", TAP]), 30).await.map_err(|e| format!("could not run brew: {e}"))?;
+            let dir = PathBuf::from(String::from_utf8_lossy(&tap.stdout).trim());
+            if dir.join(".git").exists() {
+                let git = |args: &[&str]| { let mut c = tokio::process::Command::new("git"); c.arg("-C").arg(&dir).args(args); c };
+                if quiet(&mut git(&["fetch", "--quiet", "origin", "HEAD"]), 60).await.is_ok_and(|o| o.status.success()) {
+                    let _ = quiet(&mut git(&["merge", "--ff-only", "--quiet", "FETCH_HEAD"]), 30).await;
+                }
+            }
+        }
+        on_stage(Stage::Installing { detail: format!("brew upgrade {HOMEBREW_TAP}"), progress: if full { 0.66 } else { 0.58 } });
+        match quiet(brew(prefix.as_deref()).args(["upgrade", "--formula", HOMEBREW_TAP]), 600).await {
+            Ok(o) => match brew_landed(&linked, release).await {
+                Ok(()) => return Ok(()),
+                Err(left) => why = if o.status.success() { left } else { gist(&o) },
+            },
+            Err(e) => why = e,
+        }
     }
+    Err(why)
+}
+
+fn sha256_of(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(Sha256::digest(std::fs::read(path)?).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Download the release for this computer, check it against its published checksum, see that it starts
+/// here, and only then put it in place of `exe`.
+async fn install_release(rel: &ReleaseInfo, exe: &Path, on_stage: &(impl Fn(Stage) + Send + Sync)) -> Result<(), String> {
+    let triple = target_triple().ok_or("there is no ready-made kiln for this kind of computer")?;
+    let asset = pick_asset(&rel.assets, triple).ok_or_else(|| format!("the release has no file for {triple}"))?;
+    let tmp = tempfile::tempdir().map_err(|e| format!("no temporary folder: {e}"))?;
+    let archive = tmp.path().join(&asset.name);
+    on_stage(Stage::Downloading { version: rel.version.clone(), progress: 0.70 });
+    curl(&["-o", &archive.to_string_lossy(), &asset.url], 300).await.map_err(|e| format!("the download failed: {e}"))?;
+    let sums = curl(&[&format!("{}.sha256", asset.url)], 30).await.map_err(|e| format!("its checksum could not be read: {e}"))?;
+    let want = sums.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    if want.len() != 64 || sha256_of(&archive).map_err(|e| e.to_string())? != want {
+        return Err("the download does not match its published checksum, so it was not used".into());
+    }
+    on_stage(Stage::Installing { detail: format!("unpacking {}", asset.name), progress: 0.84 });
+    let out = quiet(tokio::process::Command::new("tar").arg("-xf").arg(&archive).arg("-C").arg(tmp.path()), 120).await?;
+    if !out.status.success() {
+        return Err(format!("could not unpack it: {}", gist(&out)));
+    }
+    let new = find_extracted_bin(tmp.path()).ok_or("the release has no kiln in it")?;
+    let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755));
+    match installed_binary_version(&new).await {
+        Some(v) if same_release(&v, &rel.version) => {}
+        _ => return Err("the new version does not start on this computer; its system may be too old".into()),
+    }
+    on_stage(Stage::Installing { detail: format!("installing v{}", rel.version), progress: 0.93 });
+    replace_exe(&new, exe).map_err(|e| {
+        let at = exe.parent().unwrap_or(Path::new("/")).display().to_string();
+        if e.kind() == std::io::ErrorKind::PermissionDenied { format!("{at} belongs to another account. Run there: sudo kiln update") } else { format!("could not write to {at}: {e}") }
+    })
+}
+
+/// Swap in one step, so there is a whole kiln at `exe` at every moment. The running one keeps its own file.
+fn replace_exe(new: &Path, exe: &Path) -> std::io::Result<()> {
+    let staged = exe.with_file_name(format!(".kiln-update-{}", std::process::id()));
+    let done = std::fs::copy(new, &staged)
+        .and_then(|_| std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)))
+        .and_then(|_| std::fs::rename(&staged, exe));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    done
 }
 
 fn find_extracted_bin(root: &Path) -> Option<PathBuf> {
@@ -324,156 +429,42 @@ fn find_extracted_bin(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Upgrades the running `kiln` binary via Homebrew or a GitHub release archive.
+/// Bring this kiln to the newest release: through Homebrew when it came from there, else, or when Homebrew
+/// cannot, straight from the release.
 pub async fn perform_upgrade(on_stage: impl Fn(Stage) + Send + Sync) -> Stage {
+    let end = |s: Stage| { on_stage(s.clone()); s };
     on_stage(Stage::Checking);
     let rel = match fetch_latest_release().await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            let s = Stage::Failed("no published GitHub release found yet".into());
-            on_stage(s.clone());
-            return s;
-        }
-        Err(e) => {
-            let s = Stage::Failed(format!("could not reach GitHub releases: {e}"));
-            on_stage(s.clone());
-            return s;
-        }
+        Ok(r) => r,
+        Err(e) => return end(Stage::Failed(e.to_string())),
     };
     if !is_newer(&rel.version, CURRENT_VERSION) {
-        let s = Stage::Done { version: CURRENT_VERSION.into(), already_latest: true };
-        on_stage(s.clone());
-        return s;
+        return end(Stage::Done { version: CURRENT_VERSION.into(), already_latest: true });
     }
-
+    let done = Stage::Done { version: rel.version.clone(), already_latest: false };
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(e) => {
-            let s = Stage::Failed(format!("cannot locate kiln binary: {e}"));
-            on_stage(s.clone());
-            return s;
-        }
+        Err(e) => return end(Stage::Failed(format!("cannot find the kiln that is running: {e}"))),
     };
     match detect_install_at(&exe) {
-        InstallKind::Homebrew { formula } => {
-            on_stage(Stage::Installing {
-                detail: "refreshing Homebrew taps".into(),
-                progress: 0.40,
-            });
-            let updated = tokio::process::Command::new("brew")
-                .args(["update", "--quiet"])
-                .output()
-                .await;
-            match updated {
-                Err(e) => {
-                    let s = Stage::Failed(format!("could not run brew: {e}"));
-                    on_stage(s.clone());
-                    return s;
-                }
-                Ok(o) if !o.status.success() => {
-                    let s = Stage::Failed(brew_output_error(&o, "brew update failed"));
-                    on_stage(s.clone());
-                    return s;
-                }
-                Ok(_) => {}
+        InstallKind::Homebrew { .. } => {
+            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+            // Another window may have updated it already.
+            if brew_landed(&homebrew_linked_bin(&exe), &rel.version).await.is_ok() {
+                return end(done);
             }
-            on_stage(Stage::Installing {
-                detail: format!("brew upgrade {formula}"),
-                progress: 0.55,
-            });
-            let out = tokio::process::Command::new("brew")
-                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-                .env("HOMEBREW_NO_ENV_HINTS", "1")
-                .args(["upgrade", formula])
-                .output()
-                .await;
+            let Err(brew) = upgrade_with_brew(&exe, &rel.version, &on_stage).await else { return end(done) };
             let linked = homebrew_linked_bin(&exe);
-            match out {
-                Ok(o) if o.status.success() => {
-                    let installed = installed_binary_version(&linked).await;
-                    let s = brew_installed_stage(installed.as_deref(), &rel.version, formula, &linked);
-                    on_stage(s.clone());
-                    s
-                }
-                Ok(o) => {
-                    let s = Stage::Failed(brew_output_error(&o, "brew upgrade failed"));
-                    on_stage(s.clone());
-                    s
-                }
-                Err(e) => {
-                    let s = Stage::Failed(format!("could not run brew: {e}"));
-                    on_stage(s.clone());
-                    s
-                }
+            let real = std::fs::canonicalize(&linked).unwrap_or(linked);
+            match install_release(&rel, &real, &on_stage).await {
+                Ok(()) => end(done),
+                Err(own) => end(Stage::Failed(format!("Homebrew: {brew}. Directly: {own}"))),
             }
         }
-        InstallKind::Standalone { exe } => {
-            let Some(triple) = target_triple() else {
-                let s = Stage::Failed("unsupported OS/architecture for prebuilt binaries".into());
-                on_stage(s.clone());
-                return s;
-            };
-            let Some(asset) = pick_asset(&rel.assets, triple) else {
-                let s = Stage::Failed(format!("no release asset matched {triple}"));
-                on_stage(s.clone());
-                return s;
-            };
-            let Ok(tmp) = tempfile::tempdir() else {
-                let s = Stage::Failed("could not create temporary download directory".into());
-                on_stage(s.clone());
-                return s;
-            };
-            let archive = tmp.path().join(&asset.name);
-            on_stage(Stage::Downloading { version: rel.version.clone(), progress: 0.42 });
-            let dl = tokio::process::Command::new("curl")
-                .args(["-fsSL", "--max-time", "90", "-o"])
-                .arg(&archive)
-                .arg(&asset.url)
-                .output()
-                .await;
-            if !dl.is_ok_and(|o| o.status.success()) {
-                let s = Stage::Failed(format!("download failed for {}", asset.name));
-                on_stage(s.clone());
-                return s;
-            }
-            on_stage(Stage::Installing { detail: format!("unpacking {}", asset.name), progress: 0.74 });
-            let unpack = tokio::process::Command::new("tar")
-                .arg("-xf")
-                .arg(&archive)
-                .arg("-C")
-                .arg(tmp.path())
-                .output()
-                .await;
-            if !unpack.is_ok_and(|o| o.status.success()) {
-                let s = Stage::Failed(format!("failed to extract {}", asset.name));
-                on_stage(s.clone());
-                return s;
-            }
-            let Some(new_bin) = find_extracted_bin(tmp.path()) else {
-                let s = Stage::Failed("kiln binary missing from release archive".into());
-                on_stage(s.clone());
-                return s;
-            };
-            on_stage(Stage::Installing { detail: format!("installing v{}", rel.version), progress: 0.90 });
-            let parent = exe.parent().unwrap_or_else(|| Path::new("/tmp"));
-            let staged = parent.join(format!(".kiln-update-{}", std::process::id()));
-            if let Err(e) = std::fs::copy(&new_bin, &staged) {
-                let _ = std::fs::remove_file(&staged);
-                let s = Stage::Failed(format!("cannot stage binary in {}: {e}", parent.display()));
-                on_stage(s.clone());
-                return s;
-            }
-            let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
-            if let Err(e) = std::fs::rename(&staged, &exe) {
-                let _ = std::fs::remove_file(&staged);
-                let s = Stage::Failed(format!("cannot replace {}: {e}", exe.display()));
-                on_stage(s.clone());
-                return s;
-            }
-            let s = Stage::Done { version: rel.version, already_latest: false };
-            on_stage(s.clone());
-            s
-        }
+        InstallKind::Standalone { exe } => match install_release(&rel, &exe, &on_stage).await {
+            Ok(()) => end(done),
+            Err(e) => end(Stage::Failed(e)),
+        },
     }
 }
 
@@ -488,12 +479,11 @@ pub async fn cli(args: &[String]) -> anyhow::Result<()> {
     let check_only = args.iter().any(|a| a == "--check");
     let demo = args.iter().any(|a| a == "--demo");
     if check_only {
-        match fetch_latest_release().await? {
-            Some(r) if is_newer(&r.version, CURRENT_VERSION) => {
-                println!("kiln update available: v{CURRENT_VERSION} -> v{}\n{}", r.version, r.url);
-            }
-            Some(r) => println!("kiln v{CURRENT_VERSION} is up to date (latest release: {})", r.tag),
-            None => println!("kiln v{CURRENT_VERSION} (no GitHub releases published yet)"),
+        let r = fetch_latest_release().await?;
+        if is_newer(&r.version, CURRENT_VERSION) {
+            println!("kiln update available: v{CURRENT_VERSION} -> v{}\n{}", r.version, r.url);
+        } else {
+            println!("kiln v{CURRENT_VERSION} is up to date (latest release: {})", r.tag);
         }
         return Ok(());
     }
@@ -615,20 +605,49 @@ mod tests {
     }
 
     #[test]
-    fn homebrew_success_requires_the_linked_binary_version() {
-        let link = Path::new("/opt/homebrew/bin/kiln");
-        assert!(matches!(
-            brew_installed_stage(Some("0.1.2"), "0.1.3", HOMEBREW_TAP, link),
-            Stage::Failed(msg) if msg.contains("v0.1.2") && msg.contains("v0.1.3")
-        ));
-        assert_eq!(
-            brew_installed_stage(Some("v0.1.3"), "0.1.3", HOMEBREW_TAP, link),
-            Stage::Done { version: "0.1.3".into(), already_latest: false }
-        );
-        assert!(matches!(
-            brew_installed_stage(None, "0.1.3", HOMEBREW_TAP, link),
-            Stage::Failed(msg) if msg.contains("/opt/homebrew/bin/kiln")
-        ));
+    fn a_release_is_known_from_its_tag_alone() {
+        let r = release_from_tag("v0.1.11").unwrap();
+        assert_eq!((r.version.as_str(), pick_asset(&r.assets, "x86_64-apple-darwin").unwrap().url.as_str()), ("0.1.11", "https://github.com/ratnam1510/kiln/releases/download/v0.1.11/kiln-x86_64-apple-darwin.tar.xz"));
+        assert!(release_from_tag("latest").is_none());
+        if let Some(t) = target_triple() {
+            assert!(pick_asset(&r.assets, t).is_some(), "{t} has a file");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_is_not_remembered() {
+        let d = tempfile::tempdir().unwrap();
+        save_cached(d.path(), 1000, &None);
+        assert!(load_cached(d.path(), 1001).is_none(), "an older kiln wrote that it knew nothing");
+        save_cached(d.path(), 1000, &release_from_tag("v9.9.9"));
+        assert!(load_cached(d.path(), 1001).is_some());
+        assert!(load_cached(d.path(), 1001 + CACHE_TTL_SECS).is_none());
+    }
+
+    #[tokio::test]
+    async fn brew_is_judged_by_the_kiln_it_leaves() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("kiln");
+        let says = |v: &str| { std::fs::write(&bin, format!("#!/bin/sh\necho kiln {v}\n")).unwrap(); std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap(); };
+        says("0.1.2");
+        assert!(brew_landed(&bin, "0.1.3").await.unwrap_err().contains("0.1.2"));
+        says("0.1.3");
+        assert!(brew_landed(&bin, "0.1.3").await.is_ok());
+        assert!(brew_landed(&d.path().join("gone"), "0.1.3").await.is_err());
+        // A swap leaves one whole file and nothing beside it.
+        let new = d.path().join("new");
+        std::fs::write(&new, b"new").unwrap();
+        replace_exe(&new, &bin).unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn the_reason_is_picked_out_of_the_noise() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |e: &str| std::process::Output { status: std::process::ExitStatus::from_raw(256), stdout: b"==> Fetching\n".to_vec(), stderr: e.as_bytes().to_vec() };
+        assert_eq!(gist(&out("Warning: x\nError: kiln is pinned\nPlease do not file issues")), "kiln is pinned");
+        assert_eq!(gist(&out("")), "==> Fetching");
     }
 
     #[test]

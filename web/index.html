@@ -48,6 +48,9 @@
   <symbol id="shield" viewBox="0 0 24 24"><path d="M12 3.500l7 2.600v5.400c0 4.400-3 7.400-7 9-4-1.600-7-4.600-7-9V6.100z"/></symbol>
   <symbol id="bolt" viewBox="0 0 24 24"><path d="M13 3.500L6 13.500h5.500L10.500 20.500 18 10.500h-5.500z"/></symbol>
   <symbol id="panel" viewBox="0 0 24 24"><rect x="3.500" y="4.500" width="17" height="15" rx="3"/><path d="M14.500 4.500v15"/></symbol>
+  <symbol id="columns" viewBox="0 0 24 24"><rect x="3.500" y="4.500" width="17" height="15" rx="3"/><path d="M12 4.500v15"/></symbol>
+  <symbol id="grow" viewBox="0 0 24 24"><path d="M14 4.500h5.500V10M10 19.500H4.500V14M19 5l-6 6M5 19l6-6"/></symbol>
+  <symbol id="aside-chat" viewBox="0 0 24 24"><path d="M6 4v7a4 4 0 004 4h9M15.500 11.500L19 15l-3.500 3.500"/></symbol>
 </svg>
 
 <main id="pair" aria-labelledby="pair-h" hidden>
@@ -70,11 +73,12 @@
 
   <main id="middle">
     <section class="view" id="room" aria-label="Trace">
-      <header id="top"><div class="line"><h1 tabindex="-1" id="room-h"></h1><button class="round" id="more" popovertarget="menu" aria-label="Run options"><svg class="i"><use href="#dots"/></svg></button><button class="round" id="todiff" aria-label="Show proof and changes"><svg class="i"><use href="#panel"/></svg></button></div>
+      <header id="top"><a id="from" title="Back to the run it came from" hidden><svg class="i"><use href="#branch"/></svg><span></span></a><div class="line"><h1 tabindex="-1" id="room-h"></h1><button class="round" id="aside" title="Open a side chat" aria-label="Open a side chat" hidden><svg class="i"><use href="#aside-chat"/></svg></button><button class="round" id="more" popovertarget="menu" aria-label="Run options"><svg class="i"><use href="#dots"/></svg></button><button class="round" id="todiff" aria-label="Show proof and changes" title="Proof and changes"><svg class="i"><use href="#panel"/></svg></button><button class="round" id="alone" title="Open on its own" aria-label="Open on its own"><svg class="i"><use href="#grow"/></svg></button><button class="round" id="leave" title="Close" aria-label="Close this pane"><svg class="i"><use href="#x"/></svg></button></div>
         <div id="facts" class="num"></div>
         <div id="shape" hidden><span id="tip" aria-hidden="true"></span><canvas class="tr" id="big" data-fit role="img" aria-label="What this run did"></canvas><i id="round" title="The same check keeps failing" hidden></i><i id="nowline" hidden></i><div id="axis" class="num"><span id="began"></span><span class="key" title="Wider took longer. Taller changed more."><span class="k-more"><s class="k-you"></s>you</span><s class="k-look"></s>looked<s class="k-edit"></s>edited<s class="k-bad"></s>failed<s class="k-ok"></s>passed<span id="k-ask" hidden><s class="k-ask"></s>waits for you</span></span></div></div>
+        <div id="lanes" class="lanes" aria-label="Side chats and subagents" hidden></div>
       </header>
-      <div id="scroll"><div class="talk"><button id="older" class="btn quiet" hidden>Show earlier steps</button><div id="talk"></div><div id="ask"></div><div id="cards"></div><div id="claim"></div><div id="plan"></div><div id="away"></div></div></div>
+      <div id="scroll"><div class="talk"><button id="older" class="btn quiet" hidden>Show earlier steps</button><div id="talk"></div><div id="mind" hidden></div><div id="ask"></div><div id="cards"></div><div id="claim"></div><div id="plan"></div><div id="away"></div></div></div>
       <button id="latest" class="btn" hidden><svg class="i"><use href="#down"/></svg><span>Latest</span></button>
       <div class="composer"><div id="drive"></div><div id="queue"></div>
         <form id="say"><div id="slash" role="listbox" aria-label="Commands" hidden></div><div id="pics"></div>

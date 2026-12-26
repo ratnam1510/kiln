@@ -62,6 +62,7 @@ impl App {
     pub fn stop_remote(&mut self) {
         self.awake = None;
         self.remote = None;
+        self.copy_when_up = false;
         self.remote_popup = false;
         self.dirty = true;
     }
@@ -115,10 +116,23 @@ impl App {
     }
 
     pub(super) fn remote_copy(&mut self) {
-        if let Some((url, _)) = self.remote.as_ref().and_then(|r| r.link()) {
-            osc52(&url);
-            self.say("copied; the link signs in one browser, once");
+        let Some(r) = &self.remote else { return };
+        // Until the line is up there is only an address for this very computer, which is no use on another.
+        if r.reach().0.is_none() {
+            self.copy_when_up = true;
+            return self.say("still connecting to kiln.jpdz.app; the link is copied as soon as it is ready");
         }
+        if r.link().is_none() {
+            self.remote_new_link();
+        }
+        let Some(((url, _), reach)) = self.remote.as_ref().and_then(|r| Some((r.link()?, r.reach()))) else { return };
+        let sure = copy_text(&url);
+        let only_here = reach.0 != Some(true) && url.contains("//127.0.0.1");
+        self.say(match (sure, only_here) {
+            (_, true) => "copied, but kiln.jpdz.app can't be reached, so this link only works on this computer".to_string(),
+            (true, _) => "copied; the link signs in one browser, once".to_string(),
+            (false, _) => format!("{}. The link is written out above", crate::clip::told(false, "it")),
+        });
     }
 
     pub(super) fn remote_key(&mut self, k: KeyEvent) {
@@ -142,6 +156,9 @@ impl App {
             Event::Line(up, why) => {
                 if let Some(r) = &self.remote {
                     r.set_line(up, why);
+                }
+                if std::mem::take(&mut self.copy_when_up) {
+                    self.remote_copy();
                 }
             }
             Event::Note(n) => {
@@ -322,8 +339,9 @@ impl App {
             })
         }).collect();
         let agents: Vec<Value> = self.ready_agents().iter().map(|a| {
-            let models: Vec<Value> = self.catalog.get(a).into_iter().flatten().map(|m| json!({ "id": m.id, "label": m.label, "efforts": m.efforts, "effort": m.default_effort })).collect();
-            json!({ "id": a, "models": models, "efforts": self.picker_efforts(a, "") })
+            let models: Vec<Value> = self.catalog.get(a).into_iter().flatten().map(|m| json!({ "id": m.id, "label": if m.label.is_empty() { &m.id } else { &m.label }, "efforts": m.efforts, "effort": m.default_effort })).collect();
+            json!({ "id": a, "models": models, "efforts": self.picker_efforts(a, ""), "loading": self.discovering.contains(a),
+                "signed_out": self.connection_status(a) == crate::connect::Status::SignedOut })
         }).collect();
         json!({
             "computer": self.device_store.local.name,
@@ -335,6 +353,8 @@ impl App {
             "git": crate::git::root(&self.cwd).is_some(),
             // The page is newer or older than kiln at times: this says which panels kiln can fill.
             "pages": 2,
+            // A room can be moved to another agent's model. An older kiln would give the name to the agent it has.
+            "switch": true,
             "todos": self.todos.iter().filter(|t| !t.done).count(),
             "cards": self.cards_json(),
             "note": self.web_note.as_ref().map(|(n, s)| json!({ "n": n, "text": s })),
@@ -373,6 +393,10 @@ impl App {
         let op = a["op"].as_str().unwrap_or("");
         if op == "new" {
             return self.remote_new(a, text);
+        }
+        if op == "models" {
+            self.discover_models();
+            return json!({ "ok": true });
         }
         let Some(i) = a["room"].as_u64().and_then(|id| self.idx(id)) else {
             return json!({ "error": "That room is no longer open in kiln." });
@@ -435,8 +459,25 @@ impl App {
                 }
             }
             "model" => {
-                let agent = self.threads[i].meta.kind.name().to_string();
-                self.aside(Some(i), |app| app.use_model(&agent, a["model"].as_str().unwrap_or(""), a["effort"].as_str().map(str::to_string)));
+                let own = self.threads[i].meta.kind.name().to_string();
+                let agent = a["agent"].as_str().unwrap_or(&own).to_string();
+                if agent != own && !self.ready_agents().contains(&agent) {
+                    return fail("That agent is not installed on this computer.");
+                }
+                let model = a["model"].as_str().unwrap_or("");
+                let mut effort = a["effort"].as_str().map(str::to_string);
+                // The level the room has may be one the new model does not know.
+                if let Some(now) = self.threads[i].meta.effort.as_ref().filter(|_| effort.is_none() && agent == own) {
+                    let levels = self.picker_efforts(&agent, model);
+                    if !levels.contains(now) {
+                        let usual = self.catalog.get(&agent).and_then(|l| l.iter().find(|m| m.id == model)).and_then(|m| m.default_effort.clone());
+                        effort = usual.filter(|e| levels.contains(e)).or_else(|| levels.iter().find(|e| *e == "medium").or(levels.first()).cloned());
+                    }
+                }
+                // It only speaks up when it could not switch.
+                if let (_, _, Some(why)) = self.aside(Some(i), |app| app.use_model(&agent, model, effort)) {
+                    return fail(&why);
+                }
             }
             "rename" if !text.is_empty() => {
                 self.threads[i].meta.title = clip_text(&text, 120);
@@ -699,6 +740,36 @@ mod tests {
         assert_eq!(send(&mut app, "first", "rm x")["ok"], true);
         assert!(send(&mut app, "first", "rm x")["error"].is_string(), "a double tap must not answer the next one");
         assert_eq!(app.threads[0].approvals.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_room_can_take_any_installed_agents_model() {
+        let mut app = room(vec![Block::User("hi".into())]);
+        let id = app.threads[0].meta.id;
+        let own = app.threads[0].meta.kind.name().to_string();
+        let other = if own == "codex" { "claude" } else { "codex" };
+        app.installed = vec![(own.clone(), true), (other.into(), true), ("grok".into(), false)];
+        let model = |id: &str, efforts: &[&str]| crate::event::ModelInfo { efforts: efforts.iter().map(|e| e.to_string()).collect(), ..crate::event::ModelInfo::bare(id) };
+        app.catalog.insert(own.clone(), vec![model("big", &["low", "max"]), model("small", &["low", "medium"])]);
+        app.catalog.insert(other.into(), vec![model("far", &["high"])]);
+        let state = app.remote_state();
+        let ids: Vec<&str> = state["agents"].as_array().unwrap().iter().flat_map(|a| a["models"].as_array().unwrap()).filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["big", "small", "far"]);
+
+        let send = |app: &mut App, v: Value| { let mut v = v; v["op"] = json!("model"); v["room"] = json!(id); app.remote_req(Req::Action(v)) };
+        assert_eq!(send(&mut app, json!({ "model": "big", "effort": "max" }))["ok"], true);
+        assert_eq!(send(&mut app, json!({ "model": "small", "effort": null }))["ok"], true);
+        assert_eq!(app.threads[0].meta.effort.as_deref(), Some("medium"), "max is not one of its levels");
+
+        assert!(send(&mut app, json!({ "agent": "grok", "model": "x" }))["error"].is_string(), "not installed");
+        app.threads[0].busy = true;
+        assert!(send(&mut app, json!({ "agent": other, "model": "far" }))["error"].is_string(), "a refusal reaches the page");
+        assert_eq!(app.threads[0].meta.kind.name(), own);
+        app.threads[0].busy = false;
+        assert_eq!(send(&mut app, json!({ "agent": other, "model": "far", "effort": null }))["ok"], true);
+        let m = &app.threads[0].meta;
+        assert_eq!((m.kind.name(), m.model.as_deref(), m.effort.as_deref()), (other, Some("far"), None));
+        assert!(app.threads[0].handoff.as_ref().is_some_and(|h| h.contains("hi")), "the conversation comes along");
     }
 
     #[tokio::test]

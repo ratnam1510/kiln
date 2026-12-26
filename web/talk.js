@@ -1,6 +1,6 @@
 // The conversation: Markdown, replies that arrive a few words at a time, and between them what the
 // agent did, one line for each step with the fact that came of it.
-import { field, grow, lamp, share, still, strip, wake } from "./dots.js";
+import { field, grow, lamp, light, mood, settle, share, still, stir, strip, swap, wake } from "./dots.js";
 import { picture } from "./net.js";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -178,11 +178,21 @@ export function guess(b) {
 /** The terminal signs off with a flourish ("Brewed for 9s"). Here it is just how long it took. */
 const plain = (s) => s.replace(/^[A-Z]?[a-z]+(?:-[a-z]+)? for ([\d.hms ]+?)(?: \u00b7 ~?([\d.,]+k?) tok(?:ens)?)?$/, (_, t, n) => `Took ${t}${n ? `, about ${n} tokens` : ""}`);
 
+/** A side chat's first message carries, for the agent, what its run was about. You only wrote the rest. */
+const own = (s) => (/^This side chat hangs off the room "/.test(s) && s.includes("\n\n") ? s.slice(s.indexOf("\n\n") + 2) : s);
+
 export class Talk {
   /** `moved`: the page grew. `chosen(n, on)`: a step was opened or closed. */
-  constructor(el, moved, chosen) { this.el = el; this.moved = moved; this.chosen = chosen; this.items = new Map(); this.hand = new Map(); this.timer = setInterval(() => this.time(), 500); }
+  constructor(el, mind, moved, chosen) {
+    this.el = el; this.mind = mind; this.moved = moved; this.chosen = chosen; this.items = new Map(); this.hand = new Map(); this.timer = setInterval(() => this.time(), 500);
+    mind.innerHTML = `<div class="mind"><span class="ic">${lamp("think")}</span><div><p><span class="now"></span><i class="num"></i></p><canvas class="mf" aria-hidden="true"></canvas><small></small></div></div>`;
+    this.watched = new Set();
+    [this.word, this.tock, this.field, this.line] = [mind.querySelector(".now"), mind.querySelector("i.num"), mind.querySelector("canvas.mf"), mind.querySelector("small")];
+    this.field.addEventListener("gone", () => { if (!this.live && !this.leaving) this.rest(); });
+  }
 
-  clear() { this.items.clear(); this.el.replaceChildren(); this.live = null; }
+  clear() { this.items.clear(); this.el.replaceChildren(); this.live = null; this.rest(); }
+  rest() { this.mind.hidden = true; this.field._m = null; this.heard = null; this.line.textContent = ""; this.line._to = ""; }
   info(n) { return this.room.at?.get(n); }
 
   /** Bring the page in line with the room. Only what changed is touched, so nothing you opened closes and nothing jumps. */
@@ -202,13 +212,11 @@ export class Talk {
     // While words are arriving they are the sign of life. If they pause, say what is going on.
     if (end?.kind === "says" && end.blocks[0].text.length !== room.grewTo) { room.grewTo = end.blocks[0].text.length; room.grew = performance.now(); }
     this.pausing = busy && end?.kind === "says" && performance.now() - room.grew < 1600;
-    const resting = end?.kind === "trace" && end.blocks.at(-1).kind === "tool" && end.blocks.at(-1).state !== "running";
-    if (busy && (end?.kind !== "trace" || resting) && !this.pausing) groups.push({ kind: "wait", key: "wait", blocks: [] });
     const turn = groups.findLastIndex((g) => g.kind === "user"), keep = new Set(groups.map((g) => g.key));
     for (const [k, it] of this.items) if (!keep.has(k)) { it.stream && (it.stream.over = true); it.el.remove(); this.items.delete(k); }
     let prev = null;
     groups.forEach((g, i) => {
-      const live = busy && i >= groups.length - (resting ? 2 : 1) && g.kind !== "wait", writing = busy && g.kind === "says" && i >= groups.length - 2, old = i < turn;
+      const live = busy && i === groups.length - 1, writing = busy && g.kind === "says" && i >= groups.length - 2, old = i < turn;
       const sig = g.blocks.map((b) => { const s = this.info(b.n); return `${b.sig}${s ? `.${s.ms}.${s.l}.${s.end}` : ""}`; }).join() + live + writing + old;
       let it = this.items.get(g.key);
       if (!it) {
@@ -219,20 +227,65 @@ export class Talk {
       const at = prev ? prev.nextSibling : this.el.firstChild;
       if (at !== it.el) this.el.insertBefore(it.el, at);
       prev = it.el;
-      if (it.sig !== sig) { it.sig = sig; this[g.kind](it, g, { live, writing, fresh, old }); }
+      const born = !it.sig; if (it.sig !== sig) { it.sig = sig; this[g.kind](it, g, { live, writing, fresh, old }); }
+      if (born && !fresh && (g.kind === "note" || g.kind === "error" || g.kind === "image" || g.kind === "says")) grow(it.el, g.kind === "says" ? 180 : 300);
     });
     this.live = busy;
+    this.muse(room, end, busy);
     this.time(); wake();
+  }
+
+  /** What it is doing right now, at the end of the trace: one field that stays put and changes its mood. */
+  muse(room, end, busy) {
+    if (!busy) {
+      if (this.mind.hidden || this.leaving) return;
+      const h = this.mind.offsetHeight; this.line.textContent = "";
+      if (!settle(this.field) || !h) return this.rest();
+      this.leaving = this.mind.animate([{ height: `${h}px`, opacity: 1 }, { height: `${h}px`, opacity: 1, offset: .55 }, { height: "0px", opacity: 0 }], { duration: 620, easing: "cubic-bezier(.22,1,.36,1)" }); this.leaving.onfinish = this.leaving.oncancel = () => { this.leaving = null; if (!this.live) this.rest(); };
+      return;
+    }
+    this.leaving?.cancel(); this.leaving = null;
+    const b = end?.blocks.at(-1), tool = b?.kind === "tool" && b.state === "running", d = tool && doing(b), how = room.meta.starting ? "wake" : tool ? { think: "think", read: "read", edit: "edit" }[d.lamp] || "run" : b?.kind === "says" && this.pausing ? "write" : "think";
+    const s = tool && this.info(b.n), usual = tool && how === "run" ? this.usual(room, b) : 0, fresh = this.mind.hidden;
+    if (fresh) { this.mind.hidden = false; grow(this.mind, 360); }
+    mood(this.field, how, usual, s?.at || 0); light(this.mind.querySelector("canvas[data-g]"), { wake: "idle", write: "edit" }[how] || how);
+    const word = `<b>${{ wake: "Waking up", think: "Thinking", write: "Writing" }[how] || d.now}</b>${tool && d.what ? ` <code>${path(d.what)}</code>` : ""}`; if (this.word._to !== word) fresh ? (this.word._to = this.word.innerHTML = word) : swap(this.word, word);
+    // The last whole thought, one at a time.
+    let line = "";
+    if (b?.kind === "thinks") {
+      const had = this.heard?.n === b.n ? this.heard.len : 0, all = b.text.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim(), whole = all.match(/[^.!?]+[.!?]+(?=\s|$)/g);
+      line = (whole?.at(-1) || "").trim(); if (line.length > 190) line = `${line.slice(0, 188)}\u2026`;
+      if (b.text.length > had) stir(this.field, Math.min(.5, (b.text.length - had) / 160), (whole?.length || 0) > (this.heard?.n === b.n ? this.heard.whole : 0));
+      this.heard = { n: b.n, len: b.text.length, whole: whole?.length || 0 };
+    } else if (usual) line = `Took ${clock(usual / 1000)} last time`;
+    else if (how === "write") stir(this.field, .2);
+    this.began = how === "wake" ? 0 : this.info(b?.n)?.at || 0;
+    if (tool && how === "run" && !line) line = (b.output || "").trimEnd().split("\n").at(-1).slice(0, 160);
+    this.say(line);
+  }
+  /** How long this very command took when it last ran, if that is long enough to matter. */
+  usual(room, b) {
+    for (let i = room.blocks.length - 1; i >= 0; i--) { const x = room.blocks[i]; if (x && x !== b && x.n < b.n && x.kind === "tool" && x.verb === b.verb && x.detail === b.detail && x.state !== "running") { const ms = this.info(x.n)?.ms || 0; return ms >= 2500 ? ms : 0; } }
+    return 0;
+  }
+  /** Lines change no faster than they can be read. */
+  say(line) {
+    this.next = line; if (this.saying) return;
+    const put = () => { const now = this.next; if (now !== (this.line._to || "")) { swap(this.line, esc(now)); this.saying = setTimeout(() => { this.saying = 0; if (this.live && this.next !== this.line._to) put(); }, 1500); } };
+    put();
   }
 
   /** The place of one block, opened if it was folded away. */
   find(n) {
+    if (this.live && !this.mind.hidden && this.room.blocks.at(-1)?.n === n && this.watched.has(n)) return this.mind;
     for (const [k, it] of this.items) {
       const e = it.rows && [...it.rows.values()].find((e) => e.of.some((b) => b.n === n));
       if (e) { this.fold(it, k, true, true); if (e.subs) { this.open(e, true); return e.subs.get(n)?.el || e.el; } return e.el; }
       if (!it.rows && (+k.slice(1) === n || it.pics?.includes(n))) return it.el;
     }
   }
+  /** The blocks behind something on the page: `null` when it is only the space between. */
+  under(t) { const el = t.closest?.(".step"); if (!el) return t.closest?.(".item") ? [] : null; for (const it of this.items.values()) for (const e of it.rows?.values() || []) { if (e.el === el) return e.of.map((b) => b.n); for (const [n, x] of e.subs || []) if (x.el === el) return [n]; } return []; }
   /** Open the details of a step, as if it had been pressed. */
   reveal(n) {
     const el = this.find(n); if (!el) return null;
@@ -243,7 +296,7 @@ export class Talk {
   user(it, g) {
     const [b, ...pics] = g.blocks;
     it.pics = pics.map((p) => p.n);
-    it.el.innerHTML = `<span class="ic">${icon("you")}</span><div class="body">${pics.map((p) => (p.picture ? `<img class="pic" alt="${esc(p.name)}" data-n="${p.n}">` : `<span class="chip">${icon("clip")}${esc(p.name)}</span>`)).join("")}<div class="me">${esc(b.text)}</div></div>`;
+    it.el.innerHTML = `<span class="ic">${icon("you")}</span><div class="body">${pics.map((p) => (p.picture ? `<img class="pic" alt="${esc(p.name)}" data-n="${p.n}">` : `<span class="chip">${icon("clip")}${esc(p.name)}</span>`)).join("")}<div class="me">${esc(own(b.text))}</div></div>`;
     this.pictures(it);
     const me = it.el.querySelector(".me");
     if (b.text.length > 900 || b.text.split("\n").length > 14) { me.classList.add("long"); me.insertAdjacentHTML("afterend", `<button class="more" type="button">Show all</button>`); }
@@ -270,12 +323,12 @@ export class Talk {
   }
   note(it, g) { it.el.innerHTML = `<span class="ic">${/^merged /.test(g.blocks[0].text) ? icon("branch") : `<i class="pip faint"></i>`}</span><p class="body">${esc(plain(g.blocks[0].text))}</p>`; it.el.classList.toggle("done", /^merged /.test(g.blocks[0].text)); }
   error(it, g) { it.el.innerHTML = `<span class="ic">${icon("alert")}</span><p class="body">${esc(g.blocks[0].text)}</p>`; it.el.setAttribute("role", "alert"); }
-  wait(it) { it.el.innerHTML = `<div class="ev live"><span class="ic">${lamp("think")}</span><span><em>${this.room.meta.starting ? "Waking up" : "Thinking"}</em></span><i data-since></i></div>`; }
 
   /* A stretch of work. Looking and thinking in a row are one line; every edit and command has its own. */
   trace(it, g, { live, fresh, old }) {
     const key = g.key, runs = [];
     for (const b of g.blocks) {
+      if (live && b === g.blocks.at(-1) && (b.kind === "thinks" || b.state === "running")) { this.watched.add(b.n); continue; } // the field below is this step, until it is finished
       const last = runs.at(-1), k = this.info(b.n)?.k, quiet = b.kind === "thinks" || (b.kind === "tool" && (k ? k === "r" : ["file", "lens", "globe"].includes(doing(b).icon)));
       if (quiet && last?.quiet) last.of.push(b); else runs.push({ quiet, of: [b] });
     }
@@ -287,7 +340,7 @@ export class Talk {
     const keep = new Set(runs.map((r) => r.of[0].n));
     for (const [n, e] of it.rows) if (!keep.has(n)) { e.el.remove(); it.rows.delete(n); }
     runs.forEach((r, i) => {
-      const n = r.of[0].n, now = live && i === runs.length - 1; let e = it.rows.get(n);
+      const n = r.of[0].n, now = live && i === runs.length - 1 && r.of.includes(g.blocks.at(-1)); let e = it.rows.get(n);
       const mark = r.of.map((b) => { const s = this.info(b.n); return `${b.sig}${s ? `.${s.ms}.${s.l}.${s.end}` : ""}`; }).join() + now;
       if (!e) { e = this.row(); it.rows.set(n, e); it.box.append(e.el); if (!fresh) { e.of = r.of; this.draw(e, r.of, now); e.mark = mark; grow(e.el, 300); return; } }
       if (e.mark === mark) return;
@@ -338,7 +391,6 @@ export class Talk {
       if (now && (cur.kind === "thinks" || cur.state === "running")) {
         const d = cur.kind === "thinks" ? { now: "Thinking", lamp: "think", what: "" } : doing(cur);
         line(lamp(d.lamp), d.now, d.what ? path(d.what) : "", tools.length > 1 ? `${tools.length} so far` : "", "live");
-        if (cur.kind === "thinks") this.thought(e, cur);
       } else {
         const kinds = {}; for (const b of tools) { let d = doing(b); if (d.icon === "spark") d = { was: "Read", many: "files", icon: "file" }; (kinds[d.was] ||= [0, d.many, d.icon])[0]++; }
         const names = Object.entries(kinds), only = tools.length === 1 && doing(tools[0]);
@@ -354,7 +406,7 @@ export class Talk {
     if (b.kind === "note") { line(`<i class="pip faint"></i>`, esc(plain(b.text)), "", "", "plain aside"); return; }
     if (b.kind === "thinks") {
       line(now ? lamp("think") : icon("spark"), now ? "Thinking" : "Thought", "", took, now ? "live" : "dim");
-      if (now) this.thought(e, b); else if (e.shown) this.fill(e);
+      if (e.shown) this.fill(e);
       return;
     }
     const d = doing(b), run = b.state === "running", out = (b.output || "").replace(/\s+$/, ""), t = s?.tests, end = s ? s.end : { running: 0, ok: 1, failed: 2 }[b.state], p = patched(b);
@@ -370,8 +422,8 @@ export class Talk {
     // A check is worth watching: each test is a dot. Without counts, its last lines say how it goes.
     if (run && s?.check && t) this.tests(e, t, true);
     else if (run && out) e.live.innerHTML = `<pre class="out">${esc(out.split("\n").slice(-4).join("\n"))}</pre>`;
-    else if (!run && e.watched && t) this.tests(e, t);
-    if (run) e.watched = true;
+    else if (!run && this.watched.has(b.n) && t) this.tests(e, t);
+    if (run) this.watched.add(b.n); else if (this.watched.has(b.n) && !e.landed) { e.landed = true; e.line.classList.add("landed"); }
     if (e.shown) this.fill(e);
   }
   tests(e, [done, total, failed], now) {
@@ -382,7 +434,6 @@ export class Talk {
     e.dots.lastChild.textContent = `${now ? `${count(done)} of ${count(total)}` : failed ? `${count(failed)} of ${count(total)} failed` : `All ${count(total)} passed`}${k > 1 ? `, each dot is ${k} tests` : ""}`;
     field(c, { done, total, failed, over: !now });
   }
-  thought(e, b) { e.live.innerHTML = `<div class="musing"><div class="prose">${markdown(b.text.trim())}</div></div>`; const m = e.live.firstChild; m.scrollTop = m.scrollHeight; }
 
   /** What opens under a line. */
   fill(e) {
@@ -400,7 +451,7 @@ export class Talk {
     if (this.pausing && performance.now() - this.room.grew > 1600) return this.show(this.room, false);
     if (!this.live) return;
     const s = this.room.started == null ? 0 : (performance.now() - this.room.started) / 1000;
-    for (const t of this.el.querySelectorAll("[data-since]")) t.textContent = s >= 1 ? clock(s) : "";
+    const on = this.began ? (Date.now() + this.room.skew - this.began) / 1000 : s; this.tock.textContent = on >= 1 ? clock(on) : "";
     for (const t of this.el.querySelectorAll("[data-at]")) { const s = (Date.now() + this.room.skew - t.dataset.at) / 1000; t.textContent = s >= 1 ? clock(s) : ""; }
   }
 }

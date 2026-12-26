@@ -1678,6 +1678,8 @@ pub struct App {
     pub update_at: Option<Instant>,
     pub update_preview: bool,
     pub update_dismissed: bool,
+    /// An update is under way, whether or not its picture is up.
+    updating: bool,
     pub update_restart: bool,
     /// Active `/swarm` batches waiting for every worker to finish before synthesis.
     swarms: Vec<Swarm>,
@@ -1689,6 +1691,8 @@ pub struct App {
     /// The website, while it is on.
     pub remote: Option<crate::remote::Handle>,
     pub remote_popup: bool,
+    /// Asked to copy the link before there was one worth copying.
+    copy_when_up: bool,
     /// Keeps a laptop working with its lid closed while the website is on.
     pub awake: Option<crate::awake::Awake>,
     /// This laptop has not been asked yet whether to keep working with its lid closed.
@@ -1911,6 +1915,7 @@ impl App {
             update_at: None,
             update_preview: false,
             update_dismissed: false,
+            updating: false,
             update_restart: false,
             swarms: Vec::new(),
             macvm: crate::macvm::MacVm::new(),
@@ -1918,6 +1923,7 @@ impl App {
             device_host: None,
             remote: None,
             remote_popup: false,
+            copy_when_up: false,
             awake: None,
             lid_ask: false,
             remote_popup_area: None,
@@ -2310,6 +2316,13 @@ impl App {
     }
 
     pub fn start_update(&mut self, preview: bool) {
+        // One at a time: asking again only brings the one under way back into view.
+        if self.updating && !preview {
+            self.update_at.get_or_insert_with(Instant::now);
+            self.update_stage.get_or_insert(crate::update::Stage::Checking);
+            self.dirty = true;
+            return;
+        }
         self.update_preview = preview;
         self.update_at = Some(Instant::now());
         self.update_stage = Some(crate::update::Stage::Checking);
@@ -2319,6 +2332,7 @@ impl App {
         }
         let out = self.out.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.updating = true;
             handle.spawn(async move {
                 crate::update::perform_upgrade(|s| {
                     let _ = out.send(Msg::UpdateStage(s));
@@ -7397,7 +7411,21 @@ impl App {
                 if let crate::update::Stage::Done { already_latest: false, .. } = &st {
                     self.update_available = None;
                 }
-                self.update_stage = Some(st);
+                let closed = self.updating && self.update_stage.is_none();
+                if st.is_finished() {
+                    self.updating = false;
+                    // Whoever asked from a browser, or closed this and went on working, hears how it ended.
+                    let (title, detail) = st.copy();
+                    let done = matches!(st, crate::update::Stage::Done { already_latest: false, .. });
+                    let line = format!("{title}: {detail}{}", if done { ". Restart kiln to use it" } else { "" });
+                    self.web_say(&line);
+                    if closed {
+                        self.say(line);
+                    }
+                }
+                if !closed {
+                    self.update_stage = Some(st);
+                }
                 self.dirty = true;
             }
             Msg::Weather { query, result } => {
@@ -7434,8 +7462,8 @@ impl App {
                 }
             }
             Msg::FileContents(Ok(text)) => {
-                copy_text(&text);
-                self.say("copied file contents");
+                let sure = copy_text(&text);
+                self.say(crate::clip::told(sure, "file contents"));
             }
             Msg::FileContents(Err(e)) => self.say(format!("couldn't copy file contents: {e}")),
             Msg::SideFile(serial, result) => {
@@ -9306,9 +9334,9 @@ impl App {
             "full" => self.open_file_mode(m.path, m.line, true),
             "open" => self.open_external_path(&m.path),
             "copy" => {
-                copy_text(&m.path.display().to_string());
+                let sure = copy_text(&m.path.display().to_string());
                 let name = m.path.file_name().and_then(|n| n.to_str()).unwrap_or("path");
-                self.say(format!("copied path ({name})"));
+                self.say(crate::clip::told(sure, &format!("path ({name})")));
             }
             _ => {}
         }
@@ -12202,8 +12230,8 @@ impl App {
             BranchAction::CopyName => {
                 let name = m.target.name.clone();
                 self.branch_menu = None;
-                copy_text(&name);
-                self.say(format!("copied {name}"));
+                let sure = copy_text(&name);
+                self.say(crate::clip::told(sure, &name));
             }
         }
     }
@@ -15802,9 +15830,9 @@ impl App {
                     _ => None,
                 });
                 if let Some(c) = code {
-                    copy_text(&c);
+                    let sure = copy_text(&c);
                     let n = c.lines().count();
-                    self.say(format!("copied code block ({n} line{})", if n == 1 { "" } else { "s" }));
+                    self.say(crate::clip::told(sure, &format!("code block ({n} line{})", if n == 1 { "" } else { "s" })));
                 }
             }
             Hit::TodoToggle(id) => self.toggle_todo(id),
@@ -16391,9 +16419,9 @@ impl App {
                     None
                 };
                 if let Some(hash) = copied {
-                    copy_text(&hash);
+                    let sure = copy_text(&hash);
                     let short: String = hash.chars().take(7).collect();
-                    self.say(format!("copied {short}"));
+                    self.say(crate::clip::told(sure, &short));
                 }
             }
             Hit::Update => self.start_update(false),
@@ -16476,8 +16504,8 @@ impl App {
             self.say("nothing to copy yet");
             return;
         };
-        copy_text(&text);
-        self.say(format!("copied reply ({} chars); shift-drag also selects text", text.chars().count()));
+        let sure = copy_text(&text);
+        self.say(format!("{}; shift-drag also selects text", crate::clip::told(sure, &format!("reply ({} chars)", text.chars().count()))));
     }
 
     fn clear_selection(&mut self) {
@@ -16511,11 +16539,11 @@ impl App {
             } else {
                 csv.sheet.rows.get(csv.sel_row).and_then(|r| r.get(csv.sel_col)).map_or("", String::as_str)
             };
-            copy_text(text);
+            let sure = copy_text(text);
             if text.is_empty() {
                 self.say("copied empty cell");
             } else {
-                self.say(format!("copied {} chars", text.chars().count()));
+                self.say(crate::clip::told(sure, &format!("{} chars", text.chars().count())));
             }
             return true;
         }
@@ -16528,8 +16556,8 @@ impl App {
         if text.is_empty() {
             return false;
         }
-        copy_text(&text);
-        self.say(format!("copied {} chars", text.chars().count()));
+        let sure = copy_text(&text);
+        self.say(crate::clip::told(sure, &format!("{} chars", text.chars().count())));
         true
     }
 
@@ -18371,6 +18399,7 @@ mod tests {
             update_at: None,
             update_preview: false,
             update_dismissed: false,
+            updating: false,
             update_restart: false,
             swarms: Vec::new(),
             macvm: crate::macvm::MacVm::new(),
@@ -18378,6 +18407,7 @@ mod tests {
             device_host: None,
             remote: None,
             remote_popup: false,
+            copy_when_up: false,
             awake: None,
             lid_ask: false,
             remote_popup_area: None,
@@ -22382,56 +22412,8 @@ fn copied_line(s: &str) -> String {
     s.trim_end().to_string()
 }
 
-fn copy_text(text: &str) {
-    osc52(text);
-    #[cfg(not(test))]
-    native_clipboard_copy(text);
-}
-
-#[cfg(not(test))]
-fn native_clipboard_copy(text: &str) {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    if std::env::var_os("SSH_CONNECTION").is_some() {
-        return;
-    }
-    let payload = text.to_string();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        let candidates: &[(&str, &[&str])] = &[("/usr/bin/pbcopy", &[])];
-        #[cfg(target_os = "linux")]
-        let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
-        } else {
-            &[("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let candidates: &[(&str, &[&str])] = &[];
-        for (cmd, args) in candidates {
-            if let Ok(mut child) = Command::new(cmd).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(payload.as_bytes());
-                }
-                let _ = child.wait();
-                break;
-            }
-        }
-    });
-}
-
-/// Put text on the system clipboard through the terminal (OSC 52).
-fn osc52(text: &str) {
-    use base64::Engine;
-    use std::io::Write;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    let seq = if std::env::var_os("TMUX").is_some() {
-        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
-    } else {
-        format!("\x1b]52;c;{b64}\x07")
-    };
-    let mut o = std::io::stdout();
-    let _ = o.write_all(seq.as_bytes());
-    let _ = o.flush();
+fn copy_text(text: &str) -> bool {
+    crate::clip::copy(text)
 }
 
 pub(crate) fn unix_ms() -> u64 {

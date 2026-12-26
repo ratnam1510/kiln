@@ -101,11 +101,11 @@ export class Kiln extends EventTarget {
   }
 
   async loop() {
-    this.fails = 0;
-    while (this.running) {
+    const mine = (this.turn = (this.turn || 0) + 1); this.fails = 0;
+    while (this.running && this.turn === mine) {
       const held = (this.held = new AbortController()), limit = setTimeout(() => held.abort(), 45000);
       const r = this.room(), last = r?.blocks.at(-1);
-      const have = { seq: this.seq, state: this.hash, room: this.id, meta: r?.metaHash || 0, from: r?.from || 0, sigs: r?.blocks.map((b) => b.sig) || [], tail: last?.kind === "says" || last?.kind === "thinks" ? last.text.length : 0, briefs: Object.fromEntries([...this.briefs].map(([k, b]) => [k, b.sig])), trace: r?.trace ? [r.trace.first, r.trace.pieces.map((p) => p.sig)] : [0, []] };
+      const have = { seq: this.seq, state: this.hash, room: this.id, meta: r?.metaHash || 0, from: r?.from || 0, sigs: r?.blocks.map((b) => b.sig) || [], tail: last?.kind === "says" || last?.kind === "thinks" ? last.text.length : 0, briefs: this.lists === false ? undefined : Object.fromEntries([...this.briefs].map(([k, b]) => [k, b.sig])), trace: r?.trace ? [r.trace.first, r.trace.pieces.map((p) => p.sig)] : [0, []] };
       const asked = this.id;
       try {
         const v = await post("/api/sync", have, held.signal);
@@ -135,7 +135,7 @@ export class Kiln extends EventTarget {
       this.tell("state");
       this.keep();
     } else if (v.briefs) { this.tell("briefs"); this.keep(); }
-    if (v.gone) { this.rooms.delete(v.gone); if (this.id === v.gone) { this.id = null; this.tell("gone", v.gone); } }
+    if (v.gone) { this.rooms.delete(v.gone); if (this.id === v.gone) { this.id = null; if (this.lists === false) this.running = false; this.tell("gone", v.gone); } }
     const u = v.room, r = u && this.rooms.get(u.id);
     if (!r) return;
     if (u.fresh) { r.blocks = u.blocks; r.from = u.from; }
@@ -175,8 +175,8 @@ export class Kiln extends EventTarget {
   /** What one of the panels shows, for the open room. */
   page(page, v = {}) { return post("/api/page", { page, room: this.id, ...v }); }
   /** A file from the room's folder, whole. */
-  async file(path) {
-    const o = { method: "POST", body: JSON.stringify({ room: this.id, path }) };
+  async file(path, room = this.id) {
+    const o = { method: "POST", body: JSON.stringify({ room, path }) };
     let r; try { r = line ? await line.fetch("/api/file", o) : await fetch("/api/file", { credentials: "same-origin", ...o }); } catch (e) { throw new Error(e.asleep ? "That works when your computer is awake." : "Can't reach your computer. Check that kiln is running."); }
     if (r.ok) return r.blob();
     throw new Error((await r.json().catch(() => ({}))).error || "That file could not be read.");
@@ -185,4 +185,23 @@ export class Kiln extends EventTarget {
   pair(token) { return post("/api/pair", { token }); }
   signOut(id) { return post("/api/signout", { id }); }
   image(file) { return call("/api/image", { method: "POST", body: file, headers: { "content-type": file.type || "application/octet-stream" } }).then((v) => v.path); }
+}
+
+/** A second line to the same computer, for the run that stands beside the first. The list of runs stays with the first. */
+export class Beside extends Kiln {
+  constructor(first) {
+    super(); this.lists = false;
+    const of = (k) => ({ get: () => first[k], set() {} });
+    Object.defineProperties(this, { state: of("state"), hash: of("hash"), briefs: of("briefs"), rooms: of("rooms"), skew: of("skew"), readonly: of("readonly"), me: of("me") });
+    addEventListener("online", () => this.again());
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) this.again(); });
+  }
+  open(id) {
+    if (this.id === id) return;
+    super.open(id);
+    if (!id) { this.running = false; return; }
+    if (!this.running) { this.running = true; this.loop(); }
+  }
+  keep() {}
+  recall() {}
 }

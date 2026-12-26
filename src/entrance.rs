@@ -339,7 +339,10 @@ pub fn render_forge(
     let p = progress.clamp(0.0, 1.0);
     // Heat the kiln smoothly from brick glow to roaring forge fire with `progress`.
     let fire_t = 1.95 + p * 1.45;
-    let kiln_h = area.height.saturating_sub(7).max(6);
+    // A reason can need more than a line; the picture makes room for it.
+    let mut lines = crate::ui::words(detail, area.width.saturating_sub(8).min(84) as usize);
+    lines.truncate(5);
+    let kiln_h = area.height.saturating_sub(6 + lines.len().max(1) as u16).max(6);
     let (wp, hp) = (area.width as f32, kiln_h as f32 * 2.0);
     let s = (wp / W).min(hp / H) * 0.72;
     let ox = wp * 0.5 - W * 0.5 * s;
@@ -389,8 +392,10 @@ pub fn render_forge(
         buf.set_string(gx + fill as u16, cy + 2, "─".repeat(gauge_w - fill), base.fg(pal.wall));
         buf.set_string(gx + gauge_w as u16, cy + 2, pct, base.fg(pal.dim));
     }
-    put_centered(buf, cy + 4, detail, base.fg(pal.dim));
-    put_centered(buf, cy + 5, hint, base.fg(pal.dim));
+    for (i, l) in lines.iter().enumerate() {
+        put_centered(buf, cy + 4 + i as u16, l, base.fg(pal.dim));
+    }
+    put_centered(buf, cy + 4 + lines.len().max(1) as u16, hint, base.fg(pal.dim));
 }
 
 #[cfg(test)]

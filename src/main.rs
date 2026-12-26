@@ -52,6 +52,7 @@ mod trace;
 mod kernel;
 mod kern;
 mod tools;
+mod clip;
 mod ui;
 mod update;
 mod usage;

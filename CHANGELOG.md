@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.11
+
+- **`/update` works where it used to give up.** It no longer stops because of someone else's broken Homebrew tap, a kiln started without `brew` on its path, or GitHub's hourly limit on a shared network. When Homebrew cannot do it at all, kiln installs the release itself, after checking it against its published checksum and seeing that it starts on this computer. It takes seconds rather than a minute, keeps the running version so open rooms keep their tools until you restart, and says plainly what went wrong when something does. A browser that asked for it hears how it ended.
+- **Copying works everywhere.** The `/remote` link was only handed to the terminal, and Apple's Terminal and others ignore that. It now goes to the system clipboard like everything else kiln copies, through tmux too, and on Windows under WSL. Pressed while still connecting, it waits for the link that works from other computers instead of copying one that does not. The link is written out in the panel as well. When kiln cannot tell whether a copy arrived, it says so. In the browser, copying also works over `/remote lan`, and a link pasted in two pieces is understood.
+- **Every model in one place.** The website's model picker lists every installed agent's models, with search. Choosing another agent's model moves the conversation to it.
+
+- **Side by side in the browser.** Two runs can stand next to each other, both live, each with its own message box. A side chat opens beside the run it came from. Drag any run from the list onto the page, press the button that appears on its row, or hold ⌥ and click. Proof, panels, commands and answer keys follow the one you are in. Each run remembers what stood beside it. When space is short the list narrows to its lamps.
+- Side chats and subagents branch off their run as lanes, each drawing itself as it works.
+- **Thinking you can watch.** One field of dots at the end of the trace shows what the agent is doing now: thinking, reading, editing, running or writing each move in their own way. It quickens as thoughts arrive and shows the last whole one. A command that has run before fills up against how long it took last time.
+- Panes glide open and closed, messages fly from the box to the trace, new steps rise into the strip, and day and night spread from the button. On a phone, swipe between Runs, Trace and Proof. All of it is off when your device asks for less motion.
+- Nothing on the page blinks in or out any more: proof, plans, files, queued messages and buttons grow in, fold away or change in place, and a streaming reply glides instead of jolting line by line. When every check turns good, or a run is merged, green runs through its strip once. A finished side chat sends its word back along its branch. A run that starts to need you calls once in the list.
+- `/split` works in the browser. Plans fold to one line with the current step.
+- Fixed: kiln's own look at a repository could briefly hold git's lock and make a commit fail.
+
 ## 0.1.10
 
 - **The website, redesigned around the run.** Every run is drawn as dots from what the agent did: width is time, height is how much changed, colour is the result. The list groups runs by what they want from you: needs you, ready to merge, working, finished. Point at a strip to see a step, click to go to it, drag a long one to look back.

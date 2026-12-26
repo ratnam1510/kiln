@@ -9,6 +9,8 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(prog)
         .args(args)
         .current_dir(dir)
+        // Looking must not hold the lock that a commit, yours or an agent's, is about to need.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .map_err(|e| format!("{prog}: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
