@@ -796,7 +796,7 @@ impl HeadlessContext {
                         let res = if crate::integrations::NAMES.contains(&op.as_str()) {
                             crate::integrations::call(&op, &args, &cwd, standing)
                         } else {
-                            crate::tools::run(&op, &args, &cwd)
+                            crate::tools::run(0, &op, &args, &cwd)
                         };
                         let payload = match res {
                             Ok(text) => json!({"text": text}),

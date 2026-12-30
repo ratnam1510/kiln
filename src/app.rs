@@ -364,11 +364,51 @@ impl Trail {
     }
 }
 
+/// How this room's thoughts are moving. Empty at rest.
+#[derive(Default)]
+pub struct Mind {
+    /// The thought being had, and since when it has been on screen.
+    pub live: Option<(usize, Instant)>,
+    /// The one that just ended, when, and the clock its field stopped at.
+    pub land: Option<(usize, Instant, f32)>,
+    /// Thoughts opening or closing: since when, and from how far open.
+    moves: HashMap<usize, (Instant, f32)>,
+    /// Sentences finished, and when the last one was.
+    pub said: usize,
+    pub ripple: Option<Instant>,
+}
+
+impl Mind {
+    /// How far open thought `k` is on its way to `open`; nothing once it is there.
+    pub fn opening(&self, k: usize, open: bool) -> Option<f32> {
+        let (at, from) = self.moves.get(&k)?;
+        let s = at.elapsed().as_secs_f32();
+        let p = if open { from + s / crate::thought::OPEN_S } else { from - s / crate::thought::SHUT_S };
+        (p > 0.0 && p < 1.0 || s == 0.0).then_some(p.clamp(0.0, 1.0))
+    }
+
+    /// Thought `k` turned: it goes on from where it is, even half way.
+    fn turn(&mut self, k: usize, open: bool) {
+        let from = self.opening(k, !open).unwrap_or(if open { 0.0 } else { 1.0 });
+        self.moves.retain(|_, m| m.0.elapsed().as_secs_f32() < 1.0);
+        self.moves.insert(k, (Instant::now(), from));
+        self.land = None;
+    }
+
+    /// Still moving, with a moment more so the last frame is the resting one.
+    fn moving(&self) -> bool {
+        self.moves.values().any(|m| m.0.elapsed().as_secs_f32() < crate::thought::OPEN_S + 0.06)
+            || self.land.is_some_and(|l| l.1.elapsed().as_secs_f32() < crate::thought::LAND_S + 0.06)
+    }
+}
+
 pub struct Thread {
     /// Finished tool runs and thinking fold to one line; these blocks are unfolded.
     pub open: std::collections::HashSet<usize>,
     /// ctrl-t: every fold in the room open.
     pub open_all: bool,
+    /// Thoughts in motion: the one being had, landing, opening or closing.
+    pub mind: Mind,
     /// How each block was last folded, so a change re-renders just that block.
     fold_sig: Vec<u64>,
     /// Fresh room: the composer sits centred until the first message.
@@ -460,6 +500,16 @@ pub struct Thread {
     pub renamed: bool,
     /// An interrupt was sent; the error that ends this turn is expected.
     interrupting: bool,
+    /// Last user prompt sent in this room, kept until the turn succeeds or is replaced.
+    last_prompt: Option<(String, Vec<String>)>,
+    /// Prompt saved when a turn failed because the agent was signed out, for resuming after login.
+    login_retry: Option<(String, Vec<String>)>,
+    /// Counts turns, so a late Stop cannot end a turn it was not meant for.
+    pub turn_no: u64,
+    /// The first this many of `queue` wait for you to send them.
+    pub held: usize,
+    asked_at: Option<u64>,
+    waits: Vec<(u64, u64)>,
     /// A subagent lane the person stopped (shown as stopped, not failed).
     pub stopped: bool,
     /// The tree at the start of the current turn: the baseline its diff is taken from.
@@ -538,7 +588,7 @@ impl Thread {
     pub(crate) fn new(meta: ThreadMeta, blocks: Vec<Block>, loaded: bool) -> Thread {
         let n = blocks.len();
         Thread {
-            hero: false, glide_at: None,
+            hero: false, glide_at: None, mind: Mind::default(),
             open: Default::default(), open_all: false, fold_sig: Vec::new(),
             generation: 0, handoff: None, parked_file: None,
             meta,
@@ -595,6 +645,12 @@ impl Thread {
             updated: unix_now(),
             renamed: false,
             interrupting: false,
+            last_prompt: None,
+            login_retry: None,
+            turn_no: 0,
+            held: 0,
+            asked_at: None,
+            waits: Vec::new(),
             stopped: false,
             proc_tail: HashMap::new(),
             base: None,
@@ -692,6 +748,25 @@ impl Thread {
         self.cache.push(None);
         self.heights.push((u64::MAX, 0, 0));
         self.search_rev = self.search_rev.wrapping_add(1);
+    }
+
+    /// Keep track of when this room was waiting for an answer: that time is yours, not the agent's.
+    /// Called after every change to `approvals`.
+    fn note_wait(&mut self) {
+        match (self.approvals.is_empty(), self.asked_at) {
+            (false, None) => self.asked_at = Some(unix_ms()),
+            (true, Some(a)) => {
+                self.waits.push((a, unix_ms()));
+                self.asked_at = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// How much of the time from `from` to now was spent waiting for an answer.
+    fn waited_since(&self, from: u64) -> u64 {
+        let now = unix_ms();
+        self.waits.iter().copied().chain(self.asked_at.map(|a| (a, now))).map(|(a, b)| b.min(now).saturating_sub(a.max(from))).sum()
     }
 
     /// Drop blocks from `n` on (a standing run that found nothing).
@@ -1633,6 +1708,13 @@ pub struct App {
     /// Everything else clickable in the last frame. Later entries sit on top.
     pub hits: Vec<(Rect, Hit)>,
     pub pointer: Option<(u16, u16)>,
+    /// Rows of thoughts on screen, and the step (room, block, step) the pointer is on.
+    pub thought_rows: Vec<Rect>,
+    pub thought_under: Option<(usize, usize, usize)>,
+    /// The step that is warm, the one it left, and since when.
+    pub thought_warm: (Option<(usize, usize, usize)>, Option<(usize, usize, usize)>, Instant),
+    /// A thought being had is on screen: its field moves.
+    pub musing: bool,
     /// The backdrop landscape: on unless turned off with `/scene` or KILN_SCENE=off.
     pub scenery: bool,
     /// A landscape the user pinned with `/scene <name>`; None = one per room.
@@ -1671,8 +1753,9 @@ pub struct App {
     search_cache: SearchCache,
     /// Bumped when persisted search state (saves, archive/restore, deletes) changes.
     search_store_epoch: u64,
-    /// Newer release found in the background at launch.
+    /// Newer release found in the background at launch or on a periodic check.
     pub update_available: Option<crate::update::ReleaseInfo>,
+    update_checked_at: Instant,
     /// Live or preview update stage for the kiln forging overlay.
     pub update_stage: Option<crate::update::Stage>,
     pub update_at: Option<Instant>,
@@ -1829,6 +1912,10 @@ impl App {
             new_open: false,
             hits: Vec::new(),
             pointer: None,
+            thought_rows: Vec::new(),
+            thought_under: None,
+            thought_warm: (None, None, Instant::now()),
+            musing: false,
             scene_pin: std::env::var("KILN_SCENE").ok().and_then(|v| crate::scene::by_name(&v)),
             scenery: std::env::var("KILN_SCENE").map_or(true, |v| v != "off" && v != "0"),
             weather: None,
@@ -1911,6 +1998,7 @@ impl App {
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
             update_available: None,
+            update_checked_at: Instant::now(),
             update_stage: None,
             update_at: None,
             update_preview: false,
@@ -2099,6 +2187,35 @@ impl App {
             }
         }
         self.say("Antigravity connection reloaded · send your next message in the same room");
+    }
+
+    /// Clear saved sign-in retries when a login was cancelled or failed, so it never takes over a later turn.
+    pub fn cancel_login_retry(&mut self, name: &str) {
+        for t in &mut self.threads {
+            if t.meta.kind.name() == name {
+                t.login_retry = None;
+            }
+        }
+    }
+
+    /// Restart idle rooms whose last turn failed signed out, continuing their saved request with the new login.
+    pub fn resume_after_login(&mut self, name: &str) {
+        let mut to_resume = Vec::new();
+        for (i, t) in self.threads.iter_mut().enumerate() {
+            if t.meta.kind.name() == name && !t.busy && !t.starting && !t.stopped {
+                if let Some((text, images)) = t.login_retry.take() {
+                    t.tx = None;
+                    t.generation += 1;
+                    t.asleep = t.resumable;
+                    t.last_prompt = None;
+                    t.push(Block::Notice("signed back in · continuing your last request".into()));
+                    to_resume.push((i, text, images));
+                }
+            }
+        }
+        for (i, text, images) in to_resume {
+            self.send_prompt(i, text, images);
+        }
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -2300,6 +2417,18 @@ impl App {
             || (self.scenery && self.motion_ok && !self.welcome && self.last_input.elapsed() < Duration::from_secs(45))
     }
 
+    pub fn update_check_in(&self) -> Option<Duration> {
+        (!cfg!(test) && !self.updating && std::env::var_os("KILN_NO_UPDATE_CHECK").is_none()).then(|| {
+            const EVERY: Duration = Duration::from_secs(2 * 3600);
+            EVERY.saturating_sub(self.update_checked_at.elapsed())
+        })
+    }
+
+    pub fn poll_update_check(&mut self) {
+        self.update_checked_at = Instant::now();
+        self.check_updates_background(false);
+    }
+
     pub fn check_updates_background(&self, force: bool) {
         if cfg!(test) && !force {
             return;
@@ -2403,6 +2532,9 @@ impl App {
             || (self.motion_ok && self.update_stage.is_some())
             || (self.motion_ok && self.scene_fade.is_some())
             || (self.motion_ok && self.threads.iter().any(|t| t.glide_at.is_some_and(|g| g.elapsed().as_secs_f32() < GLIDE_S)))
+            || (self.motion_ok && self.threads.iter().any(|t| t.mind.moving()))
+            || self.thought_under != self.thought_warm.0
+            || (self.motion_ok && (self.thought_warm.0, self.thought_warm.1) != (None, None) && self.thought_warm.2.elapsed().as_secs_f32() < crate::thought::WARM_S + 0.05)
             || self.video.as_ref().is_some_and(|v| v.is_active())
             || (matches!(self.view, View::Files) && self.explorer.video_playing())
             || (matches!(self.view, View::File) && self.side_file.as_ref().is_some_and(SideFile::video_playing))
@@ -5726,10 +5858,11 @@ impl App {
                 let key = key.to_string();
                 tokio::task::spawn_blocking(move || {
                     let msg = match int::secret("linear").ok_or("connect Linear first: /connect linear <key>".to_string()).and_then(|k| int::linear_check(&k)) {
-                        Ok((_, teams)) => match teams.into_iter().find(|(_, k)| k.eq_ignore_ascii_case(&key)) {
+                        Ok((who, teams)) => match teams.into_iter().find(|(_, k)| k.eq_ignore_ascii_case(&key)) {
                             Some((id, k)) => {
                                 let mut c = int::config();
                                 c.linear_team = Some((id, k.clone()));
+                                c.linear_who = Some(who);
                                 int::save_config(&c);
                                 format!("Linear issues will go to team {k}")
                             }
@@ -5742,6 +5875,16 @@ impl App {
             }
             ["linear", "off"] | ["slack", "off"] => {
                 int::forget(args[0]);
+                let mut c = int::config();
+                if args[0] == "linear" {
+                    c.linear_who = None;
+                    c.linear_team = None;
+                } else {
+                    c.slack_who = None;
+                    c.slack_channel = None;
+                }
+                int::save_config(&c);
+                self.refresh_linked();
                 self.say(format!("{} disconnected; its key is gone from the keychain", args[0]));
             }
             ["linear", key] => {
@@ -5752,6 +5895,7 @@ impl App {
                         Ok((who, teams)) => match int::set_secret("linear", &key) {
                             Ok(()) => {
                                 let mut c = int::config();
+                                c.linear_who = Some(who.clone());
                                 if teams.len() == 1 {
                                     c.linear_team = Some(teams[0].clone());
                                 }
@@ -5778,7 +5922,12 @@ impl App {
                 self.say("checking Slack…");
                 tokio::task::spawn_blocking(move || {
                     let msg = match int::slack_check(&secret).and_then(|what| int::set_secret("slack", &secret).map(|_| what)) {
-                        Ok(what) => format!("Slack connected: {what} (saved in your keychain){}", if secret.starts_with("xoxb-") && int::config().slack_channel.is_none() { " · choose where: /connect slack channel #name" } else { "" }),
+                        Ok(what) => {
+                            let mut c = int::config();
+                            c.slack_who = if secret.starts_with("https://") { None } else { Some(what.clone()) };
+                            int::save_config(&c);
+                            format!("Slack connected: {what} (saved in your keychain){}", if secret.starts_with("xoxb-") && int::config().slack_channel.is_none() { " · choose where: /connect slack channel #name" } else { "" })
+                        }
                         Err(e) => format!("Slack didn't connect: {e}"),
                     };
                     let _ = out.send(Msg::Note(msg));
@@ -5824,12 +5973,13 @@ impl App {
             Some(w @ ("pause" | "resume")) if here => {
                 if let Some(s) = &mut self.threads[i].meta.standing {
                     s.paused = w == "pause";
-                    if !s.paused {
-                        s.next = s.next.max(crate::todo::now());
+                    // Checks missed while it was paused are skipped, not made up for all at once.
+                    if !s.paused && s.next <= crate::todo::now() {
+                        s.next = crate::todo::now() + s.every;
                     }
                 }
                 self.save(i);
-                self.say(if w == "pause" { "paused; it won't run until you resume it" } else { "resumed" });
+                self.say(if w == "pause" { "paused; it won't run until you resume it" } else { "resumed; the next check comes on schedule (/agent run does one now)" });
             }
             Some("autopilot") if here => {
                 let in_wt = self.threads[i].meta.cwd.starts_with(crate::store::data_dir().join("worktrees"));
@@ -6110,6 +6260,10 @@ impl App {
             let _ = reply.send(json!({"error": "code is empty"}));
             return;
         }
+        if self.threads[i].interrupting {
+            let _ = reply.send(json!({"error": STOPPED}));
+            return;
+        }
         if self.auto_of(i) {
             return self.run_cell(room, code, reply);
         }
@@ -6129,6 +6283,7 @@ impl App {
             ],
             allow: Some(json!(true)),
         });
+        t.note_wait();
     }
 
     /// The agent called one of kiln's own tools (read, edit, bash, ...): run it, or ask first.
@@ -6142,6 +6297,10 @@ impl App {
         };
         if self.threads[i].meta.research {
             let _ = reply.send(json!({"error": "Research rooms only have access to their public-web tools"}));
+            return;
+        }
+        if self.threads[i].interrupting {
+            let _ = reply.send(json!({"error": STOPPED}));
             return;
         }
         let name = req["op"].as_str().unwrap_or("").to_string();
@@ -6160,6 +6319,18 @@ impl App {
         let integ = crate::integrations::NAMES.contains(&name.as_str());
         let evolve = crate::todo::EVOLVE_TOOLS.contains(&name.as_str());
         let octopus = name == "octopus";
+        let side_send = name == "side_send";
+        if side_send {
+            let msg = args["message"].as_str().unwrap_or("").trim();
+            if msg.is_empty() {
+                let _ = reply.send(json!({"error": "message is empty"}));
+                return;
+            }
+            if let Err(e) = self.resolve_side_target(i, &args, true) {
+                let _ = reply.send(json!({"error": e}));
+                return;
+            }
+        }
         let read_only = crate::tools::is_read_only_call(&name, &args, &self.threads[i].meta.cwd)
             || crate::integrations::read_only(&name)
             || evolve_read_only(&name, &args);
@@ -6173,6 +6344,10 @@ impl App {
                 _ => false,
             };
         if read_only || pilot_ok || self.auto_of(i) || self.threads[root].allow_tools.contains(&name) {
+            if side_send {
+                let _ = reply.send(self.side_send_now(room, &args));
+                return;
+            }
             if pilot_ok && !read_only {
                 let line = if evolve {
                     evolve_preview(&name, &args)
@@ -6187,6 +6362,7 @@ impl App {
         self.next_py += 1;
         let who = self.threads[i].meta.kind.name().to_string();
         let what = match name.as_str() {
+            "side_send" => "message another chat",
             "github_issue_create" => "open a GitHub issue",
             "github_pr" => "push its kiln branch and open a pull request",
             "linear_create" => "create a Linear issue",
@@ -6213,7 +6389,9 @@ impl App {
             "web_search" => "search the web",
             _ => "use a tool",
         };
-        let detail = if evolve {
+        let detail = if side_send {
+            args["message"].as_str().unwrap_or("").chars().take(1500).collect()
+        } else if evolve {
             evolve_preview(&name, &args)
         } else if octopus {
             crate::octopus::preview(&args)
@@ -6222,6 +6400,30 @@ impl App {
             [f("title"), f("text"), f("body"), f("description")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n\n").chars().take(1500).collect()
         } else {
             crate::tools::preview(&name, &args)
+        };
+        // Where it would land and as whom, when it leaves this computer.
+        let l = self.linked.clone().unwrap_or_default();
+        let target = match name.as_str() {
+            "side_send" => self.resolve_side_target(i, &args, true).ok().map(|j| {
+                let t = &self.threads[j];
+                format!("{} \"{}\" (id {}, {})", self.side_role(j), t.meta.title, t.meta.id, t.meta.kind.name())
+            }),
+            "github_issue_create" | "github_pr" => l.repo.map(|(r, who)| format!("{r}, as {who}{}", if name == "github_pr" { self.threads[i].meta.branch.as_ref().map_or(String::new(), |b| format!(", from {b}")) } else { String::new() })),
+            "linear_create" => l.linear_team.map(|t| match l.linear_who {
+                Some(w) => format!("Linear team {t}, as {w}"),
+                None => format!("Linear team {t}"),
+            }),
+            "slack_post" => Some(match (l.slack_channel, l.slack_who) {
+                (Some(c), Some(w)) => format!("Slack {c}, as {w}"),
+                (Some(c), None) => format!("Slack {c}"),
+                (None, Some(w)) => format!("Slack ({w})"),
+                (None, None) => "the channel its webhook was made for".into(),
+            }),
+            _ => None,
+        };
+        let detail = match target {
+            Some(t) => format!("To: {t}\n\n{detail}"),
+            None => detail,
         };
         self.tool_wait.insert(n, (room, name.clone(), args, reply));
         self.threads[i].approvals.push_back(ApprovalReq {
@@ -6235,7 +6437,28 @@ impl App {
             ],
             allow: Some(json!(true)),
         });
+        self.threads[i].note_wait();
         let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x07");
+    }
+
+    /// The turn was stopped: nothing it was still asking for may be allowed any more, by a late press here
+    /// or in a browser. Each waiting tool hears why.
+    fn stop_waiting(&mut self, i: usize) {
+        let Some(t) = self.threads.get_mut(i) else { return };
+        let asks: Vec<ApprovalReq> = std::mem::take(&mut t.approvals).into_iter().collect();
+        t.note_wait();
+        for a in asks {
+            let n = |k: &str| a.token.get(k).and_then(|v| v.as_u64());
+            let why = || serde_json::json!({"error": STOPPED});
+            if let Some((_, _, _, reply)) = n("kiln_tool").and_then(|n| self.tool_wait.remove(&n)) {
+                let _ = reply.send(why());
+            } else if let Some((_, _, reply)) = n("kiln_python").and_then(|n| self.py_wait.remove(&n)) {
+                let _ = reply.send(why());
+            } else if let Some(n) = n("kiln_delegate") {
+                self.delegate_answer(n, false);
+            }
+        }
+        self.dirty = true;
     }
 
     fn tool_answer(&mut self, n: u64, value: &serde_json::Value) {
@@ -6247,17 +6470,33 @@ impl App {
             }
         }
         if value.as_bool() == Some(true) || value.as_str() == Some("always") {
-            self.run_tool(room, name, args, reply);
+            if name == "side_send" {
+                let _ = reply.send(self.side_send_now(room, &args));
+            } else {
+                self.run_tool(room, name, args, reply);
+            }
         } else {
             let _ = reply.send(serde_json::json!({"error": "The person declined this. Ask them what they want, or try another way."}));
         }
     }
 
+    /// End the commands a room's agent is waiting on. Those it sent to the background stay, as a server
+    /// should when you stop a reply; each has its own stop in the process list.
+    fn cancel_waiting_bash(&mut self, room: ThreadId) {
+        self.cancel_bash(room, true);
+    }
+
+    /// End every command of a room that is closing.
     fn cancel_bash_for(&mut self, room: ThreadId) -> Vec<tokio::sync::watch::Receiver<bool>> {
+        crate::tools::drop_jobs(room);
+        self.cancel_bash(room, false)
+    }
+
+    fn cancel_bash(&mut self, room: ThreadId, waiting: bool) -> Vec<tokio::sync::watch::Receiver<bool>> {
         let keys: Vec<String> = self
             .bash_procs
             .iter()
-            .filter(|(_, (r, _, _, _))| *r == room)
+            .filter(|(_, (r, _, c, _))| *r == room && !(waiting && c.is_detached()))
             .map(|(k, _)| k.clone())
             .collect();
         let mut waiters = Vec::new();
@@ -6358,7 +6597,6 @@ impl App {
             self.next_proc += 1;
             let key = format!("kiln-bash-{}", self.next_proc);
             let cmd = args["command"].as_str().unwrap_or("").to_string();
-            let secs = args["timeout"].as_u64().unwrap_or(300).clamp(1, 3600);
             let detail = crate::provider::preview(&args);
             let label = crate::provider::one_line(&cmd, 200);
             let cancel = std::sync::Arc::new(crate::tools::BashCancel::new());
@@ -6371,22 +6609,14 @@ impl App {
             let admission_bg = admission.clone();
             let name_bg = name.clone();
             tokio::task::spawn_blocking(move || {
-                let _done = DoneGuard(Some(done_tx));
-                let res = crate::tools::bash_streaming(
-                    &cmd,
-                    &cwd,
-                    Duration::from_secs(secs),
-                    Some(&cancel),
-                    |chunk| {
-                        let _ = out_tx.send(Msg::ToolChunk {
-                            room,
-                            key: key.clone(),
-                            detail: detail.clone(),
-                            chunk: chunk.to_string(),
-                        });
-                    },
-                );
-                let _ = out_tx.send(Msg::ToolDone { room, key });
+                let (chunk_tx, chunk_key) = (out_tx.clone(), key.clone());
+                let res = crate::tools::bash_call(room, &args, &cwd, cancel, move |chunk| {
+                    let _ = chunk_tx.send(Msg::ToolChunk { room, key: chunk_key.clone(), detail: detail.clone(), chunk: chunk.to_string() });
+                }, move || {
+                    // The command itself has ended, which may be long after its call was answered.
+                    let _done = DoneGuard(Some(done_tx));
+                    let _ = out_tx.send(Msg::ToolDone { room, key });
+                });
                 let r = match res {
                     Ok(text) => serde_json::json!({"text": text}),
                     Err(e) => serde_json::json!({"error": e}),
@@ -6401,7 +6631,7 @@ impl App {
             let out = if crate::integrations::NAMES.contains(&name.as_str()) {
                 crate::integrations::call(&name, &args, &cwd, standing)
             } else {
-                crate::tools::run(&name, &args, &cwd)
+                crate::tools::run(room, &name, &args, &cwd)
             };
             let r = match out {
                 Ok(text) => serde_json::json!({"text": text}),
@@ -7308,7 +7538,7 @@ impl App {
                 self.tool_call(&req, reply);
                 self.dirty = true;
             }
-            Msg::Delegate(req, reply) if req["op"].as_str().is_some_and(|o| crate::todo::EVOLVE_TOOLS.contains(&o) || o == "octopus") => {
+            Msg::Delegate(req, reply) if req["op"].as_str().is_some_and(|o| crate::todo::EVOLVE_TOOLS.contains(&o) || o == "octopus" || o == "side_send") => {
                 self.tool_call(&req, reply);
                 self.dirty = true;
             }
@@ -7404,7 +7634,14 @@ impl App {
                 }
             }
             Msg::UpdateAvailable(rel) => {
+                let is_new = self.update_available.as_ref().is_none_or(|cur| cur.version != rel.version);
+                let version = rel.version.clone();
                 self.update_available = Some(rel);
+                self.update_checked_at = Instant::now();
+                if is_new {
+                    self.update_dismissed = false;
+                    self.say(format!("kiln v{version} is available · click ↑ update or run /update"));
+                }
                 self.dirty = true;
             }
             Msg::UpdateStage(st) => {
@@ -7717,7 +7954,9 @@ impl App {
                         }
                     }
                     if let Some(k) = t.took.get_mut(j).filter(|k| k.at > 0) {
-                        k.ms = unix_ms().saturating_sub(k.at).clamp(1, u32::MAX as u64) as u32;
+                        let (at, all) = (k.at, unix_ms().saturating_sub(k.at));
+                        let ms = all.saturating_sub(t.waited_since(at)).clamp(1, u32::MAX as u64) as u32;
+                        t.took[j].ms = ms;
                     }
                     t.touch(j);
                 }
@@ -7759,18 +7998,41 @@ impl App {
                 let t = &mut self.threads[i];
                 t.trail.add(bucket, 80.0);
                 t.approvals.push_back(req);
+                t.note_wait();
                 if focused {
                     self.deferred = false;
                 } else {
                     bell();
                 }
             }
-            AgentEvent::ApprovalGone => t.approvals.clear(),
+            // The agent takes back what it asked. What kiln asks for its own tools is not the agent's to take back.
+            AgentEvent::ApprovalGone => {
+                t.approvals.retain(|a| kiln_asks(&a.token));
+                t.note_wait();
+            }
+            AgentEvent::ApprovalDrop(token) => {
+                t.approvals.retain(|a| a.token.get("id") != Some(&token));
+                t.note_wait();
+            }
             AgentEvent::Spend { cost, tokens } => {
                 t.meta.spend += cost;
                 if let Some(n) = tokens {
                     // Codex counts per thread; a fresh process restarts at 0.
                     t.meta.tokens = t.meta.tokens.max(n);
+                }
+            }
+            AgentEvent::TurnOpened => {
+                if !t.busy {
+                    t.busy = true;
+                    t.turn_no += 1;
+                    t.failed = false;
+                    t.interrupting = false;
+                    t.since = Instant::now();
+                    t.sent_at = Some(t.since);
+                    t.first_at = None;
+                    t.out_bytes = 0;
+                    // The correction itself is part of what this turn answers.
+                    t.turn_from = t.blocks.len();
                 }
             }
             AgentEvent::TurnDone { usage } => {
@@ -7780,6 +8042,8 @@ impl App {
                     t.tx = None;
                     t.asleep = true;
                 }
+                // An end that comes twice, or for a turn nobody here started, must not start the next thing twice.
+                let open = std::mem::take(&mut t.busy);
                 let stopped = std::mem::take(&mut t.interrupting);
                 t.close_took();
                 if stopped {
@@ -7791,7 +8055,11 @@ impl App {
                 t.updated = unix_now();
                 let sent = t.sent_at.take();
                 let first = t.first_at.take();
-                let elapsed = sent.map(|s| t.since.duration_since(s).as_secs_f32());
+                let elapsed = sent.map(|s| {
+                    let all = t.since.duration_since(s);
+                    let from = unix_ms().saturating_sub(all.as_millis() as u64);
+                    all.saturating_sub(Duration::from_millis(t.waited_since(from))).as_secs_f32()
+                });
                 let out_bytes = t.out_bytes;
                 let token_delta = t.meta.tokens.saturating_sub(t.turn_tokens);
                 let usage_tok = parse_usage_tokens(usage.as_deref());
@@ -7859,17 +8127,25 @@ impl App {
                 t.turn_tokens = t.meta.tokens;
                 let reply_from = t.turn_from;
                 t.turn_from = t.blocks.len();
-                let next = (!t.queue.is_empty()).then(|| t.queue.remove(0));
+                // What was queued before a stop stays on hold until you send it; what you wrote after it goes.
+                if !t.failed {
+                    t.login_retry = None;
+                    t.last_prompt = None;
+                }
+                t.held = t.held.min(t.queue.len());
+                let next = (open && t.queue.len() > t.held).then(|| t.queue.remove(t.held));
+                t.waits.clear();
                 self.save(i);
                 self.refresh_live(id);
                 self.delegate_done(i, if stopped { "stopped" } else { "done" });
-                if !stopped {
+                if !stopped && open {
                     self.maybe_auto_evolve(i);
                     self.report_side(i, reply_from);
+                    self.report_main(i, reply_from);
                 }
                 if let Some((text, images)) = next {
                     self.send_prompt(i, text, images);
-                } else if stopped || !self.wake(id) {
+                } else if open && (stopped || !self.wake(id)) {
                     self.drive_after_turn(i, stopped);
                 }
             }
@@ -7896,8 +8172,12 @@ impl App {
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
             AgentEvent::Error(e) => {
                 let lost = session_gone(&e);
+                let signed_out = is_auth_error(&e);
                 if !t.interrupting {
                     t.failed = true;
+                    if signed_out {
+                        t.login_retry = t.last_prompt.clone();
+                    }
                     t.push(Block::Error(e));
                 }
                 if lost {
@@ -7919,8 +8199,10 @@ impl App {
                 t.tx = None;
                 t.busy = false;
                 t.starting = false;
-                t.approvals.clear();
+                t.held = t.queue.len();
                 let was = t.delegated;
+                self.stop_waiting(i);
+                let t = &mut self.threads[i];
                 if why != "stopped" {
                     let lost = session_gone(&why);
                     t.failed = true;
@@ -7942,7 +8224,7 @@ impl App {
                     d.state = DState::Declined;
                 }
                 self.save(i);
-                self.cancel_bash_for(id);
+                self.cancel_waiting_bash(id);
                 for j in self.lanes(id) {
                     let l = &mut self.threads[j];
                     if l.meta.lane.is_some() && l.meta.done.is_none() {
@@ -8103,6 +8385,7 @@ impl App {
                         self.threads[j].approvals.push_back(req);
                     }
                 }
+                self.threads[j].note_wait();
             }
             // Codex takes its sandbox at start: an idle process restarts (and resumes) on the next message.
             let t = &mut self.threads[j];
@@ -8275,7 +8558,7 @@ impl App {
     /// turn clock, the scroll position and the queue stay as they are.
     fn send_steer(&mut self, i: usize, text: String, images: Vec<String>) {
         self.ensure_running(i);
-        let said = text.split(ATTACHED).next().unwrap_or(&text).to_string();
+        let said = own_words(&text, &images);
         let t = &mut self.threads[i];
         t.push(Block::User(said));
         for p in &images {
@@ -8322,7 +8605,7 @@ impl App {
         // is young, a longer message renames it.
         let users = t.blocks.iter().filter(|b| matches!(b, Block::User(_))).count();
         // What the person typed: the attached-file list is for the agent only.
-        let said = text.split(ATTACHED).next().unwrap_or(&text).to_string();
+        let said = own_words(&text, &images);
         let weak = t.meta.title.split_whitespace().count() < 4 && users < 3 && !t.renamed;
         if notice.is_none() && t.meta.title.starts_with("new ")
             || notice.is_none() && (weak && said.split_whitespace().count() > t.meta.title.split_whitespace().count() && !said.trim_start().starts_with('/'))
@@ -8331,6 +8614,11 @@ impl App {
         }
         t.failed = false;
         t.interrupting = false;
+        t.login_retry = None;
+        if notice.is_none() {
+            t.last_prompt = Some((text.clone(), images.clone()));
+        }
+        t.turn_no += 1;
         t.busy = true;
         t.since = Instant::now();
         t.updated = unix_now();
@@ -8364,6 +8652,11 @@ impl App {
                 }
             });
         }
+        // Commands it left running may have ended since it last looked.
+        let text = match crate::tools::job_news(t.meta.id) {
+            Some(n) => format!("{n}\n\n{text}"),
+            None => text,
+        };
         if let Some(tx) = &t.tx {
             let _ = tx.send(Cmd::Prompt { text, images });
         }
@@ -9934,6 +10227,43 @@ impl App {
                     Err(e) => json!({"error": e}),
                 }
             }
+            "side_list" => json!({"text": self.side_list_text(i)}),
+            "side_read" => match self.side_read_text(i, a) {
+                Ok(text) => json!({"text": text}),
+                Err(e) => json!({"error": e}),
+            },
+            "show_media" => {
+                let raw = a["path"].as_str().unwrap_or("").trim();
+                if raw.is_empty() {
+                    return json!({"error": "path is required"});
+                }
+                let p = Path::new(raw);
+                let path = if p.is_absolute() { p.to_path_buf() } else { self.threads[i].meta.cwd.join(p) };
+                if crate::tools::is_sensitive_path(&path) {
+                    return json!({"error": "refusing to show a protected kiln path"});
+                }
+                if !path.is_file() {
+                    return json!({"error": format!("no file at {}", path.display())});
+                }
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                let is_vid = crate::video::is_video_ext(&ext);
+                let is_img = is_image(&path.to_string_lossy());
+                if !is_img && !is_vid {
+                    return json!({"error": format!("unsupported media type .{ext}; use png, jpg, webp, gif, mp4, webm, mov, m4v, or mkv")});
+                }
+                let abs = std::fs::canonicalize(&path).unwrap_or(path);
+                let name = abs.file_name().unwrap_or_default().to_string_lossy().to_string();
+                let abs_s = abs.to_string_lossy().to_string();
+                self.threads[i].push(Block::Image(abs_s.clone()));
+                if let Some(cap) = a["caption"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    self.threads[i].push(Block::Notice(cap.to_string()));
+                } else if is_vid {
+                    self.threads[i].push(Block::Notice(format!("{name} · run /video {abs_s} to play in terminal (plays inline in web)")));
+                }
+                self.save(i);
+                let kind = if is_vid { "video" } else if ext == "gif" { "GIF" } else { "image" };
+                json!({"text": format!("Shown {kind} {name} in this chat.")})
+            }
             "agent_status" => {
                 let n = a["id"].as_u64().or_else(|| a["id"].as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0);
                 let Some(d) = self.delegs.get(&n).filter(|d| d.room == room) else {
@@ -10253,6 +10583,7 @@ impl App {
                 false
             }
         });
+        self.threads[i].note_wait();
         let answers: Vec<usize> = (0..self.cards.len()).filter(|&k| self.cards[k].room == room && self.cards[k].answer.is_some() && !self.cards[k].delivered).collect();
         if ready.is_empty() && answers.is_empty() {
             return false;
@@ -10325,8 +10656,18 @@ impl App {
     fn answer_at(&mut self, idx: usize, key: char) -> bool {
         let Some(t) = self.threads.get_mut(idx) else { return false };
         let Some(req) = t.approvals.front() else { return false };
+        if key == 'Y' && !req.choices.iter().any(|c| c.key == 'Y') && can_allow_all(t) {
+            let n = t.approvals.len();
+            for _ in 0..n {
+                if !self.answer_at(idx, 'y') {
+                    break;
+                }
+            }
+            return true;
+        }
         let Some(choice) = req.choices.iter().find(|c| c.key == key).cloned() else { return false };
         let req = t.approvals.pop_front().unwrap();
+        t.note_wait();
         if choice.value.as_str() == Some("kiln_full") {
             self.set_auto(idx, true);
             self.auto_answer(idx, req);
@@ -12649,6 +12990,16 @@ impl App {
 
     // ----------------------------------------------------------------- input
 
+    /// A new frame: the step the last one found under the pointer grows warm.
+    pub fn settle_pointer(&mut self) {
+        if self.thought_under != self.thought_warm.0 {
+            self.thought_warm = (self.thought_under, self.thought_warm.0, Instant::now());
+        }
+        self.thought_under = None;
+        self.thought_rows.clear();
+        self.musing = false;
+    }
+
     /// Follow the same stacking order as a click. Only single-line controls
     /// take the underline, keeping the transcript steady under the pointer.
     pub fn hovered_control(&self) -> Option<Rect> {
@@ -12665,6 +13016,8 @@ impl App {
         }
         if self.menu.is_some() { return None; }
         let (r, action) = self.hits.iter().rev().find(|(r, _)| inside(r))?;
+        // A thought shows the pointer in its own dots.
+        if self.thought_rows.contains(r) { return None; }
         (r.height <= 3 && !matches!(action, Hit::Composer { .. } | Hit::Focus(_) | Hit::Code { .. } | Hit::DiffSel(_) | Hit::GraphSelect(_) | Hit::GraphFile(_) | Hit::GraphBranchModalCard | Hit::WebClick | Hit::MacVmClick)).then_some(*r)
     }
 
@@ -12756,6 +13109,7 @@ impl App {
                     let old = self.hovered_control();
                     self.pointer = Some((m.column, m.row));
                     if old != self.hovered_control() { self.hover_since = Instant::now(); self.dirty = true; }
+                    self.dirty |= self.thought_warm.0.is_some() || self.thought_rows.iter().any(|r| r.contains((m.column, m.row).into()));
                     if matches!(self.view, View::File)
                         && let Some(sf) = self.side_file.as_mut()
                         && sf.web_is_live()
@@ -15335,6 +15689,7 @@ impl App {
                     k.interrupt();
                 }
                 t.interrupting = true;
+                t.login_retry = None;
                 let stop_id = t.meta.id;
                 // Stop means stop: queued messages come back to the composer instead of sending.
                 let queued: Vec<(String, Vec<String>)> = t.queue.drain(..).collect();
@@ -15351,7 +15706,8 @@ impl App {
                 } else {
                     self.say("interrupt sent");
                 }
-                self.cancel_bash_for(stop_id);
+                self.stop_waiting(self.focus);
+                self.cancel_waiting_bash(stop_id);
                 return;
             }
         }
@@ -15393,6 +15749,8 @@ impl App {
                 let kind = self.default_kind();
                 self.new_thread(kind, None, false, false, None);
             }
+            // Nothing typed: send on what a stop left waiting.
+            self.release(self.focus);
             return;
         }
         let text = if !text.is_empty() {
@@ -15490,7 +15848,7 @@ impl App {
         (!line.is_empty()).then_some(line)
     }
 
-    /// What the parent room last said, for a side chat's first message only.
+    /// What the parent room last said and did, for a side chat's first message only.
     fn room_for_side(&self, i: usize) -> Option<String> {
         let t = self.threads.get(i)?;
         if t.meta.lane.is_some() || t.meta.helper || t.delegated.is_some() || t.meta.parent.is_none() {
@@ -15500,15 +15858,24 @@ impl App {
             return None;
         }
         let p = self.idx(t.meta.parent?)?;
-        let asked = Self::last_said(&self.threads[p].blocks, true)?;
-        let title = self.threads[p].meta.title.clone();
-        let mut s = format!("This side chat hangs off the room \"{title}\". The room was asked: {asked}");
-        if let Some(answer) = Self::last_said(&self.threads[p].blocks, false) {
-            if !asked.ends_with(['.', '!', '?']) {
-                s.push('.');
+        let main = &self.threads[p];
+        let title = &main.meta.title;
+        let state = self.side_state(p);
+        let mut s = format!("This side chat (id {}) hangs off the main room \"{title}\" (id {}, {state}).", t.meta.id, main.meta.id);
+        if let Some(asked) = Self::last_said(&main.blocks, true) {
+            s.push_str(&format!(" The room was asked: {asked}"));
+            if let Some(answer) = Self::last_said(&main.blocks, false) {
+                if !asked.ends_with(['.', '!', '?']) {
+                    s.push('.');
+                }
+                s.push_str(&format!(" The room answered: {answer}"));
             }
-            s.push_str(&format!(" The room answered: {answer}"));
         }
+        if !main.touched.is_empty() {
+            let files: Vec<String> = main.touched.iter().take(6).map(|(path, _, _)| path.clone()).collect();
+            s.push_str(&format!(" Files touched: {}.", files.join(", ")));
+        }
+        s.push_str(" You can use side_list, side_read, and side_send anytime to check on or message the main chat and other side chats.");
         Some(s)
     }
 
@@ -15532,13 +15899,16 @@ impl App {
         }
         let Some(parent) = t.meta.parent else { return };
         let Some(line) = t.blocks.get(from..).and_then(|bs| Self::last_said(bs, false)) else { return };
+        let side_id = t.meta.id;
         let title = t.meta.title.clone();
+        let edits = t.touched.len();
         let Some(p) = self.idx(parent) else { return };
         if p == i {
             return;
         }
+        let edited = if edits > 0 { format!(", {edits} file{} touched", if edits == 1 { "" } else { "s" }) } else { String::new() };
         self.threads[p].push(Block::Notice(format!("side · {title}: {line}")));
-        self.threads[p].from_side.push(format!("Side chat \"{title}\" replied: {line}"));
+        self.threads[p].from_side.push(format!("Side chat \"{title}\" replied: {line} [id {side_id}{edited}]"));
         if self.threads[p].from_side.len() > 4 {
             let drop_n = self.threads[p].from_side.len() - 4;
             self.threads[p].from_side.drain(0..drop_n);
@@ -15547,6 +15917,271 @@ impl App {
             self.threads[p].unread = true;
         }
         self.save(p);
+    }
+
+    /// When the main chat finishes a turn, queue a concise update for its open side chats.
+    fn report_main(&mut self, i: usize, from: usize) {
+        let t = &self.threads[i];
+        if t.meta.parent.is_some() || t.meta.helper || t.delegated.is_some() || t.meta.lane.is_some() {
+            return;
+        }
+        let Some(line) = t.blocks.get(from..).and_then(|bs| Self::last_said(bs, false)) else { return };
+        let root_id = t.meta.id;
+        let title = t.meta.title.clone();
+        let edits = t.touched.len();
+        let edited = if edits > 0 { format!(" ({edits} file{} touched)", if edits == 1 { "" } else { "s" }) } else { String::new() };
+        let note = format!("Main chat \"{title}\" (id {root_id}){edited} replied: {line}");
+        let targets: Vec<usize> = (0..self.threads.len())
+            .filter(|&j| {
+                let c = &self.threads[j];
+                c.meta.parent == Some(root_id) && !c.meta.helper && c.delegated.is_none() && c.meta.lane.is_none() && c.meta.done.is_none()
+            })
+            .collect();
+        for j in targets {
+            let c = &mut self.threads[j];
+            // Replace older main-chat note if the main chat moved on again before the side chat was asked.
+            c.from_side.retain(|s| !s.starts_with(&format!("Main chat \"{title}\" (id {root_id})")));
+            c.from_side.push(note.clone());
+            if c.from_side.len() > 4 {
+                let drop_n = c.from_side.len() - 4;
+                c.from_side.drain(0..drop_n);
+            }
+            self.save(j);
+        }
+    }
+
+    fn side_role(&self, j: usize) -> &'static str {
+        let t = &self.threads[j];
+        if t.meta.parent.is_none() {
+            "main"
+        } else if t.meta.lane.is_some() {
+            "subagent"
+        } else if t.delegated.is_some() || t.meta.helper {
+            "helper"
+        } else {
+            "side"
+        }
+    }
+
+    fn side_state(&self, j: usize) -> &'static str {
+        let t = &self.threads[j];
+        if !t.approvals.is_empty() {
+            "waiting on approval"
+        } else if t.busy || t.starting {
+            "working"
+        } else if t.meta.done.is_some() {
+            "archived"
+        } else if t.stopped {
+            "stopped"
+        } else if !t.queue.is_empty() {
+            "queued"
+        } else {
+            "idle"
+        }
+    }
+
+    /// Resolve a target chat inside the caller's room family (`root_of(i)`).
+    fn resolve_side_target(&self, i: usize, a: &serde_json::Value, for_send: bool) -> Result<usize, String> {
+        let root = self.root_of(i);
+        let id = a["id"].as_u64().or_else(|| a["id"].as_str().and_then(|s| s.trim().parse().ok()));
+        let j = match id {
+            Some(tid) => self.idx(tid).ok_or_else(|| format!("no chat with id {tid}; call side_list to see chats in this room family"))?,
+            None if i != root => root,
+            None => return Err("id is required when called from the main chat; call side_list to see side chat ids".into()),
+        };
+        if self.root_of(j) != root {
+            return Err(format!("chat {} is not in this room family; call side_list to see chats you can access", self.threads[j].meta.id));
+        }
+        if for_send {
+            if j == i {
+                return Err("cannot send a message to yourself".into());
+            }
+            if self.threads[j].meta.lane.is_some() {
+                return Err("cannot message an internal subagent lane; message the chat that owns it instead".into());
+            }
+        }
+        Ok(j)
+    }
+
+    fn side_list_text(&self, i: usize) -> String {
+        let root = self.root_of(i);
+        let root_id = self.threads[root].meta.id;
+        let caller_id = self.threads[i].meta.id;
+        let mut members = vec![root];
+        members.extend((0..self.threads.len()).filter(|&j| self.threads[j].meta.parent == Some(root_id)));
+        let sides: Vec<usize> = members.iter().copied().filter(|&j| j != root && self.threads[j].meta.lane.is_none()).collect();
+        let working = sides.iter().filter(|&&j| self.side_state(j) == "working").count();
+        let waiting = sides.iter().filter(|&&j| self.side_state(j) == "waiting on approval").count();
+        let mut out = format!(
+            "{} side chat{}{} beside \"{}\"",
+            sides.len(),
+            if sides.len() == 1 { "" } else { "s" },
+            if sides.is_empty() {
+                String::new()
+            } else {
+                format!(" ({working} working, {waiting} waiting)")
+            },
+            self.threads[root].meta.title
+        );
+        for j in members {
+            let t = &self.threads[j];
+            let role = self.side_role(j);
+            let me = if t.meta.id == caller_id { " (you)" } else { "" };
+            let model = t.meta.model.as_deref().map(|m| format!(" on {m}")).unwrap_or_default();
+            let branch = t.meta.branch.as_deref().map(|b| format!(" · branch {b}")).unwrap_or_default();
+            let edits = if t.touched.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} file{} touched", t.touched.len(), if t.touched.len() == 1 { "" } else { "s" })
+            };
+            let last = Self::last_said(&t.blocks, false)
+                .or_else(|| Self::last_said(&t.blocks, true))
+                .map(|s| format!(" · last: {}", crate::integrations::redact(&s)))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n- id {} [{role}{me}] \"{}\" · {}{model} · {}{branch}{edits}{last}",
+                t.meta.id,
+                t.meta.title,
+                t.meta.kind.name(),
+                self.side_state(j),
+            ));
+        }
+        out
+    }
+
+    fn side_read_text(&mut self, i: usize, a: &serde_json::Value) -> Result<String, String> {
+        let j = self.resolve_side_target(i, a, false)?;
+        self.ensure_loaded(j);
+        let limit = a["limit"].as_u64().unwrap_or(12).clamp(1, 40) as usize;
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        let include_tools = a["include_tools"].as_bool().unwrap_or(true);
+        let role = self.side_role(j);
+        let state = self.side_state(j);
+        let t = &self.threads[j];
+        let model = t.meta.model.as_deref().map(|m| format!(" on {m}")).unwrap_or_default();
+        let branch = t.meta.branch.as_deref().unwrap_or("none");
+        let mut lines = vec![format!(
+            "[{role}] \"{}\" (id {}) · {}{model} · {state} · branch {branch} · cwd {}",
+            t.meta.title,
+            t.meta.id,
+            t.meta.kind.name(),
+            t.meta.cwd.display()
+        )];
+        if let Some(ask) = t.approvals.front() {
+            lines.push(format!("Waiting on approval: {}", provider::one_line(&ask.title, 160)));
+        }
+        if !t.touched.is_empty() {
+            let files: Vec<String> = t.touched.iter().take(20).map(|(p, _, _)| p.clone()).collect();
+            let extra = t.touched.len().saturating_sub(files.len());
+            lines.push(format!(
+                "Files touched ({}): {}{}",
+                t.touched.len(),
+                files.join(", "),
+                if extra > 0 { format!(" (+{extra} more)") } else { String::new() }
+            ));
+        }
+        if !t.trace.proofs.is_empty() {
+            let proofs: Vec<String> = t
+                .trace
+                .proofs
+                .iter()
+                .map(|p| {
+                    let st = match p.end {
+                        crate::trace::End::Ok => if p.stale { "stale pass" } else { "pass" },
+                        crate::trace::End::Failed => "failed",
+                        crate::trace::End::Live => "running",
+                        crate::trace::End::Unsure => "unsure",
+                    };
+                    format!("{}: {st} ({})", p.name, provider::one_line(&p.cmd, 60))
+                })
+                .collect();
+            lines.push(format!("Checks: {}", proofs.join(" · ")));
+        }
+        let mut entries = Vec::new();
+        for b in &t.blocks {
+            let e = match b {
+                Block::User(s) => Some(format!("user: {}", provider::one_line(s, 360))),
+                Block::Assistant(s) => Some(format!("assistant: {}", provider::one_line(s, 500))),
+                Block::Error(s) => Some(format!("error: {}", provider::one_line(s, 260))),
+                Block::Notice(s) if !permission_notice(s) => Some(format!("note: {}", provider::one_line(s, 220))),
+                Block::Tool { title, detail, state, output, .. } if include_tools => {
+                    let st = match state {
+                        ToolState::Running => "running",
+                        ToolState::Ok => "ok",
+                        ToolState::Failed => "failed",
+                    };
+                    let head = output.lines().next().unwrap_or("").trim();
+                    let extra = if head.is_empty() { String::new() } else { format!(" -> {}", provider::one_line(head, 120)) };
+                    Some(format!("tool [{st}] {} {}{extra}", title, provider::one_line(detail, 120)))
+                }
+                _ => None,
+            };
+            if let Some(line) = e {
+                entries.push(crate::integrations::redact(&line));
+            }
+        }
+        let total = entries.len();
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(limit);
+        lines.push(format!("Transcript (showing {}-{} of {total}):", if end > start { start + 1 } else { 0 }, end));
+        for e in &entries[start..end] {
+            lines.push(format!("  {e}"));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    fn side_send_now(&mut self, room: ThreadId, args: &serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let Some(i) = self.idx(room) else {
+            return json!({"error": "this room is gone"});
+        };
+        let msg = args["message"].as_str().unwrap_or("").trim().to_string();
+        if msg.is_empty() {
+            return json!({"error": "message is empty"});
+        }
+        let j = match self.resolve_side_target(i, args, true) {
+            Ok(j) => j,
+            Err(e) => return json!({"error": e}),
+        };
+        let steer = args["steer"].as_bool().unwrap_or(false);
+        let from_role = self.side_role(i);
+        let from_id = self.threads[i].meta.id;
+        let from_title = self.threads[i].meta.title.clone();
+        let to_role = self.side_role(j);
+        let to_id = self.threads[j].meta.id;
+        let to_title = self.threads[j].meta.title.clone();
+        let notice = format!("from {from_role} \"{from_title}\" (id {from_id}): {}", provider::one_line(&msg, 120));
+        let framed = format!("(Message from {from_role} chat \"{from_title}\", id {from_id}. You can reply with side_send id {from_id} or inspect it with side_read id {from_id}.)\n\n{msg}");
+        let busy = self.threads[j].busy || self.threads[j].starting;
+        let how = if busy && steer {
+            self.threads[j].push(Block::Notice(notice));
+            self.send_steer(j, framed, Vec::new());
+            "steered into its running turn"
+        } else if busy {
+            self.threads[j].push(Block::Notice(format!("queued · {notice}")));
+            self.threads[j].queue.push((framed, Vec::new()));
+            self.save(j);
+            "queued for its next turn"
+        } else {
+            self.send_kiln(j, notice, framed);
+            "sent and started a turn"
+        };
+        if self.focus != j {
+            self.threads[j].unread = true;
+        }
+        self.threads[i].push(Block::Notice(format!("sent to {to_role} \"{to_title}\" ({how})")));
+        self.save(i);
+        json!({"text": format!("Message {how} in {to_role} \"{to_title}\" (id {to_id}).")})
+    }
+
+    /// Send on the messages a stop left on hold, in their order.
+    pub(crate) fn release(&mut self, i: usize) {
+        let Some(t) = self.threads.get_mut(i).filter(|t| t.held > 0) else { return };
+        t.held = 0;
+        if !t.busy && !t.queue.is_empty() {
+            let (text, images) = t.queue.remove(0);
+            self.send_prompt(i, text, images);
+        }
     }
 
     fn deliver_prompt(&mut self, i: usize, text: String) {
@@ -15737,6 +16372,9 @@ impl App {
                         t.open = (0..t.blocks.len()).filter(|&k| k != block).collect();
                     } else if !t.open.remove(&block) {
                         t.open.insert(block);
+                    }
+                    if self.motion_ok && matches!(t.blocks.get(block), Some(Block::Thinking(_))) {
+                        t.mind.turn(block, t.open.contains(&block));
                     }
                 }
             }
@@ -17425,6 +18063,22 @@ pub fn image_paths(s: &str) -> Vec<String> {
 
 /// Where the list of attached files starts in a prompt.
 const ATTACHED: &str = "\n\nAttached file";
+/// What a tool hears when the person has stopped the turn it belongs to.
+const STOPPED: &str = "The person stopped this turn. Don't call more tools; wait for their next message.";
+
+/// Whether a question is kiln's own (for its tools, its kernel or a hand-off), not the agent's.
+fn kiln_asks(token: &serde_json::Value) -> bool {
+    ["kiln_tool", "kiln_python", "kiln_delegate"].iter().any(|k| token.get(k).is_some())
+}
+
+/// The person's own words, without the list of files kiln added for the agent. Words that happen to look
+/// like that list, in a pasted log for example, stay.
+fn own_words(text: &str, files: &[String]) -> String {
+    if files.iter().all(|p| is_image(p)) {
+        return text.to_string();
+    }
+    text.rsplit_once(ATTACHED).map_or(text, |(s, _)| s).to_string()
+}
 
 /// A picture the agents take as an image attachment.
 pub fn is_image(p: &str) -> bool {
@@ -18312,6 +18966,10 @@ mod tests {
             new_open: false,
             hits: Vec::new(),
             pointer: None,
+            thought_rows: Vec::new(),
+            thought_under: None,
+            thought_warm: (None, None, Instant::now()),
+            musing: false,
             scene_pin: None,
             scenery: false,
             weather: None,
@@ -18395,6 +19053,7 @@ mod tests {
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
             update_available: None,
+            update_checked_at: Instant::now(),
             update_stage: None,
             update_at: None,
             update_preview: false,
@@ -21325,6 +21984,20 @@ index 111..222 100644
             assets: Vec::new(),
         }));
         assert_eq!(app.update_available.as_ref().map(|r| r.version.as_str()), Some("0.2.0"));
+        assert!(app.flash.as_ref().is_some_and(|(m, _)| m.contains("kiln v0.2.0 is available")));
+        let st = app.remote_state();
+        assert_eq!(st["update"]["version"], "0.2.0");
+        assert_eq!(st["update"]["updating"], false);
+
+        // Same version does not re-flash.
+        app.flash = None;
+        app.on_msg(Msg::UpdateAvailable(crate::update::ReleaseInfo {
+            tag: "v0.2.0".into(),
+            version: "0.2.0".into(),
+            url: "https://example.com/v0.2.0".into(),
+            assets: Vec::new(),
+        }));
+        assert!(app.flash.is_none());
 
         app.slash("update preview");
         assert!(app.update_preview);
@@ -21335,6 +22008,17 @@ index 111..222 100644
         app.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Esc));
         assert!(app.update_stage.is_none());
         assert!(app.update_dismissed);
+        assert!(app.remote_state()["update"].is_null());
+
+        // A newer release un-dismisses and notifies again.
+        app.on_msg(Msg::UpdateAvailable(crate::update::ReleaseInfo {
+            tag: "v0.2.1".into(),
+            version: "0.2.1".into(),
+            url: "https://example.com/v0.2.1".into(),
+            assets: Vec::new(),
+        }));
+        assert!(!app.update_dismissed);
+        assert_eq!(app.remote_state()["update"]["version"], "0.2.1");
 
         app.on_msg(Msg::UpdateStage(crate::update::Stage::Done {
             version: "0.2.0".into(),
@@ -21849,6 +22533,263 @@ index 111..222 100644
             cmd_rx.try_recv(),
             Ok(Cmd::Answer { token, value }) if token == serde_json::json!(42) && value == serde_json::json!("allow_once")
         ));
+    }
+
+    #[tokio::test]
+    async fn allow_all_approves_every_waiting_permission_and_skips_questions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let mut t = Thread::new(test_meta(1, "Batch", None, None), Vec::new(), true);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.tx = Some(cmd_tx);
+        let ask = |tok: u64, allow: Option<serde_json::Value>| ApprovalReq {
+            token: serde_json::json!(tok),
+            title: format!("ask {tok}"),
+            detail: format!("d{tok}"),
+            choices: vec![
+                Choice { key: 'y', label: "allow".into(), value: serde_json::json!(true) },
+                Choice { key: 'n', label: "deny".into(), value: serde_json::json!(false) },
+            ],
+            allow,
+        };
+        t.approvals.push_back(ask(1, Some(serde_json::json!(true))));
+        t.approvals.push_back(ask(2, Some(serde_json::json!(true))));
+        app.threads.push(t);
+        assert!(can_allow_all(&app.threads[0]));
+        assert!(app.answer_at(0, 'Y'));
+        assert!(app.threads[0].approvals.is_empty());
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Answer { token, .. }) if token == serde_json::json!(1)));
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Answer { token, .. }) if token == serde_json::json!(2)));
+
+        // If any waiting item is a non-permission question (allow: None), 'Y' must not approve all.
+        app.threads[0].approvals.push_back(ask(3, Some(serde_json::json!(true))));
+        app.threads[0].approvals.push_back(ask(4, None));
+        assert!(!can_allow_all(&app.threads[0]));
+        assert!(!app.answer_at(0, 'Y'));
+        assert_eq!(app.threads[0].approvals.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn auth_failure_resumes_after_login_and_cancelled_login_clears_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let mut t = Thread::new(test_meta(1, "Auth", None, None), Vec::new(), true);
+        t.meta.kind = Kind::Claude;
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.tx = Some(cmd_tx);
+        t.resumable = true;
+        app.threads.push(t);
+
+        assert!(is_auth_error("Please run `claude auth login` first"));
+        assert!(is_auth_error("401 Unauthorized"));
+        assert!(!is_auth_error("exit code 1: test failed"));
+
+        // Turn fails because user is signed out -> prompt is saved for resume.
+        app.send_as(0, "fix the bug".into(), Vec::new(), None);
+        app.on_agent(1, AgentEvent::Error("Not logged in. Please run `claude auth login`.".into()));
+        app.on_agent(1, AgentEvent::TurnDone { usage: None });
+        assert_eq!(app.threads[0].login_retry.as_ref().map(|p| p.0.as_str()), Some("fix the bug"));
+
+        // Cancelled login clears retry so it cannot take over a later login or turn.
+        app.cancel_login_retry("claude");
+        assert!(app.threads[0].login_retry.is_none());
+
+        // Another signed-out failure followed by a successful login resumes automatically.
+        app.send_as(0, "finish the refactor".into(), Vec::new(), None);
+        app.on_agent(1, AgentEvent::Error("authentication failed".into()));
+        app.on_agent(1, AgentEvent::TurnDone { usage: None });
+        assert_eq!(app.threads[0].login_retry.as_ref().map(|p| p.0.as_str()), Some("finish the refactor"));
+        app.resume_after_login("claude");
+        assert!(app.threads[0].login_retry.is_none());
+        assert!(app.threads[0].busy);
+        assert!(app.threads[0].blocks.iter().any(|b| matches!(b, Block::Notice(s) if s.contains("signed back in"))));
+    }
+
+    #[tokio::test]
+    async fn stale_generation_and_duplicate_turn_done_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let mut t = Thread::new(test_meta(1, "Gen", None, None), Vec::new(), true);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.tx = Some(cmd_tx);
+        t.generation = 2;
+        app.threads.push(t);
+
+        // Stale event from generation 1 must not mutate generation 2.
+        app.on_msg(Msg::Routed(1, 1, AgentEvent::TextDelta("stale worker output".into())));
+        assert!(app.threads[0].blocks.is_empty());
+
+        // Current generation starts a turn, then emits TurnDone twice: summary logged once.
+        app.send_as(0, "do work".into(), Vec::new(), None);
+        app.on_msg(Msg::Routed(1, 2, AgentEvent::TextDelta("done".into())));
+        app.on_msg(Msg::Routed(1, 2, AgentEvent::TurnDone { usage: None }));
+        let notices_after_first = app.threads[0].blocks.iter().filter(|b| matches!(b, Block::Notice(_))).count();
+        app.on_msg(Msg::Routed(1, 2, AgentEvent::TurnDone { usage: None }));
+        let notices_after_second = app.threads[0].blocks.iter().filter(|b| matches!(b, Block::Notice(_))).count();
+        assert_eq!(notices_after_first, 1);
+        assert_eq!(notices_after_second, 1);
+    }
+
+    #[tokio::test]
+    async fn finished_subagent_does_not_wake_parent_waiting_on_human() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let mut t = Thread::new(test_meta(1, "Parent", None, None), Vec::new(), true);
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        t.tx = Some(cmd_tx);
+        t.approvals.push_back(ApprovalReq {
+            token: serde_json::json!(99),
+            title: "waiting on human".into(),
+            detail: "confirm".into(),
+            choices: vec![Choice { key: 'y', label: "allow".into(), value: serde_json::json!(true) }],
+            allow: Some(serde_json::json!(true)),
+        });
+        app.threads.push(t);
+        app.delegs.insert(7, Deleg {
+            room: 1,
+            kind: Kind::Codex,
+            task: "check".into(),
+            model: None,
+            effort: None,
+            title: None,
+            state: DState::Done,
+            thread: None,
+            text: "all good".into(),
+            delivered: false,
+            worker: None,
+            shared: false,
+        });
+
+        assert!(!app.wake(1), "must not wake parent while human approval is pending");
+        assert!(!app.delegs[&7].delivered);
+
+        app.threads[0].approvals.clear();
+        assert!(app.wake(1), "wakes once approval is cleared");
+        assert!(app.delegs[&7].delivered);
+    }
+
+    #[tokio::test]
+    async fn one_time_approval_does_not_grant_standing_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let t = Thread::new(test_meta(1, "Perm", None, None), Vec::new(), true);
+        app.threads.push(t);
+
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        app.tool_wait.insert(1, (1, "bash".into(), serde_json::json!({"command": "echo ok"}), tx1));
+        app.tool_answer(1, &serde_json::json!(true));
+        assert!(!app.threads[0].allow_tools.contains("bash"), "one-time allow must not persist");
+
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        app.tool_wait.insert(2, (1, "bash".into(), serde_json::json!({"command": "echo ok"}), tx2));
+        app.tool_answer(2, &serde_json::json!("always"));
+        assert!(app.threads[0].allow_tools.contains("bash"), "always must persist for this room");
+    }
+
+    #[tokio::test]
+    async fn side_chats_can_list_read_send_and_share_context_both_ways() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let mut main = Thread::new(test_meta(1, "Main", None, None), Vec::new(), true);
+        let (main_tx, _main_rx) = tokio::sync::mpsc::unbounded_channel();
+        main.tx = Some(main_tx);
+        main.blocks.push(Block::User("refactor parser".into()));
+        main.blocks.push(Block::Assistant("Updated parser.rs and ran tests.".into()));
+        main.touched.push(("src/parser.rs".into(), Kind::Claude, 0));
+        main.trace.proofs.push(crate::trace::Proof {
+            name: "Tests",
+            n: 1,
+            cmd: "cargo test".into(),
+            end: crate::trace::End::Ok,
+            stale: false,
+            tests: None,
+            ms: 100,
+            at: 1,
+        });
+
+        let mut side = Thread::new(test_meta(2, "Review", Some(1), None), Vec::new(), true);
+        let (side_tx, mut side_rx) = tokio::sync::mpsc::unbounded_channel();
+        side.tx = Some(side_tx);
+        side.meta.kind = Kind::Codex;
+
+        let mut other = Thread::new(test_meta(99, "Other project", None, None), Vec::new(), true);
+        other.blocks.push(Block::Assistant("secret other room".into()));
+
+        app.threads.push(main);
+        app.threads.push(side);
+        app.threads.push(other);
+
+        // side_list shows count and family members, never unrelated rooms.
+        let list = app.delegate(&serde_json::json!({"op": "side_list", "room": 1}))["text"].as_str().unwrap().to_string();
+        assert!(list.starts_with("1 side chat (0 working, 0 waiting) beside \"Main\""), "{list}");
+        assert!(list.contains("id 2 [side]") && list.contains("Review") && !list.contains("Other project"), "{list}");
+
+        // room_for_side includes main chat id, touched files, and tool hint on first message.
+        let ctx = app.room_for_side(1).unwrap();
+        assert!(ctx.contains("id 1") && ctx.contains("src/parser.rs") && ctx.contains("side_read"), "{ctx}");
+
+        // side_read from side chat defaults to main chat and includes files, proofs, and transcript.
+        let read_main = app.delegate(&serde_json::json!({"op": "side_read", "room": 2}))["text"].as_str().unwrap().to_string();
+        assert!(read_main.contains("[main] \"Main\" (id 1)") && read_main.contains("src/parser.rs") && read_main.contains("Tests: pass") && read_main.contains("refactor parser"), "{read_main}");
+
+        // Cross-family access is refused.
+        assert!(app.delegate(&serde_json::json!({"op": "side_read", "room": 1, "id": 99}))["error"].as_str().unwrap().contains("not in this room family"));
+        assert!(app.delegate(&serde_json::json!({"op": "side_read", "room": 1}))["error"].as_str().unwrap().contains("id is required"));
+
+        // report_main notifies open side chats; report_side notifies main with id and edit count.
+        app.report_main(0, 0);
+        assert!(app.threads[1].from_side.iter().any(|s| s.contains("Main chat \"Main\" (id 1)") && s.contains("1 file touched")));
+        app.threads[1].blocks.push(Block::Assistant("LGTM, one edge case left.".into()));
+        app.threads[1].touched.push(("src/edge.rs".into(), Kind::Codex, 0));
+        app.report_side(1, 0);
+        assert!(app.threads[0].from_side.iter().any(|s| s.contains("Side chat \"Review\" replied:") && s.contains("[id 2, 1 file touched]")));
+
+        // side_send from main to idle side chat asks first, then sends when approved.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(serde_json::json!({"op": "side_send", "room": 1, "id": 2, "message": "check edge case"}), tx));
+        assert_eq!(app.threads[0].approvals.len(), 1);
+        assert!(app.threads[0].approvals[0].detail.contains("To: side \"Review\" (id 2, codex)"));
+        assert!(app.answer_at(0, 'y'));
+        let rep = rx.await.unwrap();
+        assert!(rep["text"].as_str().unwrap().contains("sent and started a turn"), "{rep}");
+        assert!(matches!(side_rx.try_recv(), Ok(Cmd::Prompt { text, .. }) if text.contains("check edge case") && text.contains("from main chat \"Main\"")));
+
+        // Sending to a busy chat queues unless steer=true.
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        app.threads[0].allow_tools.insert("side_send".into());
+        app.on_msg(Msg::Delegate(serde_json::json!({"op": "side_send", "room": 1, "id": 2, "message": "follow up"}), tx2));
+        let rep2 = rx2.await.unwrap();
+        assert!(rep2["text"].as_str().unwrap().contains("queued for its next turn"), "{rep2}");
+        assert_eq!(app.threads[1].queue.len(), 1);
+    }
+
+    #[test]
+    fn show_media_accepts_images_gifs_and_videos_and_refuses_bad_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let mut t = Thread::new(test_meta(1, "Media", None, None), Vec::new(), true);
+        t.meta.cwd = tmp.path().to_path_buf();
+        app.threads.push(t);
+
+        let png = tmp.path().join("shot.png");
+        let gif = tmp.path().join("anim.gif");
+        let mp4 = tmp.path().join("clip.mp4");
+        let txt = tmp.path().join("notes.txt");
+        std::fs::write(&png, b"fake").unwrap();
+        std::fs::write(&gif, b"GIF89a").unwrap();
+        std::fs::write(&mp4, b"ftyp").unwrap();
+        std::fs::write(&txt, b"hello").unwrap();
+
+        assert!(app.delegate(&serde_json::json!({"op": "show_media", "room": 1, "path": "shot.png", "caption": "preview"}))["text"].as_str().unwrap().contains("image"));
+        assert!(app.delegate(&serde_json::json!({"op": "show_media", "room": 1, "path": "anim.gif"}))["text"].as_str().unwrap().contains("GIF"));
+        assert!(app.delegate(&serde_json::json!({"op": "show_media", "room": 1, "path": "clip.mp4"}))["text"].as_str().unwrap().contains("video"));
+        assert!(app.delegate(&serde_json::json!({"op": "show_media", "room": 1, "path": "notes.txt"}))["error"].as_str().unwrap().contains("unsupported"));
+        assert!(app.delegate(&serde_json::json!({"op": "show_media", "room": 1, "path": "missing.png"}))["error"].as_str().unwrap().contains("no file"));
+
+        let imgs = app.threads[0].blocks.iter().filter(|b| matches!(b, Block::Image(_))).count();
+        assert_eq!(imgs, 3);
+        assert!(app.threads[0].blocks.iter().any(|b| matches!(b, Block::Notice(s) if s == "preview")));
+        assert!(app.threads[0].blocks.iter().any(|b| matches!(b, Block::Notice(s) if s.contains("/video"))));
     }
 
     #[test]
@@ -22859,6 +23800,10 @@ pub(crate) fn kiln_label(name: &str) -> Option<&'static str> {
         "agent_start" => "hand off to",
         "agent_wait" => "waiting on helper",
         "side_chat" => "open side chat",
+        "side_list" => "list side chats",
+        "side_read" => "read side chat",
+        "side_send" => "message chat",
+        "show_media" => "show media",
         "todo_add" => "add todo",
         "todo_list" => "read todos",
         "todo_done" => "tick todo",
@@ -22868,6 +23813,7 @@ pub(crate) fn kiln_label(name: &str) -> Option<&'static str> {
         "write" => "Write",
         "edit" => "Edit",
         "bash" => "Bash",
+        "job" => "Background job",
         "grep" => "Grep",
         "glob" => "Glob",
         "ls" => "LS",
@@ -22883,6 +23829,26 @@ pub(crate) fn kiln_label(name: &str) -> Option<&'static str> {
 }
 
 /// kiln's own MCP tools under a person's words instead of `mcp__kiln__agent_start`.
+/// Whether every waiting approval is a permission request with a yes choice (`y`).
+pub(crate) fn can_allow_all(t: &Thread) -> bool {
+    t.approvals.len() > 1 && t.approvals.iter().all(|a| a.allow.is_some() && a.choices.iter().any(|c| c.key == 'y'))
+}
+
+/// True when an agent error means the user needs to sign in again.
+pub(crate) fn is_auth_error(e: &str) -> bool {
+    let low = e.to_ascii_lowercase();
+    low.contains("not logged in")
+        || low.contains("not signed in")
+        || low.contains("sign-in failed")
+        || low.contains("please run `") && low.contains("login")
+        || low.contains("once in a terminal to sign in")
+        || low.contains("token expired")
+        || low.contains("auth expired")
+        || low.contains("session expired") && low.contains("login")
+        || low.contains("authentication failed")
+        || low.contains("401 unauthorized")
+}
+
 fn kiln_tool_label(title: String, detail: String) -> (String, String) {
     let Some(name) = kiln_name_in(&title, &detail) else {
         return (title, detail);

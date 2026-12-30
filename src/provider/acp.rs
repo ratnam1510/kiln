@@ -137,6 +137,10 @@ async fn run_proc(
                         // other ACP agents take the same call as a follow-up in the open turn.
                         // Steer does not take the standing prompt; the first real prompt still can.
                         (Some(s), false) => {
+                            // The turn it was meant for has just ended: this begins one of its own.
+                            if !prompt_open(&pending) {
+                                emit.send(AgentEvent::TurnOpened);
+                            }
                             let text = prepend_standing(&mut standing, &mut extra, text, true);
                             let m = send_req(&mut pending, "session/prompt",
                                 json!({"sessionId":s,"prompt":prompt(&text, &images, can_image)}), Purpose::Steer);
@@ -153,6 +157,13 @@ async fn run_proc(
                         }
                         if let Some(s) = &session {
                             p.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":s}})).await?;
+                        }
+                        // Corrections held for the turn that was stopped must not begin another one.
+                        later.clear();
+                        if !queued.is_empty() {
+                            // Still starting: the prompt never left kiln.
+                            queued.clear();
+                            emit.send(AgentEvent::TurnDone { usage: None });
                         }
                     }
                     Cmd::StopProc(_) | Cmd::StopLane(_) => {}
@@ -1249,6 +1260,8 @@ mod own_tool_tests {
                 ev => panic!("expected Ready fresh, got {ev:?}"),
             }
             tx.send(Cmd::Steer { text: "nudge".into(), images: Vec::new() }).unwrap();
+            // Nothing was running, so it begins a turn, and says so.
+            assert!(matches!(agent_event(&mut events).await, AgentEvent::TurnOpened));
             tx.send(Cmd::Prompt { text: "hello".into(), images: Vec::new() }).unwrap();
             assert!(matches!(agent_event(&mut events).await, AgentEvent::ApprovalGone));
             assert!(matches!(agent_event(&mut events).await, AgentEvent::TurnDone { .. }));

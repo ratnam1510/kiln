@@ -1,6 +1,6 @@
 // The conversation: Markdown, replies that arrive a few words at a time, and between them what the
 // agent did, one line for each step with the fact that came of it.
-import { field, grow, lamp, light, mood, settle, share, still, stir, strip, swap, wake } from "./dots.js";
+import { CHART, field, grow, lamp, lie, light, mood, settle, share, still, stir, strip, swap, thought, tween, unfold, wake, warm } from "./dots.js";
 import { picture } from "./net.js";
 
 export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -186,7 +186,7 @@ export class Talk {
   constructor(el, mind, moved, chosen) {
     this.el = el; this.mind = mind; this.moved = moved; this.chosen = chosen; this.items = new Map(); this.hand = new Map(); this.timer = setInterval(() => this.time(), 500);
     mind.innerHTML = `<div class="mind"><span class="ic">${lamp("think")}</span><div><p><span class="now"></span><i class="num"></i></p><canvas class="mf" aria-hidden="true"></canvas><small></small></div></div>`;
-    this.watched = new Set();
+    this.watched = new Set(); this.settled = new Set();
     [this.word, this.tock, this.field, this.line] = [mind.querySelector(".now"), mind.querySelector("i.num"), mind.querySelector("canvas.mf"), mind.querySelector("small")];
     this.field.addEventListener("gone", () => { if (!this.live && !this.leaving) this.rest(); });
   }
@@ -301,7 +301,19 @@ export class Talk {
     const me = it.el.querySelector(".me");
     if (b.text.length > 900 || b.text.split("\n").length > 14) { me.classList.add("long"); me.insertAdjacentHTML("afterend", `<button class="more" type="button">Show all</button>`); }
   }
-  image(it, g) { it.el.innerHTML = `<span class="ic">${icon("clip")}</span><div class="body"><img class="pic" alt="${esc(g.blocks[0].name)}" data-n="${g.blocks[0].n}"></div>`; this.pictures(it); }
+  image(it, g) {
+    const b = g.blocks[0];
+    if (b.video) {
+      it.el.innerHTML = `<span class="ic">${icon("play")}</span><div class="body"><video class="pic" controls playsinline preload="metadata" aria-label="${esc(b.name)}" src="/api/image/${this.room.id}?n=${b.n}"></video></div>`;
+      return;
+    }
+    if (!b.picture) {
+      it.el.innerHTML = `<span class="ic">${icon("clip")}</span><div class="body"><span class="chip">${icon("clip")}${esc(b.name)}</span></div>`;
+      return;
+    }
+    it.el.innerHTML = `<span class="ic">${icon("clip")}</span><div class="body"><img class="pic" alt="${esc(b.name)}" data-n="${b.n}"></div>`;
+    this.pictures(it);
+  }
   pictures(it) { for (const i of it.el.querySelectorAll("img[data-n]")) picture(this.room.id, i.dataset.n).then((u) => { i.src = u; i.onload = () => this.moved?.(); }, (e) => { if (e?.offline || e?.asleep) { const c = Object.assign(document.createElement("span"), { className: "chip later", textContent: "Image loads when your computer wakes" }); c.dataset.n = i.dataset.n; c.dataset.name = i.alt; i.replaceWith(c); return; } i.replaceWith(Object.assign(document.createElement("span"), { className: "chip", textContent: "This image is no longer there" })); }); }
   /** The line is back: fetch what could not be fetched. */
   retry() { for (const it of this.items.values()) { const l = it.el.querySelectorAll(".later"); for (const c of l) { const i = Object.assign(new Image(), { className: "pic", alt: c.dataset.name }); i.dataset.n = c.dataset.n; c.replaceWith(i); } if (l.length) this.pictures(it); } }
@@ -344,7 +356,9 @@ export class Talk {
       const mark = r.of.map((b) => { const s = this.info(b.n); return `${b.sig}${s ? `.${s.ms}.${s.l}.${s.end}` : ""}`; }).join() + now;
       if (!e) { e = this.row(); it.rows.set(n, e); it.box.append(e.el); if (!fresh) { e.of = r.of; this.draw(e, r.of, now); e.mark = mark; grow(e.el, 300); return; } }
       if (e.mark === mark) return;
-      e.mark = mark; this.draw(e, r.of, now);
+      e.mark = mark;
+      // A thought joined by what it led to becomes one line with it, and eases into that.
+      if (e.bars && r.of.length > 1 && !fresh) { tween(e.el, () => this.draw(e, r.of, now)); if (!still.matches) e.line.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, easing: "ease-out" }); } else this.draw(e, r.of, now);
     });
     // Once you have said something new, the work before it folds to one line that keeps its shape.
     const foldable = old && runs.length > 3, tools = g.blocks.filter((b) => b.kind === "tool");
@@ -374,6 +388,7 @@ export class Talk {
     if (e.line.classList.contains("plain")) return;
     e.shown = on; if (on) this.fill(e);
     e.box.classList.toggle("shut", !on); e.box.inert = !on; e.line.classList.toggle("on", on); e.line.setAttribute("aria-expanded", on);
+    if (e.bars) { if (on) this.lay(e); e.el.classList.toggle("open", on); e.line.classList.remove("landing"); if (!on) warm(e.bars, null); unfold(e.bars, on); }
     if (byHand) this.chosen?.(e.of.map((b) => b.n), on, e.of.length === 1 ? e.of[0] : null);
   }
 
@@ -386,6 +401,7 @@ export class Talk {
       e.line.className = `ev ${cls} ${e.shown ? "on" : ""}`;
     };
     e.live.replaceChildren();
+    if (e.bars && (now || of.length > 1 || of[0].kind !== "thinks")) { e.bars.remove(); e.bars = e.html = e.filled = null; e.el.classList.remove("thought-step", "open"); e.in.replaceChildren(); }
     if (of.length > 1) {
       const tools = of.filter((b) => b.kind === "tool"), cur = of.at(-1), ms = of.reduce((n, b) => n + (this.info(b.n)?.ms || 0), 0);
       if (now && (cur.kind === "thinks" || cur.state === "running")) {
@@ -405,7 +421,7 @@ export class Talk {
     e.subs = null;
     if (b.kind === "note") { line(`<i class="pip faint"></i>`, esc(plain(b.text)), "", "", "plain aside"); return; }
     if (b.kind === "thinks") {
-      line(now ? lamp("think") : icon("spark"), now ? "Thinking" : "Thought", "", took, now ? "live" : "dim");
+      if (now) line(lamp("think"), "Thinking", "", took, "live"); else this.thought(e, b, took);
       if (e.shown) this.fill(e);
       return;
     }
@@ -426,6 +442,32 @@ export class Talk {
     if (run) this.watched.add(b.n); else if (this.watched.has(b.n) && !e.landed) { e.landed = true; e.line.classList.add("landed"); }
     if (e.shown) this.fill(e);
   }
+  /** A finished thought: a small chart of it, that opens into its steps. */
+  thought(e, b, took) {
+    const label = took ? `Thought for ${took}` : "Thought";
+    if (!e.bars) {
+      e.html = null; e.el.classList.add("thought-step"); e.el.classList.toggle("open", !!e.shown);
+      e.line.className = `ev think-pill ${e.shown ? "on" : ""}`; e.line.setAttribute("aria-expanded", !!e.shown);
+      e.line.innerHTML = `<span class="tp-label"><span></span><svg class="i tp-chev" aria-hidden="true"><use href="#down"/></svg></span>`;
+      e.bars = Object.assign(document.createElement("canvas"), { className: "th" }); e.bars.setAttribute("aria-hidden", "true"); e.el.prepend(e.bars);
+      const landed = this.watched.has(b.n) && !this.settled.has(b.n) && !e.shown; this.settled.add(b.n);
+      thought(e.bars, profile(b.text), landed && this.field); e.shape = b.sig;
+      if (landed && !still.matches) { e.line.classList.add("landing"); e.line.firstChild.onanimationend = () => e.line.classList.remove("landing"); }
+      if (e.shown) unfold(e.bars, true);
+      new ResizeObserver(() => { if (e.bars?.isConnected && e.shown) this.lay(e); }).observe(e.in);
+    } else if (e.shape !== b.sig) { e.shape = b.sig; thought(e.bars, profile(b.text)); }
+    const words = e.line.querySelector(".tp-label > span"); if (words.textContent !== label) words.textContent = label;
+  }
+  /** Set the bars down the side of the steps they belong to. */
+  lay(e) {
+    const panel = e.in.querySelector(".thought-panel"); if (!panel || !panel.offsetHeight) return;
+    const top = panel.offsetTop, high = panel.offsetHeight, n = Math.max(6, Math.round((high - 12) / 7)), steps = [...panel.children], key = `${top}|${high}|${steps.length}`;
+    if (e.laid === key) return; e.laid = key;
+    const ends = steps.map((s) => s.offsetTop + s.offsetHeight);
+// Every bar has a place to go: in a short thought several share one, in a long one they split.
+    const m = Math.max(n, CHART);
+    lie(e.bars, Array.from({ length: m }, (_, i) => { const y = 6 + (Math.floor(i * n / m) + .5) * (high - 12) / n; return { b: Math.floor(i * CHART / m), y: top + y, seg: Math.max(0, ends.findIndex((v) => y <= v)) }; }), top + high);
+  }
   tests(e, [done, total, failed], now) {
     if (!e.dots) { e.dots = document.createElement("div"); e.dots.className = "tests"; e.dots.innerHTML = `<canvas class="fd" role="img"></canvas><small></small>`; }
     e.live.append(e.dots);
@@ -442,7 +484,7 @@ export class Talk {
       return;
     }
     const b = e.of[0]; if (e.filled === b.sig) return; e.filled = b.sig;
-    if (b.kind === "thinks") { e.in.innerHTML = `<div class="thought prose">${markdown(b.text.trim())}</div>`; return; }
+    if (b.kind === "thinks") { e.in.innerHTML = renderThoughtPanel(b.text); e.laid = null; wireThoughtHover(e.in, e.bars); if (e.shown) this.lay(e); return; }
     const out = (b.output || "").replace(/\s+$/, ""), tail = out.split("\n").slice(-60).join("\n");
     e.in.innerHTML = `${b.detail && (b.detail.includes("\n") || b.detail.length > 60) ? `<pre class="out cmd" tabindex="0">${esc(b.detail)}</pre>` : ""}${tail ? `<pre class="out" tabindex="0">${/^@@ /m.test(tail) ? patch(tail) : esc(tail)}</pre>` : b.state === "running" ? "" : `<p class="out none">No output</p>`}`;
   }
@@ -456,6 +498,46 @@ export class Talk {
   }
 }
 const patch = (s) => s.split("\n").map((l) => `<span class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : l.startsWith("@@") ? "at" : ""}">${esc(l) || " "}</span>`).join("\n");
+
+/* ---- a thought, in steps --------------------------------------------------- */
+function splitThoughts(raw) {
+  const clean = (raw || "").trim();
+  if (!clean) return [{ title: "Thought", detail: "" }];
+  let parts = clean.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 1) {
+    const sents = clean.replace(/\s+/g, " ").match(/[^.!?]+[.!?]+(?=\s|$)|[^.!?]+$/g) || [clean];
+    if (sents.length >= 3) {
+      parts = [];
+      for (let i = 0; i < sents.length; i += Math.ceil(sents.length / Math.min(4, sents.length))) {
+        parts.push(sents.slice(i, i + Math.ceil(sents.length / Math.min(4, sents.length))).join(" ").trim());
+      }
+    }
+  }
+  return parts.map((p) => {
+    const flat = p.replace(/^#{1,6}\s+/, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim();
+    const nl = flat.indexOf("\n");
+    if (nl > 0 && nl <= 72) return { title: flat.slice(0, nl).trim(), detail: flat.slice(nl + 1).replace(/\s+/g, " ").trim() };
+    const m = flat.match(/^([^.!?:]{4,68}[.!?:])\s+(.+)$/s);
+    if (m) return { title: m[1].replace(/[.:]$/, ""), detail: m[2].replace(/\s+/g, " ").trim() };
+    return { title: flat.length > 72 ? `${flat.slice(0, 70).trimEnd()}…` : flat, detail: flat.length > 72 ? flat : "" };
+  });
+}
+/** The shape of a thought: how long its words run, from beginning to end, evened out. */
+function profile(text) {
+  const words = (text || "").split(/\s+/).filter(Boolean).map((w) => Math.min(12, w.length)), at = (i) => words[Math.max(0, Math.min(words.length - 1, i))] || 1;
+  const raw = Array.from({ length: CHART }, (_, i) => at(Math.floor((i + .5) / CHART * words.length)));
+  const even = raw.map((_, i) => [1, 2, 3, 2, 1].reduce((n, k, j) => n + k * raw[Math.max(0, Math.min(CHART - 1, i + j - 2))], 0) / 9), low = Math.min(...even), span = Math.max(...even) - low;
+  return even.map((v, i) => { const edge = Math.min(1, .55 + Math.min(i, CHART - 1 - i) * .12); return Math.max(2, Math.round((3 + 7 * (span > .4 ? (v - low) / span : .5 + .4 * Math.sin(i * .5))) * edge)); });
+}
+function renderThoughtPanel(text) {
+  return `<div class="thought-panel">${splitThoughts(text).map((s, i) => `<div class="tp-row" data-seg="${i}" style="--i:${Math.min(i, 9)}"><b>${esc(s.title)}</b>${s.detail ? `<p>${esc(s.detail)}</p>` : ""}</div>`).join("")}</div>`;
+}
+function wireThoughtHover(el, bars) {
+  const panel = el.querySelector(".thought-panel"); let was = null;
+  const set = (row) => { if (row === was) return; was?.classList.remove("hot"); row?.classList.add("hot"); was = row; warm(bars, row ? +row.dataset.seg : null); };
+  panel.onpointerover = (ev) => set(ev.target.closest(".tp-row"));
+  panel.onpointerleave = () => set(null);
+}
 
 /* ---- a diff, file by file ------------------------------------------------- */
 export function files(text) {

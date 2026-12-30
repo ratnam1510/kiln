@@ -326,7 +326,7 @@ impl App {
     }
 
     /// Every room, and what a new one can be.
-    fn remote_state(&self) -> Value {
+    pub(super) fn remote_state(&self) -> Value {
         let rooms: Vec<Value> = self.threads.iter().map(|t| {
             let m = &t.meta;
             let (land, seed) = crate::scene::for_room(m.id);
@@ -352,12 +352,16 @@ impl App {
             "dir": folder_name(&self.cwd),
             "git": crate::git::root(&self.cwd).is_some(),
             // The page is newer or older than kiln at times: this says which panels kiln can fill.
-            "pages": 2,
+            "pages": 3,
             // A room can be moved to another agent's model. An older kiln would give the name to the agent it has.
             "switch": true,
             "todos": self.todos.iter().filter(|t| !t.done).count(),
             "cards": self.cards_json(),
             "note": self.web_note.as_ref().map(|(n, s)| json!({ "n": n, "text": s })),
+            "update": self.update_available.as_ref().filter(|_| !self.update_dismissed).map(|r| json!({
+                "version": r.version,
+                "updating": self.updating,
+            })),
         })
     }
 
@@ -377,6 +381,7 @@ impl App {
             "busy": t.busy, "starting": t.starting, "auto": self.auto_of(i), "helper": m.lane.is_some(),
             "asks": asks,
             "queue": t.queue.iter().map(|(s, im)| json!({ "text": clip_text(s, 600), "images": im.len() })).collect::<Vec<_>>(),
+            "held": t.held.min(t.queue.len()), "turn": t.turn_no,
             "plan": t.plan,
             "changes": t.live, "context": t.ctx, "usage": t.usage, "quota": t.quota,
             "drive": t.meta.drive.as_ref().map(drive_json), "standing": self.threads[self.root_of(i)].meta.standing.is_some(),
@@ -424,26 +429,34 @@ impl App {
             }
             "unqueue" => {
                 let n = a["n"].as_u64().unwrap_or(u64::MAX) as usize;
-                let q = &mut self.threads[i].queue;
-                if n >= q.len() {
+                let t = &mut self.threads[i];
+                if n >= t.queue.len() {
                     return fail("That message was already sent.");
                 }
-                let (text, _) = q.remove(n);
+                let (text, _) = t.queue.remove(n);
+                t.held -= usize::from(n < t.held);
                 return json!({ "ok": true, "text": text });
             }
             "stop" => {
                 let t = &mut self.threads[i];
-                if t.busy {
-                    if let Some(tx) = &t.tx {
-                        let _ = tx.send(Cmd::Interrupt);
-                    }
-                    t.interrupting = true;
-                    t.queue.clear();
-                    if let Some(k) = self.kernels.get(&id) {
-                        k.interrupt();
-                    }
+                // Over a slow line a stop can arrive when the turn it was meant for is long over.
+                if a["turn"].as_u64().is_some_and(|n| n != t.turn_no) || !t.busy {
+                    return json!({ "ok": true, "room": id, "late": true });
                 }
-                self.cancel_bash_for(id);
+                if let Some(tx) = &t.tx {
+                    let _ = tx.send(Cmd::Interrupt);
+                }
+                t.interrupting = true;
+                // Stop does not throw away what you wrote: it waits until you send it on.
+                t.held = t.queue.len();
+                if let Some(k) = self.kernels.get(&id) {
+                    k.interrupt();
+                }
+                self.stop_waiting(i);
+                self.cancel_waiting_bash(id);
+            }
+            "release" => {
+                self.release(i);
             }
             "answer" => {
                 // Answer the question that was on screen, not whichever is first by the time this arrives.
@@ -611,7 +624,12 @@ fn after_utf16(s: &str, n: usize) -> Option<&str> {
 fn block_json(t: &Thread, n: usize) -> Value {
     let mut v = match &t.blocks[n] {
         Block::User(s) => json!({ "kind": "user", "text": s }),
-        Block::Image(p) => json!({ "kind": "image", "name": folder_name(Path::new(p)), "picture": is_image(p) }),
+        Block::Image(p) => {
+            let ext = Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let video = crate::video::is_video_ext(&ext);
+            let gif = ext == "gif";
+            json!({ "kind": "image", "name": folder_name(Path::new(p)), "picture": is_image(p), "video": video, "gif": gif })
+        }
         Block::Assistant(s) => json!({ "kind": "says", "text": s }),
         Block::Thinking(s) => json!({ "kind": "thinks", "text": s }),
         Block::Tool { title, detail, state, output, .. } => {
@@ -770,6 +788,93 @@ mod tests {
         let m = &app.threads[0].meta;
         assert_eq!((m.kind.name(), m.model.as_deref(), m.effort.as_deref()), (other, Some("far"), None));
         assert!(app.threads[0].handoff.as_ref().is_some_and(|h| h.contains("hi")), "the conversation comes along");
+    }
+
+    #[tokio::test]
+    async fn stopping_takes_back_every_question_and_holds_the_queue() {
+        let mut app = room(vec![Block::User("hi".into())]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[0].tx = Some(tx);
+        app.threads[0].busy = true;
+        app.threads[0].turn_no = 4;
+        let id = app.threads[0].meta.id;
+        let act = |app: &mut App, mut v: Value| { v["room"] = json!(id); app.remote_req(Req::Action(v)) };
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(json!({ "op": "bash", "room": id, "command": "rm x" }), reply));
+        assert_eq!(app.threads[0].approvals.len(), 1);
+        act(&mut app, json!({ "op": "queue", "text": "one" }));
+        act(&mut app, json!({ "op": "queue", "text": "two" }));
+        // A stop meant for an earlier turn does nothing to this one.
+        assert_eq!(act(&mut app, json!({ "op": "stop", "turn": 3 }))["late"], true);
+        assert!(rx.try_recv().is_err() && app.threads[0].approvals.len() == 1);
+
+        assert_eq!(act(&mut app, json!({ "op": "stop", "turn": 4 }))["ok"], true);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
+        assert!(app.threads[0].approvals.is_empty(), "nothing is left to allow by mistake");
+        assert!(answer.await.unwrap()["error"].as_str().unwrap().contains("stopped this turn"));
+        // Whatever the agent still tries before it hears is refused, not asked.
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        app.on_msg(Msg::Delegate(json!({ "op": "write", "room": id, "path": "a", "content": "b" }), reply));
+        assert!(answer.await.unwrap()["error"].is_string() && app.threads[0].approvals.is_empty());
+
+        act(&mut app, json!({ "op": "queue", "text": "after the stop" }));
+        app.on_agent(id, AgentEvent::TurnDone { usage: None });
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Prompt { text, .. }) if text == "after the stop"), "words written after the stop go on");
+        assert_eq!(app.remote_room(0)["held"], 2);
+        app.on_agent(id, AgentEvent::TurnDone { usage: None });
+        assert!(rx.try_recv().is_err(), "the held ones wait for you");
+        // An end that comes twice starts nothing.
+        app.on_agent(id, AgentEvent::TurnDone { usage: None });
+        assert!(rx.try_recv().is_err());
+        act(&mut app, json!({ "op": "release" }));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Prompt { text, .. }) if text == "one"));
+        app.on_agent(id, AgentEvent::TurnDone { usage: None });
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Prompt { text, .. }) if text == "two"));
+    }
+
+    #[tokio::test]
+    async fn a_correction_that_begins_its_own_turn_can_be_stopped() {
+        let mut app = room(vec![Block::User("hi".into())]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.threads[0].tx = Some(tx);
+        app.threads[0].busy = true;
+        let id = app.threads[0].meta.id;
+        app.remote_req(Req::Action(json!({ "op": "send", "room": id, "text": "wait, not that" })));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Steer { .. })));
+        // The turn had ended by the time it arrived; the agent takes it as a new one.
+        app.on_agent(id, AgentEvent::TurnDone { usage: None });
+        assert!(!app.threads[0].busy);
+        app.on_agent(id, AgentEvent::TurnOpened);
+        assert!(app.threads[0].busy);
+        let turn = app.remote_room(0)["turn"].clone();
+        app.remote_req(Req::Action(json!({ "op": "stop", "room": id, "turn": turn })));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Interrupt)));
+        app.on_agent(id, AgentEvent::TurnDone { usage: None });
+        assert!(!app.threads[0].busy);
+        // At the start of an ordinary turn it changes nothing.
+        app.threads[0].busy = true;
+        let n = app.threads[0].turn_no;
+        app.on_agent(id, AgentEvent::TurnOpened);
+        assert_eq!(app.threads[0].turn_no, n);
+    }
+
+    #[tokio::test]
+    async fn time_spent_waiting_for_you_is_not_the_agents() {
+        let mut app = room(vec![Block::User("hi".into())]);
+        let id = app.threads[0].meta.id;
+        let t = &mut app.threads[0];
+        t.busy = true;
+        t.sent_at = Instant::now().checked_sub(Duration::from_secs(60));
+        t.push(Block::Tool { id: "a".into(), title: "Bash".into(), detail: "x".into(), state: ToolState::Running, output: String::new() });
+        t.took[1].at = unix_ms() - 50_000;
+        t.waits.push((unix_ms() - 45_000, unix_ms() - 5_000));
+        t.turn_from = 1;
+        app.on_agent(id, AgentEvent::ToolEnd { id: "a".into(), ok: true, output: String::new() });
+        let ms = app.threads[0].took[1].ms;
+        assert!((9_000..12_000).contains(&ms), "{ms}");
+        app.on_agent(id, AgentEvent::TurnDone { usage: None });
+        let said = app.threads[0].blocks.iter().rev().find_map(|b| match b { Block::Notice(s) => Some(s.clone()), _ => None }).unwrap();
+        assert!(said.contains("for 20s"), "{said}");
     }
 
     #[tokio::test]

@@ -156,9 +156,12 @@ pub fn says_met(reply: &str) -> bool {
 /// so "ask codex to…" or "open an agy side chat" works without naming a tool.
 pub const KILN_HINT: &str = "You are running inside kiln, which lets the user work with several coding agents \
 they are signed in to (claude, codex, agy and others). Through the kiln tools you can hand a task to another agent \
-and get its answer back (agent_start; kiln sends you the reply when it finishes), and open a side chat or fork of this conversation on any \
-agent for the user (side_chat). When the user asks you to ask, have, use, get a second opinion from, or open a \
-chat with another agent, use these tools; don't do that agent's part yourself. \
+and get its answer back (agent_start; kiln sends you the reply when it finishes), open a side chat or fork of this conversation on any \
+agent for the user (side_chat), and coordinate with this room's main chat and side chats (side_list shows counts, ids, agents and states; \
+side_read inspects context, files touched, proofs and recent transcript; side_send messages another chat in this room family). \
+Use show_media to display images, GIFs, or videos inline in both the terminal and web UI. \
+When the user asks you to ask, have, use, get a second opinion from, check on, message, or open a \
+chat with another agent or side chat, use these tools; don't do that agent's part yourself. \
 When the user wants to connect, set up or check GitHub, Linear, Slack or their MCP servers, use the connect tool: \
 kiln collects keys in a hidden field, so never ask for a key or token in chat.";
 
@@ -218,7 +221,7 @@ pub fn system_with_harness(
         "Your tools are kiln's (MCP server `kiln`):\n\
 - `read` a file (with line numbers), `ls` a folder, `glob` for paths, `grep` for text. Prefer these over bash for looking around.\n\
 - `edit` replaces one exact, unique piece of text in a file; `write` creates or overwrites a whole file. Read a file before you edit it and copy the old text exactly, including indentation.\n\
-- `bash` runs a command in the project folder and returns its exit code and output. Use it to build, test and run things, not to read or edit files.\n\
+- `bash` runs a command in the project folder and returns its exit code and output. Use it to build, test and run things, not to read or edit files. A command that outlasts its timeout is not killed: it becomes a background job, and `job` waits for it by number. Never poll in a loop.\n\
 - Independent read-only calls can go together in one step; do that to save time.\n\
 - kiln asks the person before `edit`, `write` and `bash` unless they gave this room full access. If they decline, don't retry the same thing: ask what they want instead."
     } else {

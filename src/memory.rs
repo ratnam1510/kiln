@@ -488,7 +488,7 @@ fn store_memory_doc(path: &Path, doc: &MemoryDoc) -> anyhow::Result<()> {
     }
     let text = serialize_memory_doc(doc);
     if text.len() > MAX_MEMORY_BYTES {
-        bail!("memory is {} bytes, over the {MAX_MEMORY_BYTES} byte cap", text.len());
+        bail!("{}. Shorten or remove an entry first.", crate::tools::over("the memory with this entry", text.len(), MAX_MEMORY_BYTES, "bytes"));
     }
     atomic_write(path, text.as_bytes(), 0o600)
 }
@@ -838,7 +838,7 @@ fn write_new_skill(path: &Path, slug: &str, draft: &SkillDraft) -> anyhow::Resul
 fn write_skill_doc(path: &Path, doc: &SkillDoc) -> anyhow::Result<()> {
     let text = serialize_skill_md(doc);
     if text.len() > MAX_SKILL_BYTES {
-        bail!("skill is {} bytes, over the {MAX_SKILL_BYTES} byte cap", text.len());
+        bail!("{}.", crate::tools::over("the skill", text.len(), MAX_SKILL_BYTES, "bytes"));
     }
     atomic_write(path, text.as_bytes(), 0o600)
 }
@@ -1188,7 +1188,7 @@ mod tests {
 
         let before = std::fs::read(&path).unwrap();
         let err = upsert_memory_at(data, &scope, "big", &"x".repeat(MAX_MEMORY_BYTES)).unwrap_err();
-        assert!(err.to_string().contains("8192"), "{err}");
+        assert!(err.to_string().contains("over the limit of 8,192"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_no_tmp(data);
 
@@ -1517,7 +1517,7 @@ Inspect input.
 
         let too_big = "x".repeat(MAX_SKILL_BYTES);
         let err = create_skill_at(&config, &scope, "huge", &draft(&too_big)).unwrap_err();
-        assert!(err.to_string().contains("32768"), "{err}");
+        assert!(err.to_string().contains("over the limit of 32,768"), "{err}");
         assert!(!config.join("skills/huge/SKILL.md").exists());
 
         create_skill_at(&config, &scope, "small", &draft("ok body")).unwrap();
@@ -1532,7 +1532,7 @@ Inspect input.
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("32768"), "{err}");
+        assert!(err.to_string().contains("over the limit of 32,768"), "{err}");
         assert_eq!(std::fs::read(config.join("skills/small/SKILL.md")).unwrap(), before);
         assert_no_tmp(dir.path());
     }

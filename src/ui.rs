@@ -42,6 +42,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.explorer.preview_area = None;
     app.video_area = None;
     app.hits.clear();
+    app.settle_pointer();
     app.sel_regions.clear();
     app.todo_caret = None;
     if let Some(sf) = &mut app.side_file {
@@ -2325,7 +2326,13 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
     }
     // A finished stretch of work folds to one step line. Thoughts and permission
     // lines belong to that stretch. A click opens it.
-    let plan = fold_plan(t);
+    let mut plan = fold_plan(t);
+    let warm = app.thought_warm;
+    let warmth = |k: usize| {
+        let on = if app.motion_ok { (warm.2.elapsed().as_secs_f32() / crate::thought::WARM_S).min(1.0) } else { 1.0 };
+        [(warm.0, on), (warm.1, 1.0 - on)].into_iter().filter_map(|(at, v)| at.filter(|a| (a.0, a.1) == (i, k) && v > 0.0).map(|a| (a.2, v))).collect::<Vec<_>>()
+    };
+    let mused = move_thoughts(t, &mut plan, app.motion_ok, warmth);
     for (k, f) in plan.iter().enumerate() {
         t.refold(k, f.sig());
     }
@@ -2433,6 +2440,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
         let lines = t.lines(k, width, streaming, |b| render_fold(b, &plan[k], width, pal, hue, spine), |s| md::render(s, width as usize, pal));
         // Only the visible slice of the block is touched.
         let (j0, j1) = (start.saturating_sub(line_no).min(h), (end - line_no).min(h));
+        let mut pointed = None;
         for j in j0..j1 {
             if j >= gap {
                 if let Some(l) = lines.get(j - gap) {
@@ -2447,7 +2455,16 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
                     }
                 }
             }
-            if j == gap && plan[k].folds() {
+            if let (Fold::Think { open, look }, true) = (&plan[k], j >= gap) {
+                let row = Rect::new(body.x + margin, y, width, 1);
+                app.thought_rows.push(row);
+                if !open || j == gap {
+                    app.hits.push((row, Hit::Fold { room: i, block: k }));
+                }
+                if app.pointer.is_some_and(|(px, py)| row.contains((px, py).into())) {
+                    pointed = Some((j - gap, *open && look.p.is_none()));
+                }
+            } else if j == gap && plan[k].folds() {
                 app.hits.push((Rect::new(body.x + margin, y, width, 1), Hit::Fold { room: i, block: k }));
             }
             if reply && j >= gap && lines.get(j - gap).is_some_and(|l| md::is_code(l, pal)) {
@@ -2477,8 +2494,13 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             }
             y += 1;
         }
+        if let (Some((row, open)), Block::Thinking(text)) = (pointed, &t.blocks[k]) {
+            let step = if open { crate::thought::step_of_row(text, width as usize, if spine { 0 } else { 2 }, pal, row) } else { None };
+            app.thought_under = Some((i, k, step.unwrap_or(crate::thought::NAME)));
+        }
         line_no += h;
     }
+    app.musing |= mused.is_some_and(|k| (first_drawn..=last_drawn).contains(&k));
     if first_drawn != usize::MAX {
         t.evict(first_drawn.saturating_sub(64)..last_drawn + 64);
     }
@@ -2492,7 +2514,7 @@ fn draw_pane(buf: &mut Buffer, r: Rect, app: &mut App, i: usize, active: bool, m
             buf.set_string(sx, ly, SPIN[(step % 8) as usize], Style::new().fg(pal.beacon));
             shimmer(buf, tx, ly, &word, step, pal);
             if !t.queue.is_empty() {
-                let q = format!("· {} queued", t.queue.len());
+                let q = if t.held > 0 && !t.busy { format!("· {} on hold", t.queue.len()) } else { format!("· {} queued", t.queue.len()) };
                 buf.set_string(tx + word.width() as u16 + 2, ly, q, Style::new().fg(pal.dim));
             }
         }
@@ -2623,7 +2645,9 @@ enum Fold {
     Repeat(usize),
     Hide,
     Head { n: usize, summary: String, failed: usize, open: bool, repeat: usize },
-    Think { open: bool },
+    Think { open: bool, look: crate::thought::Look },
+    /// The thought being had now, at a moment of its field.
+    Muse { t: f32, grown: f32, ripple: Option<f32> },
 }
 
 impl Fold {
@@ -2631,7 +2655,8 @@ impl Fold {
         match self {
             Fold::Show => 0,
             Fold::Hide => 1,
-            Fold::Think { open } => 2 + *open as u64,
+            Fold::Think { open, look } => 2 + *open as u64 + (look.sig() << 8),
+            Fold::Muse { t, .. } => 7 + ((t.to_bits() as u64) << 8),
             Fold::Head { n, failed, open, repeat, .. } => {
                 4 + *open as u64
                     + ((*n as u64) << 8)
@@ -2719,6 +2744,40 @@ fn apply_groups_at(plan: &mut [Fold], idxs: &[usize], groups: &[(usize, usize)],
     }
 }
 
+/// Put each thought where its motion has it now. Returns the block of the one being had.
+fn move_thoughts(t: &mut crate::app::Thread, plan: &mut [Fold], motion: bool, warm: impl Fn(usize) -> Vec<(usize, f32)>) -> Option<usize> {
+    let last = plan.len().checked_sub(1)?;
+    let had = t.mind.live.take();
+    if t.busy && matches!(plan[last], Fold::Show) && let Block::Thinking(text) = &t.blocks[last] {
+        if !motion {
+            return None;
+        }
+        let (_, since) = had.filter(|h| h.0 == last).unwrap_or((last, std::time::Instant::now()));
+        let said = text.bytes().filter(|b| matches!(b, b'.' | b'!' | b'?' | b'\n')).count();
+        if said > t.mind.said && had.is_some() && t.mind.ripple.is_none_or(|r| r.elapsed().as_secs_f32() > 0.8) {
+            t.mind.ripple = Some(std::time::Instant::now());
+        }
+        t.mind.said = said;
+        t.mind.live = Some((last, since));
+        let ripple = t.mind.ripple.map(|r| r.elapsed().as_secs_f32()).filter(|r| *r < 3.2);
+        let at = since.elapsed().as_secs_f32();
+        plan[last] = Fold::Muse { t: at, grown: at / 1.1, ripple };
+        return Some(last);
+    }
+    if let Some((k, since)) = had.filter(|_| motion) {
+        t.mind.ripple = None;
+        t.mind.land = Some((k, std::time::Instant::now(), since.elapsed().as_secs_f32()));
+    }
+    for (k, f) in plan.iter_mut().enumerate() {
+        let Fold::Think { open, look } = f else { continue };
+        look.ms = t.took.get(k).map_or(0, |k| k.ms);
+        look.p = t.mind.opening(k, *open);
+        look.warm = warm(k);
+        look.land = t.mind.land.filter(|l| l.0 == k && !*open).map(|(_, at, from)| (at.elapsed().as_secs_f32(), from)).filter(|l| l.0 < crate::thought::LAND_S);
+    }
+    None
+}
+
 fn fold_plan(t: &crate::app::Thread) -> Vec<Fold> {
     let n = t.blocks.len();
     let open = |k: usize| t.open_all || t.open.contains(&k);
@@ -2745,7 +2804,7 @@ fn fold_work(plan: &mut [Fold], blocks: &[Block], a: usize, end: usize, busy: bo
     if idxs.is_empty() {
         for i in a..end {
             if matches!(blocks[i], Block::Thinking(_)) && !(busy && i + 1 == blocks.len()) {
-                plan[i] = Fold::Think { open: open(i) };
+                plan[i] = Fold::Think { open: open(i), look: Default::default() };
             }
         }
         return;
@@ -2776,7 +2835,7 @@ fn fold_work(plan: &mut [Fold], blocks: &[Block], a: usize, end: usize, busy: bo
     if head_tools == 0 {
         for i in a..end {
             if matches!(blocks[i], Block::Thinking(_)) && !(busy && i + 1 == blocks.len()) {
-                plan[i] = Fold::Think { open: open(i) };
+                plan[i] = Fold::Think { open: open(i), look: Default::default() };
             }
         }
         apply_groups_at(plan, &idxs, &groups, 0, groups.len());
@@ -2796,7 +2855,7 @@ fn fold_work(plan: &mut [Fold], blocks: &[Block], a: usize, end: usize, busy: bo
         apply_groups_at(plan, &idxs, &groups, 1, tail_group);
         for i in a..tail_block {
             if i != head_at && matches!(blocks[i], Block::Thinking(_)) {
-                plan[i] = Fold::Think { open: open(i) };
+                plan[i] = Fold::Think { open: open(i), look: Default::default() };
             }
         }
     } else {
@@ -2809,7 +2868,7 @@ fn fold_work(plan: &mut [Fold], blocks: &[Block], a: usize, end: usize, busy: bo
     apply_groups_at(plan, &idxs, &groups, tail_group, groups.len());
     for i in tail_block..end {
         if matches!(blocks[i], Block::Thinking(_)) && !(busy && i + 1 == blocks.len()) {
-            plan[i] = Fold::Think { open: open(i) };
+            plan[i] = Fold::Think { open: open(i), look: Default::default() };
         }
     }
 }
@@ -2839,38 +2898,55 @@ fn render_fold(b: &Block, f: &Fold, width: u16, pal: &Pal, hue: Color, spine: bo
             }
             out
         }
-        Fold::Think { open } => {
+        Fold::Think { open, look } => {
             let Block::Thinking(text) = b else { return render_block(b, width, pal, hue, spine) };
-            let st = Style::new().fg(pal.dim).add_modifier(Modifier::ITALIC);
-            let words = text.split_whitespace().count();
-            if !*open {
-                let flat = one_line(text, 100_000);
-                let tag = format!("  {words} words");
-                let room = w.saturating_sub(lead.width() + 2 + tag.width());
-                return vec![Line::from(vec![
-                    Span::styled(format!("{lead}▸ "), Style::new().fg(pal.dim)),
-                    Span::styled(fit(flat.trim(), room), st),
-                    Span::styled(tag, Style::new().fg(pal.haze)),
-                ])];
-            }
-            let mut out = vec![Line::from(vec![
-                Span::styled(format!("{lead}▾ "), Style::new().fg(pal.dim)),
-                Span::styled(format!("{words} words · fold"), Style::new().fg(pal.haze)),
-            ])];
-            for para in text.split('\n') {
-                if para.trim().is_empty() {
-                    out.push(Line::default());
-                    continue;
-                }
-                let spans = vec![Span::styled(para.trim_end().to_string(), st)];
-                out.extend(md::wrap(&spans, w.saturating_sub(2), Span::styled("  ", st), Span::styled("  ", st)));
-            }
-            while out.last().is_some_and(|l| l.spans.is_empty()) {
-                out.pop();
-            }
-            out
+            crate::thought::render(text, *open, look, w, lead, pal)
+        }
+        Fold::Muse { t, grown, ripple } => {
+            let Block::Thinking(text) = b else { return render_block(b, width, pal, hue, spine) };
+            thinking(text, w, pal, *t, *grown, *ripple)
         }
     }
+}
+
+fn thinking(text: &str, w: usize, pal: &Pal, t: f32, grown: f32, ripple: Option<f32>) -> Vec<Line<'static>> {
+    crate::thought::live(text, w, pal, t, grown, ripple, |s, w| tail(&one_line(s, 100_000), w))
+}
+
+/// Cached compact inline preview lines for image/GIF blocks inside the transcript.
+fn inline_media_lines(path: &str, width: usize, bg: Color) -> Vec<Line<'static>> {
+    use std::sync::{Mutex, OnceLock};
+    if !crate::app::is_image(path) {
+        return Vec::new();
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= 16 * 1024 * 1024 => m,
+        _ => return Vec::new(),
+    };
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let max_w = width.clamp(12, 56);
+    let key = (path.to_string(), mtime, max_w);
+    type Cache = std::collections::HashMap<(String, u64, usize), Vec<Line<'static>>>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return hit;
+    }
+    let under = match bg {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => [24, 24, 26],
+    };
+    let lines = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| crate::pic::Pic::decode_at(&bytes, under, crate::pic::max_side()))
+        .map(|pic| pic.for_terminal().fit_lines_in(max_w, 16, false))
+        .unwrap_or_default();
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() > 24 {
+        g.clear();
+    }
+    g.insert(key, lines.clone());
+    lines
 }
 
 fn pad_to(mut l: Line<'static>, w: usize, st: Style) -> Line<'static> {
@@ -2906,17 +2982,18 @@ fn render_block_repeat(b: &Block, repeat: usize, width: u16, pal: &Pal, hue: Col
             Block::Image(path) => {
                 let name = path.rsplit('/').next().unwrap_or(path);
                 let size = std::fs::metadata(path).map(|m| human_bytes(m.len())).unwrap_or_else(|_| "missing".into());
-                vec![Line::from(vec![
+                let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                let hint = if crate::video::is_video_ext(&ext) { " · /video to play" } else { "" };
+                let mut out = vec![Line::from(vec![
                     Span::styled(format!(" {} ", attach_icon(name)), Style::new().fg(pal.on_light).bg(hue)),
-                    Span::styled(format!(" {} ", fit(name, w.saturating_sub(14))), Style::new().fg(pal.ink)),
-                    Span::styled(size, Style::new().fg(pal.dim)),
-                ])]
+                    Span::styled(format!(" {} ", fit(name, w.saturating_sub(14 + hint.len()))), Style::new().fg(pal.ink)),
+                    Span::styled(format!("{size}{hint}"), Style::new().fg(pal.dim)),
+                ])];
+                out.extend(inline_media_lines(path, w, pal.ground));
+                out
             }
             Block::Assistant(text) => md::render(text, w, pal),
-            Block::Thinking(text) => {
-                let flat = one_line(text, 100_000);
-                vec![Line::from(Span::styled(tail(&flat, w), Style::new().fg(pal.dim).add_modifier(Modifier::ITALIC)))]
-            }
+            Block::Thinking(text) => thinking(text, w, pal, crate::thought::STILL, 1.0, None),
             Block::Tool { title, detail, state, output, .. } => {
                 // The verb leads in full ink so a column of tools scans as actions;
                 // what it touched follows, quieter.
@@ -2981,22 +3058,19 @@ fn render_block_repeat(b: &Block, repeat: usize, width: u16, pal: &Pal, hue: Col
         Block::Image(path) => {
             let name = path.rsplit('/').next().unwrap_or(path);
             let size = std::fs::metadata(path).map(|m| human_bytes(m.len())).unwrap_or_else(|_| "missing".into());
-            vec![Line::from(vec![
+            let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            let hint = if crate::video::is_video_ext(&ext) { " · /video to play" } else { "" };
+            let mut out = vec![Line::from(vec![
                 Span::raw("  "),
                 Span::styled(format!(" {} ", attach_icon(name)), Style::new().fg(pal.on_light).bg(hue)),
-                Span::styled(format!(" {} ", fit(name, w.saturating_sub(16))), Style::new().fg(pal.ink)),
-                Span::styled(size, Style::new().fg(pal.dim)),
-            ])]
+                Span::styled(format!(" {} ", fit(name, w.saturating_sub(16 + hint.len()))), Style::new().fg(pal.ink)),
+                Span::styled(format!("{size}{hint}"), Style::new().fg(pal.dim)),
+            ])];
+            out.extend(inline_media_lines(path, w, pal.ground));
+            out
         }
         Block::Assistant(text) => md::render(text, w, pal),
-        Block::Thinking(text) => {
-            let flat = one_line(text, 100_000);
-            let room = w.saturating_sub(12);
-            vec![Line::from(vec![
-                Span::styled("∴ thinking ", Style::new().fg(pal.dim)),
-                Span::styled(tail(&flat, room), Style::new().fg(pal.dim).add_modifier(Modifier::ITALIC)),
-            ])]
-        }
+        Block::Thinking(text) => thinking(text, w, pal, crate::thought::STILL, 1.0, None),
         Block::Tool { title, detail, state, output, .. } => {
             let (g, c) = match state {
                 ToolState::Running => ("◌", pal.beacon),
@@ -3065,9 +3139,17 @@ fn draw_welcome(buf: &mut Buffer, r: Rect, app: &mut App, pal: &Pal) {
     // Masthead: the name, where you are, nothing else.
     buf.set_string(x, y, "kiln", base.add_modifier(Modifier::BOLD));
     if let Some(rel) = app.update_available.as_ref().filter(|_| !app.update_dismissed) {
-        let badge = format!("↑ v{}", rel.version);
+        let full = format!("↑ update to v{}", rel.version);
+        let short = format!("↑ v{}", rel.version);
         let bx = x + 6;
-        if bx + badge.width() as u16 + 14 < x + w {
+        let badge = if bx + full.width() as u16 + 14 < x + w {
+            Some(full)
+        } else if bx + short.width() as u16 + 14 < x + w {
+            Some(short)
+        } else {
+            None
+        };
+        if let Some(badge) = badge {
             buf.set_string(bx, y, &badge, base.fg(pal.beacon).add_modifier(Modifier::BOLD));
             app.hits.push((Rect::new(bx, y, badge.width() as u16, 1), Hit::Update));
         }
@@ -7940,7 +8022,11 @@ fn approval_lines(app: &App, i: usize, width: u16) -> Vec<Line<'static>> {
     }
     choices.push(Span::styled(" esc ", Style::new().fg(pal.ink).bg(pal.haze)));
     choices.push(Span::styled(" later", Style::new().fg(pal.dim)));
-    if t.approvals.len() > 1 {
+    if crate::app::can_allow_all(t) && !req.choices.iter().any(|c| c.key == 'Y') {
+        choices.push(Span::raw("   "));
+        choices.push(Span::styled(" Y ", on.add_modifier(Modifier::BOLD)));
+        choices.push(Span::styled(format!(" all {}", t.approvals.len()), Style::new().fg(pal.ink)));
+    } else if t.approvals.len() > 1 {
         choices.push(Span::styled(format!("   +{} waiting", t.approvals.len() - 1), Style::new().fg(pal.dim)));
     }
     out.push(Line::from(choices));
@@ -8033,7 +8119,7 @@ fn draw_rule(buf: &mut Buffer, r: Rect, app: &App, i: Option<usize>, live: bool,
     }
     if !t.queue.is_empty() {
         // "· 2 queued ×": click takes the last queued message back into the composer.
-        let q = format!("· {} queued ", t.queue.len());
+        let q = if t.held > 0 && !t.busy { format!("· {} on hold, ↵ sends ", t.queue.len()) } else { format!("· {} queued ", t.queue.len()) };
         buf.set_string(x, r.y, &q, st);
         let xx = x + q.width() as u16;
         buf.set_string(xx, r.y, " × ", Style::new().fg(pal.on_light).bg(pal.hue(&t.meta.kind)));
@@ -8299,9 +8385,16 @@ fn draw_hint(buf: &mut Buffer, r: Rect, app: &App, pal: &Pal, composer: bool) ->
     if composer {
         tail.push((" ⋯ ".into(), base.fg(pal.ink), key(KeyCode::Char('k'), ctrl)));
     }
-    if let Some(rel) = app.update_available.as_ref().filter(|_| (composer || app.threads.is_empty()) && !app.update_dismissed && r.width >= 90) {
+    if let Some(rel) = app.update_available.as_ref().filter(|_| (composer || app.threads.is_empty()) && !app.update_dismissed && r.width >= 36) {
+        let lbl = if r.width >= 96 {
+            format!(" ↑ update to v{} ", rel.version)
+        } else if r.width >= 58 {
+            format!(" ↑ v{} ", rel.version)
+        } else {
+            " ↑ ".into()
+        };
         tail.push((
-            format!(" ↑ v{} ", rel.version),
+            lbl,
             base.fg(pal.beacon).add_modifier(Modifier::BOLD),
             Hit::Update,
         ));
@@ -8488,6 +8581,13 @@ fn approval_hits(app: &App, i: usize, x: u16, y: u16, width: u16) -> Vec<(Rect, 
         cx = cx.saturating_add(w as u16 + 3);
     }
     push(cx, 11, Hit::Answer(i, '\u{1b}'));
+    if let Some(t) = app.threads.get(i) {
+        if crate::app::can_allow_all(t) && !req.choices.iter().any(|c| c.key == 'Y') {
+            cx = cx.saturating_add(11 + 3);
+            let label = format!("all {}", t.approvals.len());
+            push(cx, 3 + 1 + label.width(), Hit::Answer(i, 'Y'));
+        }
+    }
     hits
 }
 

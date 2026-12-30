@@ -74,6 +74,11 @@ pub enum AgentEvent {
     Approval(ApprovalReq),
     /// The agent itself resolved or withdrew an approval (e.g. turn interrupted).
     ApprovalGone,
+    /// It withdrew one question, named by its request id.
+    ApprovalDrop(serde_json::Value),
+    /// A turn began that nobody here started as one: a correction that arrived just as the last turn ended,
+    /// or the agent going on by itself.
+    TurnOpened,
     TurnDone { usage: Option<String> },
     /// Spend: `cost` is dollars added since the last report (API-equivalent);
     /// `tokens` is the thread's running token total, when the agent keeps one.

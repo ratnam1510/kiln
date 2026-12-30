@@ -4,7 +4,7 @@
 export const still = matchMedia("(prefers-reduced-motion: reduce)");
 const root = document.documentElement, $$ = (q, e = document) => e.querySelectorAll(q);
 let C = {};
-const ink = () => { const s = getComputedStyle(root); for (const k of ["t1", "t2", "t3", "hotd", "ok", "bad", "key", "look", "edit"]) C[k] = s.getPropertyValue(`--${k}`).trim(); };
+const ink = () => { const s = getComputedStyle(root); for (const k of ["t1", "t2", "t3", "hot", "hotd", "ok", "bad", "key", "look", "edit"]) C[k] = s.getPropertyValue(`--${k}`).trim(); };
 const T0 = performance.now(), clock = () => (performance.now() - T0) / 1000;
 
 /* ---- live marks ------------------------------------------------------------ */
@@ -52,15 +52,27 @@ function drawLamp(c, t) {
 
 /* ---- a mind at work ---------------------------------------------------------- */
 const ROWS = 7, frac = (v) => v - Math.floor(v), noise = (a, b) => frac(Math.sin(a * 127.1 + b * 311.7) * 43758.5453), bump = (d, w) => Math.exp(-(d * d) / (w * w));
-/** Thinking does not repeat itself: it wanders between these, one dissolving into the next. */
-const MUSE = [
-  (x, y, t) => .5 + .5 * Math.sin(x * .34 - t * 1.5 + Math.sin(y * .8 + t * .7) * 1.5) * Math.cos(y * .62 + x * .11 + t * .6),            // drift
-  (x, y, t) => { const a = 3 + 2.6 * Math.sin(x * .27 - t * 1.7), b = 3 + 2.6 * Math.sin(x * .27 - t * 1.7 + Math.PI); return Math.max(bump(y - a, .8), .62 * bump(y - b, .8), Math.floor(x + t * 2) % 5 === 0 && (y - a) * (y - b) < 0 ? .3 : 0); }, // two strands
-  (x, y, t, n) => { let v = 0; for (let k = 0; k < 3; k++) { const cx = n * (.5 + .42 * Math.sin(t * (.23 + k * .07) + k * 2.1)), cy = 3 + 2.4 * Math.sin(t * .5 + k * 1.7), d = Math.hypot(x - cx, (y - cy) * 1.25); v += .55 + .45 * Math.cos(d * .9 - t * 3) > .82 ? bump(d, 9) : .12 * bump(d, 9); } return Math.min(1, v); }, // rings that meet
-  (x, y, t) => { const r = 3 + 3.2 * Math.sin(x * .16 + t * .5) * Math.sin(x * .045 - t * .23); return y > 6 - Math.abs(r) && y < Math.abs(r) + .5 ? .35 + .65 * noise(x, y + Math.floor(t * 2.2)) : bump(y - 3, .7) * .5; }, // breath
-];
+/* Thinking: slow weather seen through an ordered dither, so shade turns from a sparse lattice to solid ink. Each cell eases across its own threshold. */
+const Q = 5, DEEP = 11, BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5], smooth = (v) => (v <= 0 ? 0 : v >= 1 ? 1 : v * v * (3 - 2 * v));
+const weather = (x, y, t) => (t *= 1.7, .54 + .24 * Math.sin(x * .19 + t * .55 + Math.sin(y * .5 + t * .4) * 1.2) + .2 * Math.sin(x * .083 - t * .31 + y * .27) + .13 * Math.sin(x * .43 + y * .62 + t * .8));
+const inked = (x, y, v) => smooth((v - (BAYER[(y & 3) * 4 + (x & 3)] + .5) / 16) / .09 + .5);
+function drawThink(g, w, t, alpha, grown, warm, waves) {
+  const n = Math.floor(w / Q) - 1, head = n * (1 - (1 - grown) ** 3), s = Q - 1;
+  g.fillStyle = C.t1;
+  for (let x = 0; x < n; x++) {
+    const near = head - x, lit = smooth(near / 3); g.globalAlpha = .06 * alpha * smooth(grown * 4 - x / n * 2); const faint = g.globalAlpha;
+    let wave = 0; for (const b of waves) wave = Math.max(wave, bump(n - x - b * n * .6, 7) * (1 - b / 3.2));
+    const lean = .06 * warm + .3 * wave - .34 * bump(near, 7);
+    for (let y = 0; y < DEEP; y++) {
+      const a = lit ? inked(x, y, weather(x, y, t) + lean) * lit : 0;
+      g.globalAlpha = Math.max(faint, a * .94 * alpha); g.fillRect(x * Q, y * Q, s, s);
+    }
+  }
+  // Now: the one warm column everything is written from.
+  g.fillStyle = C.hotd;
+  for (let y = 0; y < DEEP; y++) { g.globalAlpha = alpha * (.3 + .7 * smooth(.62 + .6 * Math.sin(y * .75 - t * 2.6))); g.fillRect(head * Q, y * Q, s, s); }
+}
 const MOOD = {
-  think(x, y, t, n) { const span = 8, k = Math.floor(t / span), f = Math.max(0, (t / span - k - .78) / .22), a = MUSE[k % 4](x, y, t, n); return f ? a * (1 - f) + MUSE[(k + 1) % 4](x, y, t, n) * f : a; },
   // Lines of a page, and the eye going over them.
   read(x, y, t, n) { const word = y % 2 === 0 && noise(Math.floor(x / 3.2) + Math.floor(t / 3.4) * 57, y) > .3 && noise(x, y) > .1, at = frac(t / 1.7 + (y >> 1) * .07) * (n + 16) - 8; return word ? .2 + .8 * bump(x - at, 5) : .3 * bump(x - at, 1.6); },
   // Lines being written, each with its own indent and length.
@@ -74,20 +86,27 @@ function drawMind(c, t) {
   if (still.matches && c._drew === `${rev}${m.mood}${w}`) return false;
   const p = 8, h = ROWS * p, n = Math.floor(w / p), g = paper(c, w, h), dt = Math.min(.1, t - (m.last ?? t)); m.last = t;
   m.heat = Math.max(0, m.heat - dt * (.25 + m.heat * .5)); m.clock += dt * (.75 + .85 * Math.min(1, m.heat)); m.waves = m.waves.filter((b) => t - b < 3.2);
-  const f = MOOD[m.mood] || MOOD.think, k = m.was ? Math.min(1, (t - m.since) / .6) : 1, old = k < 1 && MOOD[m.was], rise = Math.min(1, (t - m.born) / .7);
+  const k = m.was ? Math.min(1, (t - m.since) / .6) : 1, old = k < 1 && m.was, rise = Math.min(1, (t - m.born) / .7);
   // Leaving, every dot is drawn into the step it became.
   const go = m.gone ? Math.min(1, (t - m.gone) / .42) : 0, pull = go * go * (3 - 2 * go);
   const share = m.mood === "run" && m.usual ? Math.min(1, (Date.now() + skew - m.at) / m.usual) : 0;
   const at = still.matches ? 2.2 : m.clock;
-  for (let x = 0; x < n; x++) {
-    const side = Math.min(1, (x + 1.4) / 4, (n - x + .6) / 9), here = Math.max(0, Math.min(1, rise * 1.8 - x / n * .8)); if (!here) continue;
-    let wave = 0; for (const b of m.waves) wave = Math.max(wave, bump(x - (t - b) * 34, 3) * (1 - (t - b) / 3.2));
-    for (let y = 0; y < ROWS; y++) {
-      let v = f(x, y, at, n); if (old) v = old(x, y, at, n) * (1 - k) + v * k;
-      if (share) v = x / n < share ? .5 + .5 * v : .07 + v * .1; // how far along, by how long it took last time
-      v = Math.max(0, Math.min(1, v * (.62 + .38 * Math.min(1, m.heat)) + wave * .8));
-      const X = (x + .5) * p * (1 - pull) , Y = (y + .5) * p * (1 - pull) + h * .5 * pull;
-      dot(g, X, Y, p * (.17 + .2 * v), v > .93 && m.mood === "think" ? C.key : C.t1, (.05 + .9 * v * v) * side * here * (1 - pull * .9));
+  // Thinking has a grain of its own, so it is laid over the other field and the two dissolve, never swap.
+  const ease = k * k * (3 - 2 * k), muse = m.mood === "think" ? (old ? ease : 1) : old === "think" ? 1 - ease : 0;
+  m.warm = (m.warm ?? m.heat) + (m.heat - (m.warm ?? m.heat)) * (1 - Math.exp(-dt * 4));
+  if (muse) drawThink(g, w, at, muse * (1 - go) ** 3, still.matches ? 1 : Math.min(1, (t - m.born) / 1.1), Math.min(1, m.warm), m.waves.map((b) => t - b));
+  const f = MOOD[m.mood] || MOOD[old], was = f !== MOOD[old] && MOOD[old]; // the field that is not thinking, and what it comes from
+  if (f && muse < 1) {
+    for (let x = 0; x < n; x++) {
+      const side = Math.min(1, (x + 1.4) / 4, (n - x + .6) / 9), here = Math.max(0, Math.min(1, rise * 1.8 - x / n * .8)); if (!here) continue;
+      let wave = 0; for (const b of m.waves) wave = Math.max(wave, bump(x - (t - b) * 34, 3) * (1 - (t - b) / 3.2));
+      for (let y = 0; y < ROWS; y++) {
+        let v = f(x, y, at, n); if (was) v = was(x, y, at, n) * (1 - k) + v * k;
+        if (share) v = x / n < share ? .5 + .5 * v : .07 + v * .1; // how far along, by how long it took last time
+        v = Math.max(0, Math.min(1, v * (.62 + .38 * Math.min(1, m.heat)) + wave * .8));
+        const X = (x + .5) * p * (1 - pull) , Y = (y + .5) * p * (1 - pull) + h * .5 * pull;
+        dot(g, X, Y, p * (.17 + .2 * v), C.t1, (.05 + .9 * v * v) * side * here * (1 - pull * .9) * (1 - muse));
+      }
     }
   }
   g.globalAlpha = 1; c._drew = still.matches ? `${rev}${m.mood}${w}` : "";
@@ -225,6 +244,74 @@ function drawField(c, t) {
 }
 export function field(c, f) { c._f = f; const w = c.clientWidth; if (w) c.style.height = `${plot(w, Math.ceil(f.total / share(f.total))).h}px`; wake(); }
 
+/* ---- a thought, once it is had ------------------------------------------------ */
+// The same bars throughout: the field packs into a small chart, and opened, each bar leaves the baseline in turn, swings round and lies down beside what was thought.
+const U = 3.5, CELL = 3, HIGH = 10, TOP = 2.5, GATHER = .78;
+export const CHART = 28;
+const mid = (a) => (a < .5 ? 4 * a * a * a : 1 - (2 - 2 * a) ** 3 / 2);
+function gathering(c, w) {
+  const N = Math.floor(w / U), at = c._gat, out = [];
+  for (let b = 0; b < CHART; b++) {
+    const from = Math.floor(b * N / CHART), to = Math.floor((b + 1) * N / CHART), all = [];
+    for (let x = from; x < to; x++) for (let y = 0; y < HIGH; y++) all.push({ x, y, a: x === N - 1 ? 1 : inked(x, y, weather(x, y, at)), hot: x === N - 1 });
+    all.sort((p, q) => Math.round(q.a) - Math.round(p.a) || q.y - p.y || p.x - q.x);
+    all.forEach((p, i) => { p.b = b; p.keep = i < c._bars[b]; p.r = p.keep ? i : i % c._bars[b]; p.wait = p.x / N * .36 + (HIGH - p.y) * .004; out.push(p); });
+  }
+  return out;
+}
+function drawThought(c, t) {
+  const w = c.clientWidth; if (!c._bars || !w) return false;
+  const dt = Math.min(.05, t - (c._last ?? t)); c._last = t;
+  const want = c._open ? 1 : 0; let p = c._p ?? want;
+  if (still.matches) p = want; else if (p !== want) p = want ? Math.min(1, p + dt / .74) : Math.max(0, p - dt / .56);
+  c._p = p;
+  const since = c._born == null ? 9 : t - c._born, packing = since < GATHER && !p && !still.matches; if (!packing && c._born != null && since >= GATHER) c._born = c._cells = null;
+  const rows = c._rows || [], hot = c._hot ??= []; let warming = false;
+  for (let i = 0; i < rows.length; i++) { const to = p === 1 && rows[i].seg === c._seg ? 1 : 0, was = hot[i] || 0; hot[i] = still.matches || Math.abs(to - was) < .01 ? to : was + (to - was) * (1 - Math.exp(-dt * 16)); if (hot[i] !== to) warming = true; }
+  const moving = packing || p !== want || warming, tall = p > 0 ? c._tall : HIGH * U + TOP * 2, mark = `${rev}|${w}|${tall}|${p}|${c._seg}|${c._ver}`;
+  if (!moving && c._drew === mark) return false;
+  if (c.style.height !== `${tall}px`) c.style.height = `${tall}px`;
+  const g = paper(c, w, tall), foot = TOP + HIGH * U; c._drew = moving ? "" : mark;
+  if (packing) {
+    for (const q of c._cells ||= gathering(c, w)) {
+      const u = mid(Math.max(0, Math.min(1, (since - q.wait) / .4))), a = q.keep ? q.a + (1 - q.a) * u : q.a * (1 - smooth(u * 1.5)); if (a < .01) continue;
+      const x = q.x * U + (q.b * U - q.x * U) * u, y = TOP + q.y * U + ((HIGH - 1 - q.r) - q.y) * U * u;
+      if (!q.hot || u > 0) { g.globalAlpha = q.hot ? a * u : a; g.fillStyle = C.t1; g.fillRect(x, y, CELL, CELL); }
+      if (q.hot && u < 1) { g.globalAlpha = a * (1 - u); g.fillStyle = C.hotd; g.fillRect(x, y, CELL, CELL); }
+    }
+    g.globalAlpha = 1; return true;
+  }
+  if (!p) {
+    g.fillStyle = C.t1;
+    c._bars.forEach((h, b) => { for (let r = 0; r < h; r++) g.fillRect(b * U, foot - (r + 1) * U, CELL, CELL); });
+    return moving;
+  }
+  const q = devicePixelRatio > 3 ? 3 : devicePixelRatio || 1, deep = Math.max(20, tall - foot - 8), lag = .55, n = rows.length;
+  rows.forEach((row, i) => {
+    const u = mid(Math.max(0, Math.min(1, p * (1 + lag) - lag * i / Math.max(1, n - 1)))), v = 1 - u, X = row.b * U + CELL / 2;
+    // Down off the baseline, round along the bottom, and up the left side to its place.
+    const x = X * (v * v * v + 3 * v * v * u), y = v * v * v * foot + 3 * v * u * (foot + deep * (.55 + .45 * i / n)) + u * u * u * row.y, turn = -Math.PI / 2 * v, cs = Math.cos(turn), sn = Math.sin(turn), h = c._bars[row.b], k = hot[i];
+    g.setTransform(q * cs, q * sn, -q * sn, q * cs, q * x, q * y);
+    const bar = (color, alpha) => { g.fillStyle = color; g.globalAlpha = alpha; for (let r = 0; r < h; r++) g.fillRect(r * U, -CELL / 2, CELL, CELL); };
+    if (k < 1) bar(C.t1, 1); if (!k) return;
+    bar(C.hot, k); g.globalAlpha = k; g.fillRect(h * U, -CELL / 2, CELL * k, CELL);
+    const next = rows[i + 1], both = Math.min(k, hot[i + 1] || 0); if (!next || !both || next.y === row.y) return;
+    const H = c._bars[next.b]; g.globalAlpha = both; g.fillRect((H > h ? H : H + 1) * U - (H > h ? 0 : U), (next.y - row.y) / 2 - CELL / 2, CELL, CELL);
+  });
+  g.setTransform(q, 0, 0, q, 0, 0); g.globalAlpha = 1;
+  return moving;
+}
+/** Give a thought its bars. `from`: the field it settles out of, when you watched it being had. */
+export function thought(c, bars, from) {
+  c._bars = bars; c._ver = (c._ver || 0) + 1;
+  if (from && !still.matches) { c._born = clock(); c._gat = from._m?.clock ?? 2.2; c._cells = null; }
+  wake();
+}
+/** Where each bar lies once open: `rows` of { b: its bar, y, seg: the step it stands beside }. */
+export function lie(c, rows, tall) { c._rows = rows; c._tall = tall; c._hot = []; c._ver = (c._ver || 0) + 1; wake(); }
+export function unfold(c, on) { c._p ??= on ? 0 : 1; c._open = on; if (on) c._born = c._cells = null; wake(); }
+export function warm(c, seg) { if (c._seg !== seg) { c._seg = seg; wake(); } }
+
 /* ---- drawing, only while something moves ------------------------------------ */
 let raf = 0, rev = 0, skew = 0;
 export const skewBy = (ms) => { skew = ms; };
@@ -234,6 +321,7 @@ function frame() {
   for (const c of $$("canvas[data-g]")) if (c.offsetParent) on = drawLamp(c, t) || on;
   for (const c of $$("canvas.tr")) if (c.offsetParent) on = drawStrip(c, t) || on;
   for (const c of $$("canvas.mf")) if (c.offsetParent) on = (drawMind(c, t) && !root.classList.contains("away")) || on;
+  for (const c of $$("canvas.th")) if (c.offsetParent) on = drawThought(c, t) || on;
   for (const c of $$("canvas.fd")) if (c.offsetParent) on = drawField(c, t) || on;
   if (on) raf = requestAnimationFrame(frame);
 }

@@ -171,7 +171,19 @@ export class Kiln extends EventTarget {
     } finally { r.loading = false; }
   }
 
-  act(op, v = {}) { return post("/api/action", { op, room: this.id, ...v }); }
+  /** Ask kiln to do something, once. When the answer gets lost on the way the same request is made again under
+      the same name, and kiln gives the answer it had instead of doing it twice. */
+  async act(op, v = {}) {
+    const body = { op, room: this.id, once: name(), ...v }, safe = (this.state?.pages || 0) >= 3;
+    for (let i = 0; ; i++) {
+      try { return await post("/api/action", body); }
+      catch (e) {
+        if (!safe || !e.offline || e.asleep) throw e;
+        if (i >= 3) throw Object.assign(e, { unsure: true });
+        await wait(400 * 2 ** i);
+      }
+    }
+  }
   /** What one of the panels shows, for the open room. */
   page(page, v = {}) { return post("/api/page", { page, room: this.id, ...v }); }
   /** A file from the room's folder, whole. */

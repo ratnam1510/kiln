@@ -501,6 +501,14 @@ three times with no pass between, the page says it is going in circles. kiln
 reads this from the commands and their output, so a check it does not recognise
 is not counted. Steps from before 0.1.10 have no times.
 
+**Thoughts.** A finished thought is a small chart and how long it took. Click it,
+here or in the terminal, to open its steps; ctrl-t in the terminal opens them all.
+
+**Stopping.** Stop ends the turn you see and takes back whatever the agent was
+asking for. Messages you had queued stay on hold; Send them (or ↵ on an empty
+line in the terminal) sends them on. Servers and other jobs an agent sent to the
+background keep running, each with its own stop.
+
 **Two at once.** A side chat opens beside its run, and any run can stand beside
 another: drag it from the list onto the page, use the button on its row, hold ⌥
 and click, or press ⇧↵ on it in ⌘K. Proof, commands and answer keys belong to

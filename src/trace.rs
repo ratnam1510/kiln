@@ -92,6 +92,10 @@ pub struct Trace {
     pub merged: Option<usize>,
     /// Steps up to this block will not change any more.
     settled: usize,
+    /// Background jobs started by `bash`: job id -> (start block index, command).
+    jobs: std::collections::HashMap<u64, (usize, String)>,
+    /// Finished background-job check steps: job block index -> (start block index, command).
+    job_proofs: std::collections::HashMap<usize, (usize, String)>,
 }
 
 /// How kiln's own line about a merge begins.
@@ -105,11 +109,39 @@ impl Trace {
     pub fn read(&mut self, blocks: &[Block], took: &[Took]) {
         if blocks.len() < self.settled {
             self.settled = 0;
+            self.jobs.clear();
+            self.job_proofs.clear();
         }
         let keep = self.steps.partition_point(|s| s.n < self.settled);
         self.steps.truncate(keep);
+        let settled = self.settled;
+        self.jobs.retain(|_, (start, _)| *start < settled);
+        self.job_proofs.retain(|step_n, _| *step_n < settled);
         for (n, b) in blocks.iter().enumerate().skip(self.settled) {
-            self.steps.extend(step(n, b, took.get(n).copied().unwrap_or_default()));
+            if let Some((id, cmd)) = started_job(b) {
+                self.jobs.insert(id, (n, cmd));
+                // Handed off to a background job: not a finished check yet.
+                let t = took.get(n).copied().unwrap_or_default();
+                self.steps.push(Step { n, kind: Kind::Run, ms: t.ms, lines: t.lines, end: End::Live, check: None, tests: None });
+                continue;
+            }
+            if let Some((mut s, start_n, cmd)) = finished_job_step(n, b, took.get(n).copied().unwrap_or_default(), &self.jobs) {
+                s.check = check_of(&cmd);
+                if s.check.is_some() {
+                    let output = match b { Block::Tool { output, .. } => output.as_str(), _ => "" };
+                    s.tests = took.get(n).and_then(|t| t.tests).or_else(|| tests_in(output));
+                    let failed = s.tests.is_some_and(|t| t.failed > 0) || FAILS.is_match(output);
+                    if s.end != End::Live && failed {
+                        s.end = End::Failed;
+                    } else if s.end == End::Ok && hides_result(&cmd) && !s.tests.is_some_and(|t| t.total > 0) && !PASSES.is_match(output) {
+                        s.end = End::Unsure;
+                    }
+                    self.job_proofs.insert(n, (start_n, cmd));
+                }
+                self.steps.push(s);
+            } else {
+                self.steps.extend(step(n, b, took.get(n).copied().unwrap_or_default()));
+            }
         }
         let running = blocks.iter().position(|b| matches!(b, Block::Tool { state: ToolState::Running, .. }));
         self.settled = blocks.len().saturating_sub(TAIL).min(running.unwrap_or(usize::MAX));
@@ -119,11 +151,13 @@ impl Trace {
             if self.proofs.iter().any(|p| p.name == name) {
                 continue;
             }
-            let after = self.steps.iter().rev().take_while(|e| e.n > s.n);
+            // Background job checks are stale if files changed any time after the command began.
+            let (origin, cmd) = self.job_proofs.get(&s.n).map(|(o, c)| (*o, c.clone())).unwrap_or_else(|| (s.n, command(&blocks[s.n]).unwrap_or_default()));
+            let after = self.steps.iter().rev().take_while(|e| e.n > origin);
             self.proofs.push(Proof {
                 name,
                 n: s.n,
-                cmd: command(&blocks[s.n]).unwrap_or_default(),
+                cmd,
                 end: s.end,
                 stale: s.end != End::Live && after.into_iter().any(changed),
                 tests: s.tests,
@@ -185,6 +219,40 @@ fn step(n: usize, b: &Block, t: Took) -> Option<Step> {
         }
         _ => return None,
     })
+}
+
+/// Match a `bash` block whose command continued in the background as `job <id>`.
+fn started_job(b: &Block) -> Option<(u64, String)> {
+    static JOB_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^still running [^\n]* as job (\d+)\.").unwrap());
+    let Block::Tool { output, .. } = b else { return None };
+    let id = JOB_ID.captures(output)?.get(1)?.as_str().parse::<u64>().ok()?;
+    Some((id, command(b)?))
+}
+
+/// Match a `job` wait/output block that collected a finished background command.
+fn finished_job_step(n: usize, b: &Block, t: Took, jobs: &std::collections::HashMap<u64, (usize, String)>) -> Option<(Step, usize, String)> {
+    static JOB_ARG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:wait|output)\s+job\s+(\d+)\b").unwrap());
+    static STILL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^job \d+ is (?:still )?running\b").unwrap());
+    let Block::Tool { title, detail, state, output, .. } = b else { return None };
+    if !title.trim().eq_ignore_ascii_case("job") && crate::app::kiln_name_in(title, detail) != Some("job") {
+        return None;
+    }
+    if *state == ToolState::Running || STILL.is_match(output) {
+        return None;
+    }
+    let id = JOB_ARG.captures(detail.trim())?.get(1)?.as_str().parse::<u64>().ok()?;
+    let (start_n, cmd) = jobs.get(&id)?.clone();
+    let mut end = match state {
+        ToolState::Ok => End::Ok,
+        ToolState::Failed if t.at > 0 && t.ms == 0 => End::Unsure,
+        _ => End::Failed,
+    };
+    match t.exit.or_else(|| exit_in(output)) {
+        Some(-1) => end = End::Unsure,
+        Some(c) if c != 0 && end == End::Ok => end = End::Failed,
+        _ => {}
+    }
+    Some((Step { n, kind: Kind::Run, ms: t.ms, lines: t.lines, end, check: None, tests: None }, start_n, cmd))
 }
 
 /// The command a tool ran, however its agent names tools.
@@ -297,8 +365,12 @@ pub fn tests_in(out: &str) -> Option<Tests> {
 
 /// The first line of what kiln's shell returns: "exit 0", or "exit killed".
 pub fn exit_in(out: &str) -> Option<i32> {
-    let code = out.lines().next()?.strip_prefix("exit ")?.trim();
-    if code == "killed" { Some(-1) } else { code.parse().ok() }
+    let line = out.lines().next()?;
+    if line.starts_with("still running ") {
+        return Some(-1);
+    }
+    let code = line.strip_prefix("exit ")?.split_whitespace().next()?;
+    if matches!(code, "killed" | "unknown") { Some(-1) } else { code.parse().ok() }
 }
 
 fn circle(steps: &[Step], blocks: &[Block]) -> Option<Circle> {
@@ -482,5 +554,38 @@ mod tests {
         b.truncate(10);
         t.read(&b, &[]);
         assert_eq!(t.steps.len(), 10);
+    }
+
+    #[test]
+    fn background_job_tests_count_as_proof_and_go_stale_if_edited() {
+        let mut t = Trace::default();
+        let mut b = vec![
+            tool("bash", "cargo test", ToolState::Ok, "still running after 300s; it carries on in the background as job 5.\nOutput so far:\nrunning 2 tests"),
+            tool("job", "wait job 5", ToolState::Ok, "job 5 is still running after 320s."),
+        ];
+        t.read(&b, &[]);
+        assert!(t.proofs.is_empty(), "running job is not yet proof");
+
+        b.push(tool("job", "wait job 5", ToolState::Ok, "exit 0 (12s)\ntest result: ok. 12 passed; 0 failed; 0 ignored"));
+        t.read(&b, &[]);
+        assert_eq!(t.proofs.len(), 1);
+        assert_eq!(t.proofs[0].name, "Tests");
+        assert_eq!(t.proofs[0].cmd, "cargo test");
+        assert_eq!(t.proofs[0].end, End::Ok);
+        assert!(!t.proofs[0].stale);
+        assert!(t.proven());
+        assert_eq!(t.proofs[0].tests, Some(Tests { total: 12, done: 12, failed: 0 }));
+
+        // Editing between start and finish makes the proof stale.
+        let b2 = vec![
+            tool("bash", "cargo test", ToolState::Ok, "still running in the background as job 6.\nOutput so far:"),
+            tool("edit", "src/lib.rs", ToolState::Ok, "edited"),
+            tool("job", "output job 6", ToolState::Ok, "exit 0 (2s)\ntest result: ok. 4 passed; 0 failed; 0 ignored"),
+        ];
+        let mut t2 = Trace::default();
+        t2.read(&b2, &[]);
+        assert_eq!(t2.proofs.len(), 1);
+        assert!(t2.proofs[0].stale, "edited after background check started");
+        assert!(!t2.proven());
     }
 }

@@ -384,12 +384,15 @@ impl App {
                 self.later(reply, move || {
                     let body = body.ok_or("Nothing to save.")?;
                     let p = inside(&dir, &text)?;
-                    let now = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
-                    if crate::remote::fingerprint(&now) != was {
-                        return Err("This file changed since you opened it. Copy your edit, then open it again.".to_string());
-                    }
-                    std::fs::write(&p, &body).map_err(|e| format!("Could not save: {e}"))?;
-                    Ok(crate::remote::fingerprint(&body))
+                    // Held against an agent editing it at the same moment.
+                    crate::tools::with_file(&p, |p| {
+                        let now = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+                        if crate::remote::fingerprint(&now) != was {
+                            return Err("This file changed since you opened it. Copy your edit, then open it again.".to_string());
+                        }
+                        crate::tools::save(p, body.as_bytes()).map_err(|e| format!("Could not save: {e}"))?;
+                        Ok(crate::remote::fingerprint(&body))
+                    })
                 }, |_, r| match r { Ok(f) => json!({ "ok": true, "was": f }), Err(e) => fail(e) });
                 return None;
             }

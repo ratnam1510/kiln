@@ -133,12 +133,15 @@ async fn run_proc(p: &mut Proc, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -
     // `total_cost_usd` is cumulative for this process; report the growth.
     let mut cost_seen = 0.0f64;
     let mut tasks: HashMap<String, String> = HashMap::new();
+    // A correction was sent; if a turn then begins, it is the one that answers it.
+    let mut steered = false;
 
     loop {
         tokio::select! {
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { return Ok(()) };
                 seq += 1;
+                steered |= matches!(cmd, Cmd::Steer { .. });
                 match cmd {
                     Cmd::Prompt { text, images } | Cmd::Steer { text, images } => {
                         // A user message while a turn is open is Claude's steer: the CLI
@@ -190,6 +193,9 @@ async fn run_proc(p: &mut Proc, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -
             }
             line = p.lines.recv() => {
                 let Some(v) = line else { return Err(anyhow!(p.exit_reason().await)) };
+                if v["type"] == "system" && v["subtype"] == "init" && std::mem::take(&mut steered) {
+                    emit.send(AgentEvent::TurnOpened);
+                }
                 if let Some(reply) = handle(&v, &emit, &always, &mut cost_seen, &mut tasks) {
                     p.send(&reply).await?;
                 }
@@ -200,11 +206,16 @@ async fn run_proc(p: &mut Proc, mut rx: UnboundedReceiver<Cmd>, emit: Emitter) -
 
 fn user_message(text: &str, images: &[String]) -> anyhow::Result<Value> {
     let mut parts = Vec::new();
+    let mut gone = String::new();
     for path in images.iter().filter(|p| crate::app::is_image(p)) {
-        let (mime, data) = super::image_b64(path)
-            .ok_or_else(|| anyhow!("Could not read attached image: {}", path.rsplit('/').next().unwrap_or(path)))?;
+        // Your words still go, and the agent knows a picture is missing rather than guessing.
+        let Some((mime, data)) = super::image_b64(path) else {
+            gone.push_str(&format!("\n\n(The attached image {} could not be read: it was moved or deleted.)", path.rsplit('/').next().unwrap_or(path)));
+            continue;
+        };
         parts.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
     }
+    let text = &format!("{text}{gone}");
     let content = if parts.is_empty() {
         json!(text)
     } else {
@@ -415,6 +426,7 @@ fn handle(
             }
             emit.send(AgentEvent::TurnDone { usage: Some(format!("{out} tok out · {secs:.1}s")) });
         }
+        "control_cancel_request" => emit.send(AgentEvent::ApprovalDrop(v["request_id"].clone())),
         "control_request" => {
             let r = &v["request"];
             if r["subtype"] != "can_use_tool" {
@@ -519,7 +531,8 @@ mod tests {
         let data = base64::engine::general_purpose::STANDARD.decode(parts[0]["source"]["data"].as_str().unwrap()).unwrap();
         assert_eq!(data, std::fs::read(path).unwrap());
         assert_eq!(parts[1], json!({"type":"text","text":"Look at this"}));
-        assert!(user_message("Look at this", &["/no/such/image.png".into()]).is_err());
+        let m = user_message("Look at this", &["/no/such/image.png".into()]).unwrap();
+        assert!(m["message"]["content"].as_str().is_some_and(|t| t.starts_with("Look at this") && t.contains("image.png could not be read")), "{m}");
         assert_eq!(user_message("Only text", &[]).unwrap()["message"]["content"], "Only text");
     }
 

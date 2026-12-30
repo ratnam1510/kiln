@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.12
+
+- **Thinking looks like thinking, in the terminal and the browser.** While an agent thinks, a field of dots drifts from sparse to solid. When it is done the same dots pack into a small chart beside how long it took. Open it and each bar leaves the chart in turn, swings round and lies down beside the step it belongs to; point at a step and its bars warm with it. Closing runs it backwards, even half way. It rests when nothing moves, and `KILN_MOTION=off` or a device that asks for less motion shows it still. Long thoughts are shown whole; steps past the eighth used to be left out.
+- **Side chats know about each other.** An agent can list the chats beside its own, read what they did and which files they touched, and, once you allow it, send them a message. The main chat and its side chats hear what the other last did.
+- **Agents can show you a picture, GIF or video** in the conversation, in the terminal and in the browser.
+- The website says when a new kiln is out and can update it from there.
+- `Y` in the terminal allows everything that is waiting at once.
+- After you sign back in, the message that failed for want of a sign-in is sent again by itself.
+- `/connect` and requests to post show which Linear or Slack account is used. Tests an agent runs as a background job count as proof once they finish.
+- **Stop means stop.** Anything the agent was still asking for is taken back, so a late press here or in a browser can no longer run a command from a turn you stopped. A stop pressed while Codex is only starting now takes effect. A stop that arrives late over a slow line cannot end the next turn. Queued messages are kept on hold until you send them on; the website used to throw them away.
+- **Nothing is lost or done twice.** When the answer to something you did in the browser goes missing, it is asked for again under the same name, and kiln repeats its answer instead of the work. If it still cannot tell, it says your message may have arrived, and sending it again is safe.
+- **Long commands become background jobs** instead of being killed. The agent gets a number and waits for it, up to 8 at a time in a room, and hears at its next turn when one has ended. Servers can be started that way on purpose.
+- **Agents' files are safer.** Two agents editing one file at once no longer lose an edit, files are replaced whole, and an agent cannot write over a file that changed since it last read it. A `write` with its content missing used to empty the file; now every wrong or missing argument is named and nothing runs.
+- Agents can look at several things at once, while changes keep their order. A slow command no longer holds up everything else the same agent asks for.
+- Command results say when output was cut and how much, and when a command was ended by something other than kiln, rather than passing for an ordinary failure.
+- Several requests waiting at once can be read and allowed together in the browser. Requests to post to GitHub, Linear or Slack show the repository, account, team or channel.
+- A correction sent just as a turn ends starts a turn you can see and stop. Before, the agent worked while kiln showed it as idle.
+- Time an agent spends waiting for your answer no longer counts as its working time.
+- One-time codes and more kinds of keys are removed from what kiln posts for an agent; issue and pull request numbers stay. A pull request is refused while changes are uncommitted, since it would not contain what was checked.
+- A standing agent you resume carries on at its next scheduled time instead of making up for missed checks, and is told to report only what this check found.
+- A message with a picture that has since been deleted still goes, and says which picture is missing.
+
 ## 0.1.11
 
 - **`/update` works where it used to give up.** It no longer stops because of someone else's broken Homebrew tap, a kiln started without `brew` on its path, or GitHub's hourly limit on a shared network. When Homebrew cannot do it at all, kiln installs the release itself, after checking it against its published checksum and seeing that it starts on this computer. It takes seconds rather than a minute, keeps the running version so open rooms keep their tools until you restart, and says plainly what went wrong when something does. A browser that asked for it hears how it ended.

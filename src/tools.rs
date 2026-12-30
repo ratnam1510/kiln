@@ -6,11 +6,12 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// Tool names (bare; agents see them as mcp__kiln__<name>).
-pub const NAMES: [&str; 11] = ["read", "write", "edit", "bash", "grep", "glob", "ls", "web_fetch", "web_search", "computer", "chrome"];
+pub const NAMES: [&str; 12] = ["read", "write", "edit", "bash", "job", "grep", "glob", "ls", "web_fetch", "web_search", "computer", "chrome"];
 pub const CAP: usize = 30_000;
 const WEB_MAX_BYTES: usize = 2 * 1024 * 1024;
 const WEB_USER_AGENT: &str = "kiln/0.1";
@@ -44,6 +45,8 @@ pub fn is_read_only_call(name: &str, args: &Value, cwd: &Path) -> bool {
             let pat = args["pattern"].as_str().unwrap_or("");
             glob_pattern_safe(pat) && inside(cwd, ".")
         }
+        // Its own command, which was allowed when it started.
+        "job" => true,
         _ => false,
     }
 }
@@ -57,8 +60,10 @@ pub fn schemas() -> Vec<Value> {
             "inputSchema":s(json!({"path":{"type":"string"},"content":{"type":"string"}}),&["path","content"])}),
         json!({"name":"edit","description":"Replace exact text in a file. old must appear exactly once unless all=true. Read the file first so old matches byte for byte.",
             "inputSchema":s(json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"all":{"type":"boolean"}}),&["path","old","new"])}),
-        json!({"name":"bash","description":"Run a shell command (bash -lc) in the project folder. Returns exit code and combined output (long output keeps its head and tail). timeout is seconds, default 300.",
-            "inputSchema":s(json!({"command":{"type":"string"},"timeout":{"type":"integer"}}),&["command"])}),
+        json!({"name":"bash","description":"Run a shell command (bash -lc) in the project folder. Returns exit code and combined output (long output keeps its head and tail, and says so). timeout is how many seconds to wait, default 300, at most 800: a command still running then is not killed, it carries on as a background job with an id. Set background=true for a server, a watcher or anything else you do not want to wait for.",
+            "inputSchema":s(json!({"command":{"type":"string"},"timeout":{"type":"integer"},"background":{"type":"boolean"}}),&["command"])}),
+        json!({"name":"job","description":"A command you started with bash that is still running in the background. wait: hold until it ends (or seconds pass) and get its result, instead of asking again and again. output: what it has printed so far. stop: end it. list: this room's jobs.",
+            "inputSchema":s(json!({"action":{"type":"string","enum":["wait","output","stop","list"]},"id":{"type":"integer","description":"The job's number. Not needed for list."},"seconds":{"type":"integer","description":"wait: how long at most, default 120, at most 800"}}),&["action"])}),
         json!({"name":"grep","description":"Search file contents with a regex (ripgrep if installed). Returns path:line:text. Optional path (folder or file) and glob filter like *.rs.",
             "inputSchema":s(json!({"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignore_case":{"type":"boolean"}}),&["pattern"])}),
         json!({"name":"glob","description":"List files matching a glob like src/**/*.rs, newest first. Skips .git, node_modules and target.",
@@ -106,6 +111,7 @@ pub fn summary(name: &str, a: &Value) -> String {
                 other => other.to_string(),
             }
         }
+        "job" => format!("{} {}", g("action"), a["id"].as_u64().map_or(String::new(), |n| format!("job {n}"))).trim().to_string(),
         _ => g("path"),
     }
 }
@@ -115,7 +121,7 @@ pub fn preview(name: &str, a: &Value) -> String {
     let g = |k: &str| a[k].as_str().unwrap_or("");
     let cut = |s: &str| s.chars().take(1500).collect::<String>();
     match name {
-        "bash" => cut(g("command")),
+        "bash" => format!("{}{}", cut(g("command")), if a["background"] == true { "\n(runs in the background)" } else { "" }),
         "write" => format!("{}\n{}", g("path"), cut(g("content"))),
         "edit" => {
             let side = |t: &str, m: &str| cut(t).trim_end_matches('\n').lines().map(|l| format!("{m} {l}")).collect::<Vec<_>>().join("\n");
@@ -296,17 +302,147 @@ fn clip(s: String) -> String {
     format!("{}\n… [{} characters cut] …\n{}", &s[..head], tail - head, &s[tail..])
 }
 
-/// Run one tool call (blocking; call from spawn_blocking). Ok = text for the model.
-pub fn run(name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
-    run_with_data_dir(name, a, cwd, &crate::store::data_dir())
+/// Run one tool call for room `room` (blocking; call from spawn_blocking). Ok = text for the model.
+pub fn run(room: u64, name: &str, a: &Value, cwd: &Path) -> Result<String, String> {
+    match name {
+        "bash" => bash_call(room, a, cwd, Arc::new(BashCancel::new()), |_| {}, || {}),
+        "job" => job_call(room, a),
+        _ => run_with_data_dir(room, name, a, cwd, &crate::store::data_dir()),
+    }
 }
 
-fn run_with_data_dir(name: &str, a: &Value, cwd: &Path, data_dir: &Path) -> Result<String, String> {
+/// `what` is over its limit, and by how much: enough to know what to cut.
+pub fn over(what: &str, have: usize, cap: usize, unit: &str) -> String {
+    let n = |x: usize| x.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(",");
+    format!("{what} is {} {unit}, {} over the limit of {}", n(have), n(have - cap), n(cap))
+}
+
+const MAX_WRITE: usize = 4 * 1024 * 1024;
+
+/// Check a call against the tool's schema, and against what a schema cannot say. Every problem is named at
+/// once, so the next try can be right. Numbers and yes/no sent as text are taken for what they are.
+pub fn check_args(name: &str, schema: &Value, a: &mut Value) -> Result<(), String> {
+    if a.is_null() {
+        *a = json!({});
+    }
+    let Some(o) = a.as_object_mut() else { return Err(format!("{name}: the arguments must be an object")) };
+    let props = schema["properties"].as_object();
+    let mut wrong = Vec::new();
+    let known: Vec<&str> = props.into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+    for k in schema["required"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
+        if o.get(k).is_none_or(Value::is_null) {
+            wrong.push(format!("`{k}` is missing ({})", props.and_then(|p| p[k]["type"].as_str()).unwrap_or("needed")));
+        }
+    }
+    for (k, v) in o.iter_mut() {
+        let Some(p) = props.and_then(|p| p.get(k)) else {
+            if !wrong.is_empty() {
+                wrong.push(format!("`{k}` is not something it takes"));
+            }
+            continue;
+        };
+        if v.is_null() {
+            continue;
+        }
+        let want = p["type"].as_str().unwrap_or("");
+        if let Some(s) = v.as_str().map(|s| s.trim().to_string()) {
+            match want {
+                "integer" => if let Ok(n) = s.parse::<i64>() { *v = json!(n) },
+                "number" => if let Ok(n) = s.parse::<f64>() { *v = json!(n) },
+                "boolean" => if let Ok(b) = s.parse::<bool>() { *v = json!(b) },
+                _ => {}
+            }
+        } else if want == "integer" && v.as_i64().is_none() {
+            if let Some(f) = v.as_f64().filter(|f| f.fract() == 0.0) {
+                *v = json!(f as i64);
+            }
+        }
+        let fits = match want {
+            "string" => v.is_string(),
+            "integer" => v.is_i64() || v.is_u64(),
+            "number" => v.is_number(),
+            "boolean" => v.is_boolean(),
+            "array" => v.is_array(),
+            "object" => v.is_object(),
+            _ => true,
+        };
+        if !fits {
+            wrong.push(format!("`{k}` must be {} {want}, not {}", if matches!(want, "integer" | "array" | "object") { "an" } else { "a" }, crate::provider::one_line(&v.to_string(), 60)));
+        } else if let Some(one) = p["enum"].as_array().filter(|e| !e.contains(v)) {
+            wrong.push(format!("`{k}` must be one of {}, not {}", one.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "), crate::provider::one_line(&v.to_string(), 60)));
+        } else if want == "integer" && v.as_i64().is_some_and(|n| n < if matches!(k.as_str(), "offset" | "limit" | "timeout" | "seconds" | "id") { 1 } else { i64::MIN }) {
+            wrong.push(format!("`{k}` must be 1 or more, not {v}"));
+        }
+    }
+    let t = |k: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "write" if t("content").len() > MAX_WRITE => wrong.push(over("`content`", t("content").len(), MAX_WRITE, "bytes")),
+        "edit" if o.contains_key("old") && t("old") == t("new") => wrong.push("`old` and `new` are the same, so there is nothing to change".into()),
+        "bash" if o.contains_key("command") && t("command").trim().is_empty() => wrong.push("`command` is empty".into()),
+        "read" | "write" | "edit" if o.contains_key("path") && t("path").trim().is_empty() => wrong.push("`path` is empty".into()),
+        "job" if t("action") != "list" && !o.contains_key("id") => wrong.push("`id` is missing (the job's number)".into()),
+        _ => {}
+    }
+    if wrong.is_empty() { Ok(()) } else { Err(format!("{name}: {}. It takes: {}.", wrong.join("; "), known.join(", "))) }
+}
+
+/// What each room last saw in a file, so nobody writes over work they have not read.
+static SEEN: LazyLock<Mutex<HashMap<(u64, PathBuf), u64>>> = LazyLock::new(Default::default);
+/// One at a time per file: an edit reads, changes and writes, and two at once would lose one.
+static FILES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Default::default);
+
+fn mark(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
+}
+
+fn saw(room: u64, path: &Path, b: &[u8]) {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((room, path.to_path_buf()), mark(b));
+}
+
+/// Hold a file while `f` works on it, under its real name whatever link led there.
+pub fn with_file<T>(path: &Path, f: impl FnOnce(&Path) -> T) -> T {
+    let real = resolve_path(path, 0).unwrap_or_else(|| path.to_path_buf());
+    let lock = {
+        let mut all = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|_, l| Arc::strong_count(l) > 1);
+        all.entry(real.clone()).or_default().clone()
+    };
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f(&real)
+}
+
+/// Replace a file whole: whoever reads it meanwhile gets the old one or the new one, never half.
+pub fn save(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let old = std::fs::metadata(path).ok();
+    // A second name for the same file has to stay the same file.
+    if old.as_ref().is_some_and(|m| m.nlink() > 1 || !m.is_file()) {
+        return std::fs::write(path, body);
+    }
+    let tmp = path.with_file_name(format!(".{}.kiln-{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let done = std::fs::write(&tmp, body)
+        .and_then(|_| old.map_or(Ok(()), |m| std::fs::set_permissions(&tmp, m.permissions())))
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        // A folder that takes no new files may still let this one be changed.
+        return std::fs::write(path, body);
+    }
+    done
+}
+
+fn run_with_data_dir(room: u64, name: &str, a: &Value, cwd: &Path, data_dir: &Path) -> Result<String, String> {
     let g = |k: &str| a[k].as_str().unwrap_or("");
     match name {
         "read" => {
             let path = resolve_checked(cwd, g("path"), data_dir)?;
             let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Some(real) = resolve_path(&path, 0) {
+                saw(room, &real, &text);
+            }
             if text.iter().take(8000).any(|&b| b == 0) {
                 return Err(format!("{} looks binary ({} bytes)", path.display(), text.len()));
             }
@@ -316,8 +452,9 @@ fn run_with_data_dir(name: &str, a: &Value, cwd: &Path, data_dir: &Path) -> Resu
             let total = text.lines().count();
             let mut out = String::new();
             for (n, l) in text.lines().enumerate().skip(from - 1).take(limit) {
+                let more = l.chars().count().saturating_sub(2000);
                 let l: String = l.chars().take(2000).collect();
-                out.push_str(&format!("{:>6}\t{l}\n", n + 1));
+                out.push_str(&format!("{:>6}\t{l}{}\n", n + 1, if more > 0 { format!("… [this line goes on for {more} more characters]") } else { String::new() }));
             }
             if from - 1 + limit < total {
                 out.push_str(&format!("… {} more lines (offset={})\n", total - (from - 1 + limit), from + limit));
@@ -333,31 +470,50 @@ fn run_with_data_dir(name: &str, a: &Value, cwd: &Path, data_dir: &Path) -> Resu
                 std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
             }
             let content = g("content");
-            std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
+            with_file(&path, |real| {
+                let now = std::fs::read(real).ok();
+                let known = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(&(room, real.to_path_buf())).copied();
+                match (&now, known) {
+                    (Some(now), Some(known)) if mark(now) != known => {
+                        return Err(format!("{} changed since you last read it, by someone else or a command. Read it again, then write or edit it, so their work is not lost.", path.display()));
+                    }
+                    (Some(_), None) => {
+                        return Err(format!("{} already exists and you have not read it yet. Read it first, then write or edit it, so existing work is not lost.", path.display()));
+                    }
+                    _ => {}
+                }
+                save(real, content.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+                saw(room, real, content.as_bytes());
+                Ok(())
+            })?;
             Ok(format!("wrote {} ({} lines)", path.display(), content.lines().count()))
         }
         "edit" => {
             let path = resolve_checked(cwd, g("path"), data_dir)?;
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let (old, new) = (g("old"), g("new"));
             if old.is_empty() {
                 return Err("old is empty; use write to create a file".into());
             }
-            let n = text.matches(old).count();
-            if n == 0 {
-                return Err(format!("old text not found in {}; read the file and copy it exactly", path.display()));
-            }
             let all = a["all"].as_bool().unwrap_or(false);
-            if n > 1 && !all {
-                return Err(format!("old text appears {n} times in {}; add surrounding lines or set all=true", path.display()));
-            }
-            let out = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
-            std::fs::write(&path, out).map_err(|e| e.to_string())?;
+            let n = with_file(&path, |real| {
+                let text = std::fs::read_to_string(real).map_err(|e| format!("{}: {e}", path.display()))?;
+                let n = text.matches(old).count();
+                if n == 0 {
+                    return Err(format!("old text not found in {}; read the file and copy it exactly", path.display()));
+                }
+                if n > 1 && !all {
+                    return Err(format!("old text appears {n} times in {}; add surrounding lines or set all=true", path.display()));
+                }
+                let out = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
+                save(real, out.as_bytes()).map_err(|e| e.to_string())?;
+                // Only a file it already knew whole is still known whole.
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(k) = seen.get_mut(&(room, real.to_path_buf())).filter(|k| **k == mark(text.as_bytes())) {
+                    *k = mark(out.as_bytes());
+                }
+                Ok(n)
+            })?;
             Ok(format!("edited {} ({} replacement{})", path.display(), if all { n } else { 1 }, if all && n > 1 { "s" } else { "" }))
-        }
-        "bash" => {
-            let secs = a["timeout"].as_u64().unwrap_or(300).clamp(1, 3600);
-            bash(g("command"), cwd, Duration::from_secs(secs))
         }
         "grep" => {
             let path = if g("path").trim().is_empty() {
@@ -515,7 +671,7 @@ fn run_with_data_dir(name: &str, a: &Value, cwd: &Path, data_dir: &Path) -> Resu
         "web_search" => web_search(a),
         "computer" => computer(a),
         "chrome" => chrome(a),
-        _ => Err(format!("unknown tool {name}")),
+        _ => Err(format!("there is no tool called {name}. kiln's are: {}", NAMES.join(", "))),
     }
 }
 
@@ -578,6 +734,8 @@ pub fn glob_match(pat: &str, s: &str) -> bool {
 #[derive(Default)]
 pub struct BashCancel {
     cancelled: AtomicBool,
+    /// Runs in the background now: stopping the turn leaves it be.
+    detached: AtomicBool,
     pgid: Mutex<i32>,
 }
 
@@ -593,6 +751,10 @@ impl BashCancel {
         if *pgid > 0 {
             unsafe { libc_kill(-*pgid, 9) };
         }
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::SeqCst)
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -641,6 +803,7 @@ pub fn append_tailed(buf: &mut String, chunk: &str, cap: usize) {
     buf.drain(..start);
 }
 
+#[derive(Default)]
 struct OutputBuf {
     head: String,
     tail: String,
@@ -686,7 +849,8 @@ impl OutputBuf {
         self.tail.drain(..drop_to);
     }
 
-    fn finish(self) -> String {
+    /// Everything kept so far, saying what is not there.
+    fn text(&self) -> String {
         if !self.overflowed {
             self.head.trim_end().to_string()
         } else {
@@ -747,8 +911,157 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
     })
 }
 
+#[cfg(test)]
 pub fn bash(cmd: &str, cwd: &Path, limit: Duration) -> Result<String, String> {
     bash_streaming(cmd, cwd, limit, None, |_| {})
+}
+
+// ---------- commands that outlive the call that started them ----------
+
+/// Background jobs a room may have at once.
+pub const MAX_JOBS: usize = 8;
+/// Nothing runs longer than this, watched or not.
+const JOB_LIFE: Duration = Duration::from_secs(24 * 3600);
+
+struct Job {
+    id: u64,
+    room: u64,
+    cmd: String,
+    at: Instant,
+    cancel: Arc<BashCancel>,
+    now: Mutex<JobNow>,
+    ended: Condvar,
+}
+
+#[derive(Default)]
+struct JobNow {
+    out: OutputBuf,
+    done: Option<Result<String, String>>,
+    /// The agent has its result, or has been told that it ended.
+    told: bool,
+}
+
+static JOBS: LazyLock<Mutex<(u64, Vec<Arc<Job>>)>> = LazyLock::new(Default::default);
+
+fn jobs(room: u64) -> Vec<Arc<Job>> {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).1.iter().filter(|j| j.room == room).cloned().collect()
+}
+
+fn forget(id: u64) {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).1.retain(|j| j.id != id);
+}
+
+impl Job {
+    fn state(&self) -> std::sync::MutexGuard<'_, JobNow> {
+        self.now.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hold until it ends, at most this long. `None`: it still runs.
+    fn wait(&self, most: Duration) -> Option<Result<String, String>> {
+        let g = self.state();
+        let (g, _) = self.ended.wait_timeout_while(g, most, |n| n.done.is_none()).unwrap_or_else(|e| e.into_inner());
+        g.done.clone()
+    }
+
+    fn line(&self) -> String {
+        let state = match &self.state().done {
+            None => format!("running for {}s", self.at.elapsed().as_secs()),
+            Some(Ok(t)) => t.lines().next().unwrap_or("ended").to_string(),
+            Some(Err(e)) => format!("could not run: {e}"),
+        };
+        format!("job {}: {state}: {}", self.id, crate::provider::one_line(&self.cmd, 100))
+    }
+}
+
+/// Run a command for an agent. It gets the result if the command ends in time; if not, the command carries
+/// on as a job and the agent gets its number. `on_end` is called when the command itself ends.
+pub fn bash_call(room: u64, a: &Value, cwd: &Path, cancel: Arc<BashCancel>, mut on_chunk: impl FnMut(&str) + Send + 'static, on_end: impl FnOnce() + Send + 'static) -> Result<String, String> {
+    let cmd = a["command"].as_str().unwrap_or("").to_string();
+    let away = a["background"].as_bool() == Some(true);
+    let secs = a["timeout"].as_u64().unwrap_or(300).clamp(1, 800);
+    let busy: Vec<_> = jobs(room).into_iter().filter(|j| j.cancel.is_detached() && j.state().done.is_none()).collect();
+    if away && busy.len() >= MAX_JOBS {
+        on_end();
+        return Err(format!("{MAX_JOBS} background jobs are already running, which is the limit. Stop one with the job tool first:\n{}", busy.iter().map(|j| j.line()).collect::<Vec<_>>().join("\n")));
+    }
+    let job = {
+        let mut all = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        all.0 += 1;
+        let j = Arc::new(Job { id: all.0, room, cmd: cmd.clone(), at: Instant::now(), cancel: cancel.clone(), now: Default::default(), ended: Condvar::new() });
+        all.1.push(j.clone());
+        j
+    };
+    let (j, dir) = (job.clone(), cwd.to_path_buf());
+    std::thread::spawn(move || {
+        let r = bash_streaming(&cmd, &dir, JOB_LIFE, Some(&j.cancel), |c| {
+            j.state().out.push(c);
+            on_chunk(c);
+        });
+        j.state().done = Some(r);
+        j.ended.notify_all();
+        on_end();
+    });
+    // A background command still gets a moment, so one that fails at once says so now.
+    if let Some(r) = job.wait(if away { Duration::from_millis(1500) } else { Duration::from_secs(secs) }) {
+        forget(job.id);
+        return r;
+    }
+    if !away && busy.len() >= MAX_JOBS {
+        cancel.cancel();
+        let _ = job.wait(Duration::from_secs(5));
+        forget(job.id);
+        return Err(format!("it was still running after {secs}s and was killed: {MAX_JOBS} background jobs are already running. Output:\n{}", job.state().out.text()));
+    }
+    cancel.detached.store(true, Ordering::SeqCst);
+    let so_far = job.state().out.text();
+    Ok(format!("still running {} as job {}. Nothing was killed. Use the job tool with id {}: wait to hold until it ends, output to look, stop to end it.\nOutput so far:\n{}",
+        if away { "in the background".to_string() } else { format!("after {secs}s; it carries on in the background") }, job.id, job.id, if so_far.is_empty() { "(nothing yet)" } else { &so_far }))
+}
+
+fn job_call(room: u64, a: &Value) -> Result<String, String> {
+    let all: Vec<_> = jobs(room).into_iter().filter(|j| j.cancel.is_detached()).collect();
+    let list = || if all.is_empty() { "no background jobs".to_string() } else { all.iter().map(|j| j.line()).collect::<Vec<_>>().join("\n") };
+    let action = a["action"].as_str().unwrap_or("");
+    if action == "list" {
+        return Ok(list());
+    }
+    let id = a["id"].as_u64().unwrap_or(0);
+    let Some(j) = all.iter().find(|j| j.id == id) else { return Err(format!("there is no job {id} here (its result may already have been read). {}", list())) };
+    let ended = |r: Result<String, String>| { forget(id); r };
+    match action {
+        "stop" => {
+            j.cancel.cancel();
+            j.wait(Duration::from_secs(5)).map_or(Err(format!("job {id} does not react to being stopped")), ended)
+        }
+        "wait" => match j.wait(Duration::from_secs(a["seconds"].as_u64().unwrap_or(120).clamp(1, 800))) {
+            Some(r) => ended(r),
+            None => Ok(format!("job {id} is still running after {}s. The end of its output:\n{}", j.at.elapsed().as_secs(), crate::provider::tail_lines(&j.state().out.text(), 20))),
+        },
+        _ => match j.wait(Duration::ZERO) {
+            Some(r) => ended(r),
+            None => Ok(format!("job {id} is running ({}s). Output so far:\n{}", j.at.elapsed().as_secs(), j.state().out.text())),
+        },
+    }
+}
+
+/// Jobs that ended since the agent last heard, for its next turn. Each is told once.
+pub fn job_news(room: u64) -> Option<String> {
+    let l: Vec<String> = jobs(room).iter().filter(|j| {
+        let mut n = j.state();
+        let new = j.cancel.is_detached() && n.done.is_some() && !n.told;
+        n.told |= new;
+        new
+    }).map(|j| j.line()).collect();
+    (!l.is_empty()).then(|| format!("(kiln) Background jobs that ended. Read one with the job tool, action output.\n{}", l.join("\n")))
+}
+
+/// The room is gone, and so are its commands.
+pub fn drop_jobs(room: u64) {
+    for j in jobs(room) {
+        j.cancel.cancel();
+        forget(j.id);
+    }
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|(r, _), _| *r != room);
 }
 
 /// Run `bash -lc <cmd>` in its own process group, streaming merged stdout/stderr chunks to
@@ -871,8 +1184,21 @@ pub fn bash_streaming(
     let _ = r1.join();
     let _ = r2.join();
 
-    let code = status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "killed".into());
-    let mut text = out_buf.finish();
+    use std::os::unix::process::ExitStatusExt;
+    // A command that never gave a code did not "exit 1": who ended it matters.
+    let mut code = match status {
+        Some(s) => match (s.code(), s.signal()) {
+            (Some(c), _) => c.to_string(),
+            (None, _) if timed_out || cancelled => "killed".into(),
+            (None, Some(n)) => format!("unknown (ended by signal {n}{}, not by kiln)", match n { 9 => ", often out of memory", 11 => ", a crash", 6 => ", it aborted", _ => "" }),
+            _ => "unknown".into(),
+        },
+        None => "unknown (kiln lost track of it)".into(),
+    };
+    if out_buf.cut > 0 {
+        code.push_str(&format!(" (output cut: {} characters are missing from the middle)", out_buf.cut));
+    }
+    let mut text = out_buf.text();
     if timed_out {
         text.push_str(&format!("\n[timed out after {}s and was killed]", limit.as_secs()));
     } else if cancelled {
@@ -1823,6 +2149,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_slow_command_carries_on_as_a_job_and_can_be_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let go = |room, a: Value| run(room, "bash", &a, d.path());
+        let job = |room, a: Value| run(room, "job", &a, d.path());
+        let t = Instant::now();
+        let out = go(71, json!({"command": "echo start; sleep 2; echo end", "timeout": 1})).unwrap();
+        assert!(t.elapsed() < Duration::from_millis(1900) && out.contains("Nothing was killed") && out.contains("start") && !out.contains("end\n"), "{out}");
+        assert_eq!(crate::trace::exit_in(&out), Some(-1), "it neither passed nor failed yet");
+        let id: u64 = out.split("as job ").nth(1).unwrap().split('.').next().unwrap().parse().unwrap();
+        assert!(job(71, json!({"action": "list"})).unwrap().contains(&format!("job {id}: running")));
+        assert!(job(72, json!({"action": "wait", "id": id})).is_err(), "another room's job is not yours");
+        assert!(job(71, json!({"action": "output", "id": id})).unwrap().contains("start"));
+        let done = job(71, json!({"action": "wait", "id": id, "seconds": 10})).unwrap();
+        assert!(done.starts_with("exit 0") && done.contains("end") && t.elapsed() < Duration::from_secs(6), "{done}");
+        assert!(job(71, json!({"action": "output", "id": id})).unwrap_err().contains("no job"), "read once");
+
+        // Sent away on purpose: a failure still shows at once, and the end is told once.
+        assert!(go(73, json!({"command": "exit 4", "background": true})).unwrap().starts_with("exit 4"));
+        go(73, json!({"command": "sleep 2; exit 7", "background": true})).unwrap();
+        assert!(job_news(73).is_none());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(job_news(73).unwrap().contains("exit 7"));
+        assert!(job_news(73).is_none());
+    }
+
+    #[test]
+    fn background_jobs_have_a_limit_and_die_with_their_room() {
+        let d = tempfile::tempdir().unwrap();
+        let pids: Vec<_> = (0..MAX_JOBS).map(|k| std::thread::spawn({ let p = d.path().to_path_buf(); move || run(74, "bash", &json!({"command": format!("echo $$ > p{k}; exec sleep 60"), "background": true}), &p).unwrap() })).collect();
+        for p in pids { p.join().unwrap(); }
+        let e = run(74, "bash", &json!({"command": "sleep 60", "background": true}), d.path()).unwrap_err();
+        assert!(e.contains("limit") && e.matches("job ").count() >= MAX_JOBS, "{e}");
+        assert!(run(74, "bash", &json!({"command": "echo fine"}), d.path()).unwrap().contains("fine"), "ordinary commands still run");
+        let e = run(74, "bash", &json!({"command": "sleep 30", "timeout": 1}), d.path()).unwrap_err();
+        assert!(e.contains("was killed"), "{e}");
+        drop_jobs(74);
+        std::thread::sleep(Duration::from_millis(400));
+        for k in 0..MAX_JOBS {
+            let pid: i32 = std::fs::read_to_string(d.path().join(format!("p{k}"))).unwrap().trim().parse().unwrap();
+            assert!(!crate::harness::pid_alive(pid), "job {k} outlived its room");
+        }
+    }
+
+    #[test]
+    fn a_lost_exit_code_and_cut_output_say_so() {
+        let d = tempfile::tempdir().unwrap();
+        let out = bash("kill -9 $$", d.path(), Duration::from_secs(5)).unwrap();
+        assert!(out.starts_with("exit unknown (ended by signal 9") && out.contains("not by kiln"), "{out}");
+        assert_eq!(crate::trace::exit_in(&out), Some(-1));
+        let out = bash("head -c 90000 /dev/zero | tr '\\0' x; exit 1", d.path(), Duration::from_secs(5)).unwrap();
+        assert!(out.starts_with("exit 1 (output cut: "), "{}", &out[..80]);
+        assert_eq!(crate::trace::exit_in(&out), Some(1));
+        std::fs::write(d.path().join("w"), "y".repeat(2600)).unwrap();
+        assert!(run(1, "read", &json!({"path": "w"}), d.path()).unwrap().contains("600 more characters"));
+    }
+
+    #[test]
+    fn nobody_writes_over_what_they_have_not_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |room, t: &str| run(room, "write", &json!({"path": "a.txt", "content": t}), d.path());
+        let read = |room| run(room, "read", &json!({"path": "a.txt"}), d.path()).unwrap();
+        w(81, "one").unwrap();
+        w(81, "two").unwrap();
+        read(82);
+        w(81, "three").unwrap();
+        assert!(w(82, "mine").unwrap_err().contains("changed since you last read it"));
+        assert_eq!(std::fs::read_to_string(d.path().join("a.txt")).unwrap(), "three");
+        read(82);
+        w(82, "mine").unwrap();
+        // A file this room has never read may not be overwritten.
+        std::fs::write(d.path().join("pre.txt"), "keep me").unwrap();
+        assert!(run(89, "write", &json!({"path": "pre.txt", "content": "clobber"}), d.path()).unwrap_err().contains("have not read it yet"));
+        assert_eq!(std::fs::read_to_string(d.path().join("pre.txt")).unwrap(), "keep me");
+        run(89, "read", &json!({"path": "pre.txt"}), d.path()).unwrap();
+        run(89, "write", &json!({"path": "pre.txt", "content": "updated"}), d.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(d.path().join("pre.txt")).unwrap(), "updated");
+        // Many edits of one file at once: every one of them lands.
+        std::fs::write(d.path().join("n.txt"), (0..40).map(|k| format!("<{k}>\n")).collect::<String>()).unwrap();
+        std::fs::set_permissions(d.path().join("n.txt"), std::os::unix::fs::PermissionsExt::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(d.path().join("n.txt"), d.path().join("link.txt")).unwrap();
+        std::thread::scope(|s| for k in 0..40 {
+            let p = d.path();
+            s.spawn(move || run(83 + k % 3, "edit", &json!({"path": if k % 2 == 0 { "n.txt" } else { "link.txt" }, "old": format!("<{k}>"), "new": format!("[{k}]")}), p).unwrap());
+        });
+        let t = std::fs::read_to_string(d.path().join("n.txt")).unwrap();
+        assert_eq!(t, (0..40).map(|k| format!("[{k}]\n")).collect::<String>());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(d.path().join("n.txt")).unwrap().permissions().mode() & 0o777, 0o750);
+        assert!(std::fs::symlink_metadata(d.path().join("link.txt")).unwrap().file_type().is_symlink(), "a link stays a link");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 4, "nothing is left lying about");
+    }
+
+    #[test]
     fn glob_handles_double_star_and_segments() {
         assert!(glob_match("src/**/*.rs", "src/a/b/c.rs"));
         assert!(glob_match("src/**/*.rs", "src/c.rs"));
@@ -1836,14 +2255,14 @@ mod tests {
     fn edit_needs_one_exact_match_and_bash_reports_exit() {
         let d = tempfile::tempdir().unwrap();
         let cwd = d.path();
-        run("write", &json!({"path":"a.txt","content":"x\nx\ny\n"}), cwd).unwrap();
-        assert!(run("edit", &json!({"path":"a.txt","old":"x","new":"z"}), cwd).unwrap_err().contains("2 times"));
-        run("edit", &json!({"path":"a.txt","old":"y","new":"w"}), cwd).unwrap();
+        run(1, "write", &json!({"path":"a.txt","content":"x\nx\ny\n"}), cwd).unwrap();
+        assert!(run(1, "edit", &json!({"path":"a.txt","old":"x","new":"z"}), cwd).unwrap_err().contains("2 times"));
+        run(1, "edit", &json!({"path":"a.txt","old":"y","new":"w"}), cwd).unwrap();
         assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "x\nx\nw\n");
-        assert!(run("read", &json!({"path":"a.txt"}), cwd).unwrap().contains("     3\tw"));
-        let out = run("bash", &json!({"command":"echo hi; exit 3"}), cwd).unwrap();
+        assert!(run(1, "read", &json!({"path":"a.txt"}), cwd).unwrap().contains("     3\tw"));
+        let out = run(1, "bash", &json!({"command":"echo hi; exit 3"}), cwd).unwrap();
         assert!(out.starts_with("exit 3") && out.contains("hi"), "{out}");
-        let out = run("bash", &json!({"command":"sleep 5","timeout":1}), cwd).unwrap();
+        let out = bash("sleep 5", cwd, Duration::from_secs(1)).unwrap();
         assert!(out.contains("timed out"), "{out}");
     }
 
@@ -1883,8 +2302,8 @@ mod tests {
         assert!(validate_url("https://").is_err());
         assert!(validate_url("https:///path").is_err());
         assert!(validate_url("https://example.com/bad path").is_err());
-        assert!(run("web_fetch", &json!({"url": "file:///etc/passwd"}), Path::new(".")).is_err());
-        assert!(run("web_search", &json!({"query": "  "}), Path::new(".")).is_err());
+        assert!(run(1, "web_fetch", &json!({"url": "file:///etc/passwd"}), Path::new(".")).is_err());
+        assert!(run(1, "web_search", &json!({"query": "  "}), Path::new(".")).is_err());
     }
 
     #[test]
@@ -2012,7 +2431,7 @@ mod tests {
 
         let url = format!("http://{addr}/page");
         // Production web_fetch always blocks 127.0.0.1.
-        assert!(run("web_fetch", &json!({"url": url}), Path::new(".")).is_err());
+        assert!(run(1, "web_fetch", &json!({"url": url}), Path::new(".")).is_err());
 
         let plain = web_fetch_allow_local(&json!({"url": url})).unwrap();
         assert_eq!(plain, "Hi\n\nAlpha Beta Gamma");
@@ -2056,7 +2475,7 @@ mod tests {
         ] {
             assert!(validate_url(bad).is_err(), "expected {bad} to be rejected");
             assert!(
-                run("web_fetch", &json!({"url": bad}), Path::new(".")).is_err(),
+                run(1, "web_fetch", &json!({"url": bad}), Path::new(".")).is_err(),
                 "expected web_fetch to reject {bad}"
             );
         }
@@ -2130,21 +2549,21 @@ mod tests {
 
         for target in [&secrets, &user_md, &mem_file] {
             let s = target.to_str().unwrap();
-            assert!(run_with_data_dir("read", &json!({"path": s}), &cwd, &data_dir).is_err());
-            assert!(run_with_data_dir("write", &json!({"path": s, "content": "x"}), &cwd, &data_dir).is_err());
-            assert!(run_with_data_dir("edit", &json!({"path": s, "old": "a", "new": "b"}), &cwd, &data_dir).is_err());
-            assert!(run_with_data_dir("grep", &json!({"pattern": ".", "path": s}), &cwd, &data_dir).is_err());
-            assert!(run_with_data_dir("glob", &json!({"pattern": s}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir(1, "read", &json!({"path": s}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir(1, "write", &json!({"path": s, "content": "x"}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir(1, "edit", &json!({"path": s, "old": "a", "new": "b"}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir(1, "grep", &json!({"pattern": ".", "path": s}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir(1, "glob", &json!({"pattern": s}), &cwd, &data_dir).is_err());
         }
-        assert!(run_with_data_dir("grep", &json!({"pattern": "lin_api", "path": data_dir.to_str().unwrap()}), &cwd, &data_dir).is_err());
-        assert!(run_with_data_dir("glob", &json!({"pattern": "../kiln-data/secrets.json"}), &cwd, &data_dir).is_err());
-        assert!(run_with_data_dir("glob", &json!({"pattern": "~/secrets.json"}), &cwd, &data_dir).is_err());
+        assert!(run_with_data_dir(1, "grep", &json!({"pattern": "lin_api", "path": data_dir.to_str().unwrap()}), &cwd, &data_dir).is_err());
+        assert!(run_with_data_dir(1, "glob", &json!({"pattern": "../kiln-data/secrets.json"}), &cwd, &data_dir).is_err());
+        assert!(run_with_data_dir(1, "glob", &json!({"pattern": "~/secrets.json"}), &cwd, &data_dir).is_err());
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&secrets, cwd.join("sneaky.json")).unwrap();
-            assert!(run_with_data_dir("read", &json!({"path": "sneaky.json"}), &cwd, &data_dir).is_err());
-            assert!(run_with_data_dir("grep", &json!({"pattern": "lin_api", "path": "sneaky.json"}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir(1, "read", &json!({"path": "sneaky.json"}), &cwd, &data_dir).is_err());
+            assert!(run_with_data_dir(1, "grep", &json!({"pattern": "lin_api", "path": "sneaky.json"}), &cwd, &data_dir).is_err());
         }
     }
 
@@ -2296,7 +2715,7 @@ mod tests {
         let tail = "z".repeat(12_000);
         ob.push(&big);
         ob.push(&tail);
-        let formatted = ob.finish();
+        let formatted = ob.text();
         assert!(formatted.contains("characters cut"), "missing cut marker");
         assert!(formatted.ends_with(&"z".repeat(100)));
         assert_eq!(formatted, clip(format!("{big}{tail}")));

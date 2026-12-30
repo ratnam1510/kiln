@@ -14,7 +14,7 @@ pub const REPO: &str = "ratnam1510/kiln";
 pub const HOMEBREW_TAP: &str = "ratnam1510/tap/kiln";
 const TAP: &str = "ratnam1510/tap";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const CACHE_TTL_SECS: u64 = 12 * 3600;
+const CACHE_TTL_SECS: u64 = 2 * 3600;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseAsset {

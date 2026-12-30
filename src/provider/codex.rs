@@ -155,6 +155,8 @@ async fn run_proc(
     let mut steer_sent: std::collections::HashMap<i64, (String, Vec<String>)> = Default::default();
     // True from turn/start until the parent turn/completed. The id arrives later.
     let mut turn_open = false;
+    // Stopped before the turn had a name to stop it by.
+    let mut stop_early = false;
     // Child threads (spawned subagents) reporting on this connection: thread id -> active turn id.
     let mut lanes: std::collections::HashMap<String, Option<String>> = Default::default();
     let mut stopped_lanes: std::collections::HashSet<String> = Default::default();
@@ -189,6 +191,7 @@ async fn run_proc(
                         (Some(t), None) => {
                             next_id += 1;
                             turn_open = true;
+                            emit.send(AgentEvent::TurnOpened);
                             p.send(&turn_start(next_id, &t, &text, &images, &model, &effort)).await?;
                         }
                         (None, _) => queued.push((text, images)),
@@ -199,7 +202,14 @@ async fn run_proc(
                             next_id += 1;
                             p.send(&json!({"jsonrpc":"2.0","id":next_id,"method":"turn/interrupt",
                                 "params":{"threadId":t,"turnId":u}})).await?;
+                        } else if turn_open {
+                            stop_early = true;
+                        } else if !queued.is_empty() {
+                            // It never left kiln.
+                            queued.clear();
+                            emit.send(AgentEvent::TurnDone { usage: None });
                         }
+                        steer_hold.clear();
                     }
                     Cmd::SetModel(m) => {
                         emit.send(AgentEvent::Notice(format!("model → {m} (from next turn)")));
@@ -249,6 +259,7 @@ async fn run_proc(
                                 if let Some(t) = thread_id.clone() {
                                     next_id += 1;
                                     turn_open = true;
+                                    emit.send(AgentEvent::TurnOpened);
                                     p.send(&turn_start(next_id, &t, &text, &images, &model, &effort)).await?;
                                 }
                             } else {
@@ -373,10 +384,14 @@ async fn run_proc(
                 let parent_turn = turn_id.clone();
                 route(method, params, &emit, &mut turn_id, thread_id.as_deref(), &mut lanes, &mut stopped_lanes);
                 if parent_turn.is_some() && turn_id.is_none() {
-                    turn_open = false;
+                    (turn_open, stop_early) = (false, false);
                 }
                 if let Some(t) = thread_id.clone() {
                     if let Some(u) = turn_id.clone() {
+                        if std::mem::take(&mut stop_early) {
+                            next_id += 1;
+                            p.send(&json!({"jsonrpc":"2.0","id":next_id,"method":"turn/interrupt","params":{"threadId":t,"turnId":u}})).await?;
+                        }
                         for (text, images) in steer_hold.drain(..) {
                             next_id += 1;
                             steer_sent.insert(next_id, (text.clone(), images.clone()));
@@ -386,6 +401,7 @@ async fn run_proc(
                         for (text, images) in steer_hold.drain(..) {
                             next_id += 1;
                             turn_open = true;
+                            emit.send(AgentEvent::TurnOpened);
                             p.send(&turn_start(next_id, &t, &text, &images, &model, &effort)).await?;
                         }
                     }
@@ -609,7 +625,7 @@ impl Sink for LaneSink<'_> {
     fn send(&self, ev: AgentEvent) {
         match ev {
             // Only the room's own turn has approvals to clear and a turn to end.
-            AgentEvent::ApprovalGone | AgentEvent::TurnDone { .. } | AgentEvent::Quota(_) | AgentEvent::Limits(_) | AgentEvent::Context { .. } | AgentEvent::Spend { .. } | AgentEvent::Seen { .. } => {}
+            AgentEvent::ApprovalGone | AgentEvent::ApprovalDrop(_) | AgentEvent::TurnOpened | AgentEvent::TurnDone { .. } | AgentEvent::Quota(_) | AgentEvent::Limits(_) | AgentEvent::Context { .. } | AgentEvent::Spend { .. } | AgentEvent::Seen { .. } => {}
             ev => self.0.send(AgentEvent::Lane { key: self.1.clone(), ev: Box::new(ev) }),
         }
     }

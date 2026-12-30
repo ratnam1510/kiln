@@ -326,13 +326,16 @@ function drawAsk(m) {
   if (!q) return;
   const { cs, no, yes, rest } = sides(q), detail = q.detail.trim(), told = q.permission && detail && !detail.includes("\n") && q.title.includes(detail), run = told || /^(bash|run|shell|exec)/i.test(q.title), who = nameOf(current.agent);
   const title = run && TESTS.test(detail) ? `${who} wants to run the tests` : told || /^(bash|run|shell|exec)$/i.test(q.title) ? `${who} wants to run this` : q.permission && /^(run|edit|write|read|use|fetch|search|create|delete)\b/i.test(q.title) ? `${who} wants to ${q.title[0].toLowerCase()}${q.title.slice(1)}` : nice(q.title);
+  // Several waiting at once can be read together and allowed together, each still answered as itself.
+  const each = m.asks.map((a) => ({ a, yes: sides(a).yes })), all = m.asks.length > 1 && each.every((x) => x.a.permission && x.yes);
   const el = document.createElement("div");
   el.className = "fold card";
   el.innerHTML = `<div><div class="ask"><div class="head">${lamp("ask", 17)}<h2>${esc(title)}</h2>${m.asks.length > 1 ? `<span class="of">1 of ${m.asks.length}</span>` : ""}</div>
     ${detail ? `<pre class="cmd ${detail.includes("\n") ? "many" : ""}" tabindex="0">${run && !detail.includes("\n") ? "<span>$ </span>" : ""}${/^@@ /m.test(detail) ? code(detail) : esc(detail)}</pre>` : ""}
     ${q.permission ? `<dl><dt>Where</dt><dd>${m.own ? "Its own copy, " : ""}${esc(m.branch ? `${project(current)}, ${m.branch}` : current.dir)}</dd></dl>` : ""}
-    ${kiln.readonly ? `<p class="fine">This link is view only. Answer in kiln.</p>` : yes || no ? `<div class="do">${yes ? keyBtn(yes, "main") : ""}${no ? keyBtn(no, "") : ""}<span class="gap"></span>${rest.filter((c) => c.rank < 4).map((c) => keyBtn(c, "quiet")).join("")}</div>` : `<div class="do stack">${cs.map((c) => keyBtn(c, "")).join("")}</div>`}</div></div>`;
-  el.q = q;
+    ${all ? `<ol class="rest" aria-label="Also waiting">${m.asks.slice(1).map((a) => `<li><code>${esc((a.detail.trim() || a.title).split("\n")[0])}</code></li>`).join("")}</ol>` : ""}
+    ${kiln.readonly ? `<p class="fine">This link is view only. Answer in kiln.</p>` : yes || no ? `<div class="do">${yes ? keyBtn(yes, "main") : ""}${no ? keyBtn(no, "") : ""}${all ? `<button type="button" class="btn" data-every>Allow all ${m.asks.length}</button>` : ""}<span class="gap"></span>${rest.filter((c) => c.rank < 4).map((c) => keyBtn(c, "quiet")).join("")}</div>` : `<div class="do stack">${cs.map((c) => keyBtn(c, "")).join("")}</div>`}</div></div>`;
+  el.q = q; el.each = each;
   if (box.children.length) box.replaceChildren(el); else { box.append(el); if (old !== el) dots.grow(el, 380); }
   dots.wake(); if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(12);
 }
@@ -353,7 +356,12 @@ async function answer(key) {
   try { await kiln.act("answer", { key, title: el.q.title, detail: fingerprint(el.q.detail) }); }
   catch (e) { toast(e.message); el.busy = false; $(".ask", el).classList.remove("calm"); dots.light($("[data-g]", el), "ask"); for (const b of el.querySelectorAll("button")) b.disabled = false; }
 }
-el.addEventListener("click", (e) => { const b = e.target.closest("[data-key]"); if (b) { if (b.closest(".keep")) { write(""); slash.hide(); } answer(b.dataset.key); } });
+async function allowAll() {
+  const c = $("#ask .card:not(.shut)"); if (!c || c.busy || kiln.asleep) return;
+  c.busy = true; for (const b of c.querySelectorAll("button")) b.disabled = true;
+  try { for (const { a, yes } of c.each) await kiln.act("answer", { key: yes.key, title: a.title, detail: fingerprint(a.detail) }); } catch (e) { toast(e.message); asked = ""; if (kiln.room()?.meta) drawAsk(kiln.room().meta); }
+}
+el.addEventListener("click", (e) => { if (e.target.closest("[data-every]")) return allowAll(); const b = e.target.closest("[data-key]"); if (b) { if (b.closest(".keep")) { write(""); slash.hide(); } answer(b.dataset.key); } });
 
 /** Finished, but is it true? Said where the words are, with the way to find out. */
 function drawClaim(m) {
@@ -374,7 +382,7 @@ $("#claim").onclick = async (e) => {
   const w = e.target.closest("[data-c]")?.dataset.c, m = kiln.room()?.meta; if (!w) return;
   try {
     if (w === "hint") return $("#text").focus();
-    if (w === "stop") return await kiln.act("stop");
+    if (w === "stop") return await halt();
     if (w === "hush") { hushed = `${current.id}.${m.circle.to}`; return drawClaim(m); }
     if (w === "hand") return void P.run(`/handoff ${kiln.state.agents.find((a) => a.id !== current.agent).id}`);
     if (w === "prove") await prove();
@@ -392,10 +400,10 @@ function drawPlan(m) {
   dots.patch(box, `<details class="plan" data-k="plan"><summary><span class="pips">${p.map(([, s]) => `<i class="s${s}"></i>`).join("")}</span><b>${esc(now ? now[0] : "All done")}</b><span class="soft num">${done} of ${p.length}</span>${icon("down", "chev")}</summary><ol>${p.map(([t, s]) => `<li class="s${s}"><span class="ic">${s === 2 ? icon("check", "ok") : s === 1 ? lamp(on ? "run" : m.asks.length ? "ask" : "idle", 13) : `<span class="ring"></span>`}</span><span>${esc(t)}</span></li>`).join("")}</ol></details>`);
 }
 function drawQueue(m) {
-  const key = JSON.stringify([m.queue, kiln.readonly]), box = $("#queue");
+  const held = m.busy ? 0 : m.held || 0, key = JSON.stringify([m.queue, held, kiln.readonly]), box = $("#queue");
   if (box.dataset.is === key) return;
   box.dataset.is = key; const seen = {};
-  dots.patch(box, m.queue.map((q, i) => `<div class="next" data-k="${fingerprint(q.text)}.${(seen[q.text] = (seen[q.text] || 0) + 1)}">${icon("clock")}<span><i>Next:</i> ${esc(q.text)}</span>${kiln.readonly ? "" : `<button type="button" class="round" data-unqueue="${i}" aria-label="Take back this message">${icon("x")}</button>`}</div>`).join(""));
+  dots.patch(box, m.queue.map((q, i) => `<div class="next ${i < held ? "held" : ""}" data-k="${fingerprint(q.text)}.${(seen[q.text] = (seen[q.text] || 0) + 1)}">${icon(i < held ? "pause" : "clock")}<span><i>${i < held ? "On hold:" : "Next:"}</i> ${esc(q.text)}</span>${kiln.readonly ? "" : `${i === 0 && held ? `<button type="button" class="btn" data-release>${held > 1 ? "Send them" : "Send it"}</button>` : ""}<button type="button" class="round" data-unqueue="${i}" aria-label="Take back this message">${icon("x")}</button>`}</div>`).join(""));
 }
 /** A loop or goal that keeps this room going. */
 function drawDrive(m) {
@@ -416,6 +424,7 @@ function drawCards() {
 }
 $("#cards").onclick = (e) => { const b = e.target.closest("[data-card]"); if (b) tools.card(b); };
 $("#queue").onclick = async (e) => {
+  const go = e.target.closest("[data-release]"); if (go) { go.disabled = true; return kiln.act("release").catch((err) => { toast(err.message); go.disabled = false; }); }
   const b = e.target.closest("[data-unqueue]");
   if (!b) return;
   try { const v = await kiln.act("unqueue", { n: +b.dataset.unqueue }); if (!$("#text").value.trim()) $("#text").value = v.text; composer(); $("#text").focus(); }
@@ -423,7 +432,9 @@ $("#queue").onclick = async (e) => {
 };
 
 /* ---- writing -------------------------------------------------------------- */
-let pics = [], sent = null;
+const loadUnsure = () => { try { const u = JSON.parse(localStorage.getItem("kiln-unsure") || "null"); return u && Date.now() - u.at < 9e5 ? u : null; } catch { return null; } };
+const setUnsure = (u) => { unsure = u; try { u ? localStorage.setItem("kiln-unsure", JSON.stringify(u)) : localStorage.removeItem("kiln-unsure"); } catch {} };
+let pics = [], sent = null, unsure = loadUnsure();
 function composer() {
   if (!current) return;
   const r = current, m = kiln.room(r.id)?.meta, busy = r.state === "working" || r.state === "approval" || m?.busy, has = $("#text").value.trim() !== "" || pics.length > 0, gone = kiln.asleep && !kiln.readonly && !r.helper;
@@ -443,7 +454,12 @@ function composer() {
   const acc = `${icon(m?.auto ? "bolt" : "shield")}<span>${m?.auto ? "Full access" : "Asks first"}</span>`; if ($("#access").dataset.is !== acc) { $("#access").dataset.is = acc; $("#access").innerHTML = acc; } $("#access").hidden = !m || !!quiet || gone;
 }
 $("#when").onclick = (e) => { const b = e.target.closest("[data-when]"); if (!b) return; localStorage.setItem("kiln-when", b.dataset.when); composer(); $("#text").focus(); };
-$("#stop").onclick = async () => { $("#stop").disabled = true; try { await kiln.act("stop"); } catch (err) { toast(err.message); } $("#stop").disabled = false; composer(); };
+/** Stop the turn on screen, and only that one: over a slow line the next may have begun. */
+async function halt() {
+  const m = kiln.room()?.meta, n = m?.queue.length;
+  try { const v = await kiln.act("stop", { turn: m?.turn }); if (v.late) toast("That turn had already ended."); else if (n && m.held !== undefined) toast(`${n === 1 ? "Your queued message is" : "Your queued messages are"} on hold. Send ${n === 1 ? "it" : "them"} on when you're ready.`); } catch (err) { toast(err.message); }
+}
+$("#stop").onclick = async () => { $("#stop").disabled = true; await halt(); $("#stop").disabled = false; composer(); };
 $("#access").onclick = () => fullAccess(P).catch((e) => toast(e.message));
 $("#say").onsubmit = async (e) => {
   e.preventDefault();
@@ -454,18 +470,21 @@ $("#say").onsubmit = async (e) => {
     if (!(await P.run(text)) && current?.id === r.id && !$("#text").value) write(text);
     return;
   }
-  const once = name();
+  // The same words again after a lost answer go under the same name, so they cannot arrive twice (even after reload).
+  const live = unsure && Date.now() - unsure.at < 9e5 ? unsure : null;
+  const once = live?.text === text && live.room === r.id ? live.once : name();
   if (kiln.asleep) return leave(r, text, once);
   const room = kiln.room(), was = pics, next = later() && room.meta?.busy;
   // Your words show at once; the real thing takes their place when kiln has them.
   const el = document.createElement("div");
   el.className = "item user sending"; el.innerHTML = `<span class="ic">${icon("you")}</span><div class="body">${was.map((p) => `<img class="pic" alt="" src="${p.url}">`).join("")}<div class="me">${esc(text || "What is in this image?")}</div></div>`;
   sent = { el, from: room.from + room.blocks.length, queue: room.meta?.queue.length || 0 };
-  $("#talk .empty")?.remove(); const from = $("#text").getBoundingClientRect(); if (!next) $("#talk").append(el);
+  $("#talk .empty")?.remove(); const from = $("#text").getBoundingClientRect(); const again = once === live?.once; if (!next && !again) $("#talk").append(el);
   $("#text").value = ""; pics = []; drawPics(); localStorage.removeItem(`kiln-draft-${r.id}`);
-  stuck = true; composer(); toEnd(false); if (!next) fly($(".me", el), from);
-  try { await kiln.act(next ? "queue" : "send", { room: r.id, text, images, once }); }
+  stuck = true; composer(); toEnd(false); if (!next && !again) fly($(".me", el), from);
+  try { await kiln.act(next ? "queue" : "send", { room: r.id, text, images, once }); setUnsure(null); }
   catch (err) {
+    if (err.unsure) { setUnsure({ text, room: r.id, once, at: Date.now() }); err.message = "No answer from your computer. Your message may have arrived; sending it again will not send it twice."; }
     el.remove(); if (sent?.el === el) sent = null;
     // The computer went to sleep under it: hand the message to the relay, under the same name so it cannot arrive twice.
     if (err.asleep && line && !images.length) return leave(r, text, once);
@@ -1245,8 +1264,40 @@ tools.setup(kiln, {
   async copyLast() { const b = active.room()?.blocks.findLast((b) => b?.kind === "says"); if (!b) return toast("There is no reply to copy yet."); toast((await toClipboard(b.text)) ? "Copied the last reply" : "This browser would not copy. Select the text and copy it yourself."); },
   mention(path) { if (!active.current) return toast("Open a room first."); const was = active.$("#text").value.trimEnd(); if (!wide.matches) go(`#/room/${active.current.id}`); active.write(`${was ? `${was} ` : ""}${path} `, true); },
 });
-let heard = null;
+let heard = null, toldUpdate = "";
+function drawUpdate() {
+  const box = $("#update"), u = kiln.state?.update;
+  const dismissed = u && sessionStorage.getItem("kiln-update-dismissed") === u.version;
+  if (!u || dismissed) { box.hidden = true; box.dataset.is = ""; return; }
+  if (toldUpdate !== u.version && !u.updating) {
+    toldUpdate = u.version;
+    if (!first || !wide.matches) toast(`kiln v${u.version} is available. Open the sidebar to update.`);
+  }
+  const key = JSON.stringify([u.version, !!u.updating, kiln.readonly]);
+  if (box.dataset.is === key) return;
+  box.dataset.is = key;
+  box.hidden = false;
+  box.innerHTML = `<svg class="i" style="color:var(--hot)"><use href="#up"/></svg><span><b>v${esc(u.version)}</b> ${u.updating ? "updating…" : kiln.readonly ? "in kiln" : "available"}</span>${kiln.readonly || u.updating ? "" : `<button type="button" class="btn main" data-update>Update</button>`}<button type="button" class="round" data-update-hide aria-label="Dismiss update notice"><svg class="i"><use href="#x"/></svg></button>`;
+}
+$("#update").onclick = async (e) => {
+  if (e.target.closest("[data-update-hide]")) {
+    const v = kiln.state?.update?.version;
+    if (v) sessionStorage.setItem("kiln-update-dismissed", v);
+    drawUpdate();
+    return;
+  }
+  const b = e.target.closest("[data-update]");
+  if (!b || !kiln.state?.update) return;
+  const v = kiln.state.update.version;
+  if (!confirm(`Update kiln to v${v} on your computer now? It has to be restarted there afterwards.`)) return;
+  b.disabled = true;
+  kiln.state.update.updating = true;
+  drawUpdate();
+  try { const r = await active.kiln.act("slash", { text: "/update now", sure: true }); toast(r.said || `Updating kiln to v${v}…`); }
+  catch (err) { toast(err.message); kiln.state.update.updating = false; drawUpdate(); }
+};
 function hearTools() {
+  drawUpdate();
   $("#quick").hidden = !able();
   if (!able()) return;
   const n = kiln.state.todos, note = kiln.state.note;

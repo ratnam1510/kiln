@@ -104,7 +104,7 @@ pub fn prompt(st: &Standing, now: i64, changes: Option<String>, waiting: Option<
         p.push_str(&format!("\nYour card is still waiting for the user: \"{q}\". Don't post it again; post a new card only if something changed (it replaces the old one).\n"));
     }
     p.push_str(
-        "\nDo the job now. You run again on schedule, so keep notes in this conversation of what you've already reported. \
+        "\nEverything above this message is from earlier checks. Look again now, and report only what this check finds; say when something is unchanged rather than repeating it as new.\n\nDo the job now. You run again on schedule, so keep notes in this conversation of what you've already reported. \
          If something needs the user's decision, post it with the card tool: one short yes/no question, up to four short facts, and what you recommend; \
          then end your turn (their answer comes back as a message). Don't ask in plain text. \
          If nothing needs the user, reply with exactly NOTHING and nothing else.",

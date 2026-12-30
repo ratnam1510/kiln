@@ -17,8 +17,12 @@ use std::process::{Command, Stdio};
 pub struct Config {
     /// Linear team id issues are filed in, and its key/name for display.
     pub linear_team: Option<(String, String)>,
+    /// Verified Linear account label (name/email).
+    pub linear_who: Option<String>,
     /// Slack channel for bot-token posts (webhooks carry their own channel).
     pub slack_channel: Option<String>,
+    /// Verified Slack account/workspace label (e.g. `bot @kiln in Acme`).
+    pub slack_who: Option<String>,
     /// The user's own MCP servers (from ~/.claude.json) they switched on in kiln.
     pub mcp_on: Vec<String>,
     /// Per repo, per local day: issues filed by standing agents.
@@ -268,6 +272,16 @@ pub fn secretish(line: &str) -> bool {
 /// Strip anything shaped like a credential from text kiln is about to publish.
 pub fn redact(s: &str) -> String {
     const PREFIXES: [&str; 9] = ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxb-", "xoxp-", "lin_api_", "sk-ant-"];
+    static KEYS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(concat!(
+        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+        r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bAIza[\w-]{30,}|\bglpat-[\w-]{16,}|\bnpm_[A-Za-z0-9]{30,}|\bxox[a-z]-[\w-]{10,}",
+        r"|\bsk-(?:proj-|live-|test-)?[\w-]{20,}|\b[rs]k_(?:live|test)_\w{16,}|\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}",
+    )).unwrap());
+    // A one-time code only counts as one beside the words that make it one: "PR 482913" and "#482913" stay.
+    static CODES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(
+        r"(?i)\b((?:verification|security|confirmation|authentication|login|log-in|sign-in|one-time|2fa|mfa|otp|pairing|access)[ -]?(?:pass)?(?:code|pin|password)|otp|passcode)(\W{1,3}(?:is |was |: ?)?\W{0,2})(\d{3}[ -]?\d{3,5}|\d{4,8}|[A-Z0-9]{4}-[A-Z0-9]{4})\b").unwrap());
+    let s = KEYS.replace_all(s, "[redacted]");
+    let s = &*CODES.replace_all(&s, "$1$2[redacted]");
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     'outer: while !rest.is_empty() {
@@ -442,6 +456,10 @@ fn github(op: &str, a: &Value, cwd: &Path, repo: &str, standing: bool) -> Result
                     return Err(format!("{OPEN_PRS} kiln pull requests are already open in {repo}; wait for review"));
                 }
             }
+            // What is reviewed must be what was checked here: nothing may be left out without a word.
+            if crate::git::is_dirty(cwd) {
+                return Err("some changes are not committed, so the pull request would not contain what you checked. Commit them (or remove them), then try again".into());
+            }
             push_branch(cwd, repo, &branch)?;
             let _ = gh(cwd, repo, &["label", "create", "kiln", "-R", repo, "--color", "E07A2E", "--description", "found by a kiln agent", "--force"]);
             gh(cwd, repo, &["pr", "create", "-R", repo, "--head", &branch, "--title", &title, "--body", &body, "--label", "kiln"])
@@ -514,8 +532,15 @@ fn linear_q(key: &str, query: &str, vars: Value) -> Result<Value, String> {
 
 /// Check a Linear key; returns (who, teams as (id, key)).
 pub fn linear_check(key: &str) -> Result<(String, Vec<(String, String)>), String> {
-    let d = linear_q(key, "{ viewer { name } teams { nodes { id key name } } }", json!({}))?;
-    let who = d["viewer"]["name"].as_str().unwrap_or("?").to_string();
+    let d = linear_q(key, "{ viewer { name email } teams { nodes { id key name } } }", json!({}))?;
+    let name = d["viewer"]["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let email = d["viewer"]["email"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let who = match (name, email) {
+        (Some(n), Some(e)) if !n.eq_ignore_ascii_case(e) => format!("{n} ({e})"),
+        (Some(n), _) => n.to_string(),
+        (None, Some(e)) => e.to_string(),
+        (None, None) => "?".to_string(),
+    };
     let teams = d["teams"]["nodes"].as_array().map(|a| a.iter().map(|t| (t["id"].as_str().unwrap_or("").to_string(), t["key"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
     Ok((who, teams))
 }
@@ -554,7 +579,12 @@ pub fn slack_check(secret: &str) -> Result<String, String> {
     let base = std::env::var("KILN_SLACK_URL").unwrap_or_else(|_| "https://slack.com/api".into());
     let v: Value = serde_json::from_str(&post(&format!("{base}/auth.test"), &[format!("Authorization: Bearer {secret}")], &json!({}))?).map_err(|e| e.to_string())?;
     if v["ok"].as_bool() == Some(true) {
-        Ok(format!("bot in {}", v["team"].as_str().unwrap_or("Slack")))
+        let team = v["team"].as_str().unwrap_or("Slack");
+        let user = v["user"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        Ok(match user {
+            Some(u) => format!("bot @{u} in {team}"),
+            None => format!("bot in {team}"),
+        })
     } else {
         Err(format!("Slack: {}", v["error"].as_str().unwrap_or("not ok")))
     }
@@ -588,9 +618,11 @@ pub struct Linked {
     /// This folder's repo and the account kiln uses for it.
     pub repo: Option<(String, String)>,
     pub linear: bool,
+    pub linear_who: Option<String>,
     pub linear_team: Option<String>,
     /// "webhook" or "bot".
     pub slack: Option<&'static str>,
+    pub slack_who: Option<String>,
     pub slack_channel: Option<String>,
     /// The person's MCP servers and whether each is on in kiln.
     pub mcp: Vec<(String, bool)>,
@@ -600,12 +632,16 @@ pub fn linked(cwd: &Path) -> Linked {
     let c = config();
     let github = gh_accounts();
     let repo = if github.is_empty() { None } else { gh_who(cwd) };
+    let linear = secret("linear").is_some();
+    let slack = secret("slack").map(|s| if s.starts_with("https://") { "webhook" } else { "bot" });
     Linked {
         github,
         repo,
-        linear: secret("linear").is_some(),
+        linear,
+        linear_who: if linear { c.linear_who } else { None },
         linear_team: c.linear_team.map(|t| t.1),
-        slack: secret("slack").map(|s| if s.starts_with("https://") { "webhook" } else { "bot" }),
+        slack,
+        slack_who: if slack.is_some() { c.slack_who } else { None },
         slack_channel: c.slack_channel.clone(),
         mcp: user_mcp().into_iter().map(|(k, _)| { let on = c.mcp_on.contains(&k); (k, on) }).collect(),
     }
@@ -619,14 +655,16 @@ impl Linked {
             (Some((repo, a)), _) => format!("GitHub   connected · {repo} as {a}"),
             (None, _) => format!("GitHub   connected as {} · this folder has no GitHub remote", self.github.join(", ")),
         };
+        let lin_who = self.linear_who.as_deref().map(|w| format!(" as {w}")).unwrap_or_default();
         let lin = match (self.linear, &self.linear_team) {
-            (true, Some(k)) => format!("Linear   connected · team {k}"),
-            (true, None) => "Linear   connected · no team chosen yet".into(),
+            (true, Some(k)) => format!("Linear   connected{lin_who} · team {k}"),
+            (true, None) => format!("Linear   connected{lin_who} · no team chosen yet"),
             _ => "Linear   not connected".into(),
         };
+        let sl_who = self.slack_who.as_deref().map(|w| format!(" · {w}")).unwrap_or_default();
         let sl = match self.slack {
             Some("webhook") => "Slack    connected (incoming webhook)".to_string(),
-            Some(_) => format!("Slack    connected (bot) · channel {}", self.slack_channel.as_deref().unwrap_or("not set")),
+            Some(_) => format!("Slack    connected (bot){sl_who} · channel {}", self.slack_channel.as_deref().unwrap_or("not set")),
             None => "Slack    not connected".into(),
         };
         let mcp = if self.mcp.is_empty() {
@@ -1027,6 +1065,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codes_and_keys_are_hidden_and_numbers_that_are_not_stay() {
+        for (said, hidden) in [("Your verification code is 482913.", "482913"), ("OTP: 1234", "1234"), ("login code 493 201 now", "493 201"), ("pairing code 6419-642C", "6419-642C"), ("one-time password: 90210413", "90210413"),
+            ("key sk-proj-abcdefghijklmnopqrstuvwx", "abcdefghij"), ("AKIAIOSFODNN7EXAMPLE", "IOSFODNN7"), ("a -----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY----- b", "MIIE")] {
+            let r = redact(said);
+            assert!(r.contains("[redacted]") && !r.contains(hidden), "{said} -> {r}");
+        }
+        for fine in ["Fixes #482913", "see PR 482913 and issue 1234", "error code 404", "exit code 101 after 482913 ms", "build 20261226", "the code is 5000 lines", "ask-me-anything-about-this-topic", "commit 9b5e95b"] {
+            assert_eq!(redact(fine), fine);
+        }
+    }
+
+    #[test]
     fn redacts_tokens_and_hooks() {
         let s = redact("token ghp_abcdefghijklmnop and xoxb-1234567890-abc hook https://hooks.slack.com/services/T/B/x end");
         assert!(!s.contains("ghp_abc") && !s.contains("xoxb-123") && !s.contains("hooks.slack"), "{s}");
@@ -1088,14 +1138,17 @@ mod tests {
             github: vec!["octo".into()],
             repo: Some(("octo/demo".into(), "octo".into())),
             linear: true,
+            linear_who: Some("Alice (alice@acme.test)".into()),
             linear_team: Some("ENG".into()),
             slack: Some("bot"),
+            slack_who: Some("bot @kiln in Acme".into()),
             slack_channel: Some("#eng".into()),
             mcp: vec![("pencil".into(), true), ("bili".into(), false)],
         }
         .describe();
         assert!(on.contains("octo/demo as octo"), "{on}");
-        assert!(on.contains("team ENG") && on.contains("channel #eng"), "{on}");
+        assert!(on.contains("as Alice (alice@acme.test)") && on.contains("team ENG"), "{on}");
+        assert!(on.contains("bot @kiln in Acme") && on.contains("channel #eng"), "{on}");
         assert!(on.contains("● pencil") && on.contains("○ bili"), "{on}");
         assert_eq!(key_prompt("linear").0, "Linear API key");
     }

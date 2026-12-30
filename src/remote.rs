@@ -131,6 +131,8 @@ struct Auth {
     line: Option<bool>,
     note: Option<String>,
     readonly: bool,
+    /// What the latest named requests came to, for a browser whose answer got lost. `None`: still at it.
+    answers: std::collections::VecDeque<(String, Option<Value>)>,
 }
 
 pub struct Handle {
@@ -245,6 +247,7 @@ impl Handle {
             line: None,
             note: None,
             readonly: opts.readonly,
+            answers: Default::default(),
         }));
         let (news, _) = watch::channel(0u64);
         let mut tasks = Vec::new();
@@ -528,6 +531,32 @@ impl Conn {
         true
     }
 
+    fn keep_answer(&self, key: &str, v: Option<Value>) {
+        let mut a = self.auth.lock().unwrap();
+        match a.answers.iter_mut().find(|(k, _)| k == key) {
+            Some(e) => e.1 = v,
+            None => {
+                a.answers.push_back((key.into(), v));
+                if a.answers.len() > 64 {
+                    a.answers.pop_front();
+                }
+            }
+        }
+    }
+
+    /// What a request came to the first time it was made, waiting for it if it is still under way.
+    async fn answered(&self, key: &str) -> Option<Value> {
+        for _ in 0..600 {
+            match self.auth.lock().unwrap().answers.iter().find(|(k, _)| k == key) {
+                None => return None,
+                Some((_, Some(v))) => return Some(v.clone()),
+                Some((_, None)) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
     /// Something a browser asked for while this computer was asleep. Each is done once.
     pub async fn mail(&self, who: &str, m: Value) {
         let (Some(id), Some(at)) = (m["id"].as_str().filter(|s| s.len() <= 64), m["at"].as_u64()) else { return };
@@ -667,9 +696,33 @@ impl Conn {
                 let v = self.ask(Req::Image(room, n)).await;
                 let Some(p) = v["path"].as_str().map(PathBuf::from) else { return Reply::err("404 Not Found", "not found") };
                 let Some(kind) = image_kind(&p) else { return Reply::err("404 Not Found", "not found") };
+                let is_video = kind.starts_with("video/");
+                let cap = if is_video { 64 * 1024 * 1024 } else { 4 * MAX_UPLOAD };
                 return match tokio::fs::read(&p).await {
-                    Ok(b) if b.len() <= 4 * MAX_UPLOAD => Reply { status: "200 OK", kind: kind.into(), extra: vec![("Cache-Control", "private, max-age=3600".into())], body: b.into() },
-                    _ => Reply::err("404 Not Found", "That image is gone."),
+                    Ok(b) if b.len() <= cap => {
+                        let total = b.len();
+                        let range_hdr = r.header("range");
+                        if is_video {
+                            if let Some((start, end)) = parse_byte_range(range_hdr, total) {
+                                return Reply {
+                                    status: "206 Partial Content",
+                                    kind: kind.into(),
+                                    extra: vec![
+                                        ("Accept-Ranges", "bytes".into()),
+                                        ("Content-Range", format!("bytes {start}-{end}/{total}")),
+                                        ("Cache-Control", "private, max-age=3600".into()),
+                                    ],
+                                    body: b[start..=end].to_vec().into(),
+                                };
+                            }
+                        }
+                        let mut extra = vec![("Cache-Control", "private, max-age=3600".into())];
+                        if is_video {
+                            extra.push(("Accept-Ranges", "bytes".into()));
+                        }
+                        Reply { status: "200 OK", kind: kind.into(), extra, body: b.into() }
+                    }
+                    _ => Reply::err("404 Not Found", "That media file is gone or too large."),
                 };
             }
             if let (Some(room), Some(n)) = (id("/api/earlier/"), arg("from").and_then(|n| n.parse().ok())) {
@@ -725,10 +778,17 @@ impl Conn {
             "/api/action" => {
                 let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Reply::err("400 Bad Request", "bad action") };
                 // A browser that lost its line mid-request asks again under the same name.
-                if v["once"].as_str().is_some_and(|id| !self.first(&me, id)) {
-                    return Reply::ok(&json!({ "ok": true, "room": v["room"], "again": true }));
+                let key = v["once"].as_str().map(|id| format!("{me} {id}"));
+                if let (Some(id), Some(key)) = (v["once"].as_str(), &key) {
+                    if !self.first(&me, id) {
+                        return Reply::ok(&self.answered(key).await.unwrap_or_else(|| json!({ "ok": true, "room": v["room"], "again": true })));
+                    }
+                    self.keep_answer(key, None);
                 }
                 let done = self.ask(Req::Action(v)).await;
+                if let Some(key) = &key {
+                    self.keep_answer(key, Some(done.clone()));
+                }
                 self.news.send_modify(|n| *n += 1);
                 Reply::ok(&done)
             }
@@ -833,8 +893,35 @@ fn image_kind(p: &std::path::Path) -> Option<&'static str> {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" | "m4v" => "video/quicktime",
+        "mkv" => "video/x-matroska",
         _ => return None,
     })
+}
+
+fn parse_byte_range(hdr: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = hdr.trim().strip_prefix("bytes=")?;
+    let (s, e) = spec.split_once('-')?;
+    if s.is_empty() {
+        let len: usize = e.trim().parse().ok()?;
+        let start = total.saturating_sub(len.min(total));
+        return Some((start, total - 1));
+    }
+    let start: usize = s.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if e.trim().is_empty() {
+        total - 1
+    } else {
+        e.trim().parse::<usize>().ok()?.min(total - 1)
+    };
+    (start <= end).then_some((start, end))
 }
 
 pub fn upload_dir() -> PathBuf {
@@ -960,6 +1047,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_that_got_lost_is_given_again_and_the_work_is_not() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let h = Handle::start(Opts { readonly: false, lan: false, anywhere: false, port: 0 }, None, tx.clone()).unwrap();
+        let did = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = did.clone();
+        tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                if let Msg::Remote(Req::Action(a), reply) = m {
+                    let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let _ = reply.send(if a["op"] == "bad" { json!({ "error": "no" }) } else { json!({ "ok": true, "text": k }) });
+                }
+            }
+        });
+        let conn = Conn { auth: h.auth.clone(), news: h.news.clone(), out: tx, peer: None };
+        let me = conn.welcome("Mozilla Safari Macintosh", &[7; 32]).unwrap();
+        let ask = |v: Value| { let r = Request::sealed("POST".into(), "/api/action".into(), "application/json".into(), v.to_string().into_bytes(), me.clone()); let c = &conn; async move { let r = c.answer(&r).await; (r.parts().0, serde_json::from_slice::<Value>(r.parts().2).unwrap()) } };
+        // The second asks while the first is still being done.
+        let (a, b) = tokio::join!(ask(json!({ "op": "x", "once": "same" })), async { tokio::time::sleep(Duration::from_millis(60)).await; ask(json!({ "op": "x", "once": "same" })).await });
+        assert_eq!(a, b);
+        assert_eq!(ask(json!({ "op": "x", "once": "same" })).await, a);
+        assert_eq!(did.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A refusal is still a refusal the second time, not a yes.
+        assert_eq!(ask(json!({ "op": "bad", "once": "other" })).await.0, 400);
+        assert_eq!(ask(json!({ "op": "bad", "once": "other" })).await.0, 400);
+        assert_eq!(did.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn files_are_served_locked_down_and_revalidated() {
         let (_h, port, _) = server(false);
         let r = call(port, format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
@@ -986,6 +1102,21 @@ mod tests {
         assert_eq!(browser_name("Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605 Version/26.0 Mobile Safari/604.1"), "Safari on iPhone");
         assert_eq!(browser_name("curl/8"), "A browser");
         assert_eq!(fingerprint("a"), 0xe40c292c);
+    }
+
+    #[test]
+    fn video_and_gif_media_types_and_byte_ranges_work() {
+        use std::path::Path;
+        assert_eq!(image_kind(Path::new("demo.gif")), Some("image/gif"));
+        assert_eq!(image_kind(Path::new("demo.mp4")), Some("video/mp4"));
+        assert_eq!(image_kind(Path::new("demo.webm")), Some("video/webm"));
+        assert_eq!(image_kind(Path::new("demo.mov")), Some("video/quicktime"));
+        assert_eq!(image_kind(Path::new("evil.html")), None);
+        assert_eq!(parse_byte_range("bytes=0-99", 500), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=400-", 500), Some((400, 499)));
+        assert_eq!(parse_byte_range("bytes=-50", 500), Some((450, 499)));
+        assert_eq!(parse_byte_range("bytes=600-700", 500), None);
+        assert_eq!(parse_byte_range("bytes=0-99", 0), None);
     }
 
     /// The relay's side of the door: the same answers, but only for a browser we share a key with.

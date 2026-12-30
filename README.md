@@ -75,6 +75,8 @@ The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, ful
 
 Newest first. The full notes are in [CHANGELOG.md](CHANGELOG.md), and each install is on the [releases](https://github.com/ratnam1510/kiln/releases) page.
 
+**[0.1.12](https://github.com/ratnam1510/kiln/releases/tag/v0.1.12)** · thinking you can watch and open, in the terminal and the browser, side chats that know about each other, pictures and videos from agents, background jobs for long commands, and a Stop that means it.
+
 **[0.1.11](https://github.com/ratnam1510/kiln/releases/tag/v0.1.11)** · two runs side by side in your browser, a live view of what the agent is thinking, every model in one picker, and `/update` and copying that work on every computer.
 
 **[0.1.10](https://github.com/ratnam1510/kiln/releases/tag/v0.1.10)** · the website, redesigned around the run: every step drawn as dots, the latest tests, build and lint as proof beside it, a warning when an agent goes in circles, commit and merge in one press, and ⌘K to find anything.

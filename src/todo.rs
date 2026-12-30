@@ -219,13 +219,15 @@ pub fn server(cwd: &Path, link: &[(String, String)]) -> Option<(String, Vec<Stri
     let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
     let args = vec!["mcp".to_string(), "--project".to_string(), project_of(cwd)];
     let mut env = vec![("KILN_DATA".to_string(), crate::store::data_dir().to_string_lossy().into_owned())];
+    // Some agents start their servers in a folder of their own.
+    env.push(("KILN_CWD".to_string(), cwd.to_string_lossy().into_owned()));
     env.extend(link.iter().cloned());
     Some((exe, args, env))
 }
 
 pub const TOOLS: [&str; 4] = ["todo_add", "todo_list", "todo_done", "remind"];
 /// Pre-allowed at the agent too: kiln asks the user itself before any work is handed on.
-pub const AGENT_TOOLS: [&str; 5] = ["agent_start", "agent_wait", "side_chat", "card", "connect"];
+pub const AGENT_TOOLS: [&str; 9] = ["agent_start", "agent_wait", "side_chat", "side_list", "side_read", "side_send", "show_media", "card", "connect"];
 /// Self-evolving durable memory and skill playbook tools (forwarded over `KILN_SOCK`).
 pub const EVOLVE_TOOLS: [&str; 2] = ["memory_manage", "skill_manage"];
 /// The room's Python kernel. Pre-allowed at the agent: kiln shows each cell and asks itself
@@ -274,6 +276,25 @@ fn agent_tools() -> Value {
             "model":{"type":"string","description":"Optional model for the chat, as the user named it (e.g. 'sonnet 5.5'). Pass it whenever the user asked for one."},
             "title":{"type":"string","description":"Name for the side chat tab. Always pass one: the name the user gave, or a few words for what the chat is for."},
             "message":{"type":"string","description":"Optional first message, typed into the side chat for the user to send."}}}},
+        {"name":"side_list","description":"List this room family: the main chat and its side chats/helpers with id, role, agent, state, branch, edits and last line.",
+         "inputSchema":{"type":"object","properties":{}}},
+        {"name":"side_read","description":"Read context, files touched, test proofs and recent messages of another chat in this room family. Omit id to read the main chat.",
+         "inputSchema":{"type":"object","properties":{
+            "id":{"type":"integer","description":"Chat id from side_list; omit for main."},
+            "limit":{"type":"integer","description":"Recent entries to show (default 12, max 40)."},
+            "offset":{"type":"integer","description":"Skip newest N entries."},
+            "include_tools":{"type":"boolean","description":"Include tool calls (default true)."}}}},
+        {"name":"side_send","description":"Send a message to another chat in this room family (main or side chat). Omit id to message main. Steers or queues if busy.",
+         "inputSchema":{"type":"object","properties":{
+            "id":{"type":"integer","description":"Chat id from side_list; omit for main."},
+            "message":{"type":"string","description":"Message to send."},
+            "steer":{"type":"boolean","description":"Steer running turn if busy."}},
+          "required":["message"]}},
+        {"name":"show_media","description":"Show an image, GIF, or video file inline in this chat (both terminal and web). Supports png, jpg, webp, gif, mp4, webm, mov, m4v, mkv.",
+         "inputSchema":{"type":"object","properties":{
+            "path":{"type":"string","description":"File path (relative to project or absolute)."},
+            "caption":{"type":"string","description":"Optional short caption."}},
+          "required":["path"]}},
         {"name":"card","description":"Put one decision in front of the user as a card in kiln's sidebar: a short yes/no question, up to four short facts, and what you recommend. They answer yes, no, later, or in their own words, and the answer comes back to you as a new message, so end your turn after posting. Use it instead of asking in plain text when you need their decision, especially on a scheduled check. Never use it to ask for permission to run tools: kiln asks for those itself.",
          "inputSchema":{"type":"object","properties":{
             "question":{"type":"string","description":"One line, answerable yes or no."},
@@ -333,7 +354,45 @@ fn evolve_tools() -> Value {
     ])
 }
 
-fn tools() -> Value {
+/// Per-tool description cap (chars) and full catalog cap (chars) to keep MCP overhead bounded.
+pub const TOOL_DESC_BUDGET: usize = 130;
+pub const TOOL_PROP_DESC_BUDGET: usize = 34;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const TOOL_CATALOG_BUDGET: usize = 16_000;
+pub const TOOL_PAGE_SIZE: usize = 16;
+
+fn trim_to(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max.saturating_sub(1)).collect();
+    // Prefer a sentence or word boundary so instructions never cut mid-word.
+    let cut = head.rfind(". ").filter(|&i| i >= head.len() / 2)
+        .map(|i| i + 1)
+        .or_else(|| head.rfind(' ').filter(|&i| i >= head.len() / 2))
+        .unwrap_or(head.len());
+    format!("{}…", head[..cut].trim_end())
+}
+
+fn budget_tools(mut list: Value) -> Value {
+    if let Some(arr) = list.as_array_mut() {
+        for tool in arr.iter_mut() {
+            if let Some(desc) = tool["description"].as_str().map(str::to_string) {
+                tool["description"] = json!(trim_to(&desc, TOOL_DESC_BUDGET));
+            }
+            if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
+                for prop in props.values_mut() {
+                    if let Some(pd) = prop["description"].as_str().map(str::to_string) {
+                        prop["description"] = json!(trim_to(&pd, TOOL_PROP_DESC_BUDGET));
+                    }
+                }
+            }
+        }
+    }
+    list
+}
+
+fn full_tools() -> Value {
     tools_for(
         std::env::var_os("KILN_SOCK").is_some(),
         std::env::var_os("KILN_AGENTS").is_some(),
@@ -341,6 +400,26 @@ fn tools() -> Value {
         std::env::var_os("KILN_PY").is_some(),
         std::env::var_os("KILN_OCTOPUS").is_some(),
     )
+}
+
+fn tools() -> Value {
+    budget_tools(full_tools())
+}
+
+/// Full untrimmed description sent once the first time a trimmed tool is actually used.
+fn first_use_doc(name: &str) -> Option<String> {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+    static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    let full = full_tools().as_array()?.iter().find(|t| t["name"] == name)?["description"].as_str()?.to_string();
+    if full.chars().count() <= TOOL_DESC_BUDGET {
+        return None;
+    }
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string()) {
+        Some(full)
+    } else {
+        None
+    }
 }
 
 fn tools_for(sock: bool, agents: bool, has_tools: bool, has_py: bool, has_oct: bool) -> Value {
@@ -377,7 +456,63 @@ fn tools_for(sock: bool, agents: bool, has_tools: bool, has_py: bool, has_oct: b
             a.push(crate::octopus::schema());
         }
     }
+    // An agent only runs calls side by side when it knows they change nothing.
+    for tool in t.as_array_mut().into_iter().flatten() {
+        if order(tool["name"].as_str().unwrap_or(""), &Value::Null) != Order::Write {
+            tool["annotations"] = json!({"readOnlyHint": true});
+        }
+    }
     t
+}
+
+/// How a call stands to the others in flight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Order {
+    /// Looks at files: beside other looks, but after the changes asked for before it.
+    Read,
+    /// May change something: alone, in the order asked.
+    Write,
+    /// Touches nothing the others care about, and may take long.
+    Free,
+}
+
+fn order(name: &str, a: &Value) -> Order {
+    match name {
+        "read" | "grep" | "glob" | "ls" => Order::Read,
+        "web_fetch" | "web_search" | "agent_wait" | "side_list" | "side_read" | "show_media" | "todo_list" | "github_issues" | "github_ci" | "linear_issues" => Order::Free,
+        // Stopping a job is a change; waiting for one must not hold up the rest.
+        "job" if a["action"] != "stop" && !a.is_null() => Order::Free,
+        n if crate::doc::TOOLS.contains(&n) => Order::Free,
+        _ => Order::Write,
+    }
+}
+
+/// Lets calls through in the order they came, side by side where that is safe.
+#[derive(Default)]
+struct Gate {
+    open: std::sync::Mutex<Vec<(u64, Order)>>,
+    moved: std::sync::Condvar,
+}
+
+impl Gate {
+    /// Take a place in line; called in the order the calls arrive.
+    fn line_up(&self, n: u64, o: Order) {
+        if o != Order::Free {
+            self.open.lock().unwrap_or_else(|e| e.into_inner()).push((n, o));
+        }
+    }
+
+    fn pass<T>(&self, n: u64, o: Order, f: impl FnOnce() -> T) -> T {
+        if o == Order::Free {
+            return f();
+        }
+        let g = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.moved.wait_while(g, |l| l.iter().any(|(m, p)| *m < n && (o == Order::Write || *p == Order::Write))).unwrap_or_else(|e| e.into_inner()));
+        let r = f();
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).retain(|(m, _)| *m != n);
+        self.moved.notify_all();
+        r
+    }
 }
 
 fn python_tool() -> Value {
@@ -411,7 +546,26 @@ fn forward_request(name: &str, a: &Value, room: u64) -> Value {
     req
 }
 
+/// A call checked against what the tool takes, before anything is run or anyone is asked.
+fn checked(name: &str, a: &Value) -> Result<Value, String> {
+    let mut a = a.clone();
+    match tools().as_array().into_iter().flatten().find(|t| t["name"] == name) {
+        Some(t) => crate::tools::check_args(name, &t["inputSchema"], &mut a)?,
+        None if !allowed().any(|n| n == name) => {
+            let have = tools().as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(str::to_string)).collect::<Vec<_>>().join(", ");
+            return Err(format!("there is no tool called {name}. You have: {have}"));
+        }
+        None => {}
+    }
+    Ok(a)
+}
+
 fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Result<String, String> {
+    let a = &checked(name, a)?;
+    let with_doc = |r: Result<String, String>| match (r, first_use_doc(name)) {
+        (Ok(text), Some(doc)) => Ok(format!("{text}\n\n(kiln first-use guide for {name}: {doc})")),
+        (r, _) => r,
+    };
     if AGENT_TOOLS.contains(&name)
         || EVOLVE_TOOLS.contains(&name)
         || PY_TOOLS.contains(&name)
@@ -421,10 +575,10 @@ fn call(db: &Connection, project: &str, name: &str, a: &Value, off: i64) -> Resu
         || crate::integrations::NAMES.contains(&name)
     {
         let room: u64 = std::env::var("KILN_ROOM").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
-        return ask_kiln(forward_request(name, a, room));
+        return with_doc(ask_kiln(forward_request(name, a, room)));
     }
     if crate::doc::TOOLS.contains(&name) {
-        let root = std::env::current_dir().unwrap_or_default();
+        let root = std::env::var_os("KILN_CWD").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let room: u64 = std::env::var("KILN_ROOM").ok().and_then(|r| r.parse().ok()).unwrap_or(0);
         return crate::doc::call(&root, name, a, || ask_kiln(json!({"op": "doc_viewing", "room": room})));
     }
@@ -488,6 +642,16 @@ pub(crate) fn mcp_reply(
     tools: impl FnOnce() -> Value,
     call: impl FnOnce(&str, &Value) -> Result<String, String>,
 ) -> Option<Value> {
+    mcp_reply_paged(msg, server, TOOL_PAGE_SIZE, tools, call)
+}
+
+pub(crate) fn mcp_reply_paged(
+    msg: &Value,
+    server: &str,
+    page_size: usize,
+    tools: impl FnOnce() -> Value,
+    call: impl FnOnce(&str, &Value) -> Result<String, String>,
+) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let result = match method {
@@ -496,7 +660,27 @@ pub(crate) fn mcp_reply(
             json!({"protocolVersion": v, "capabilities": {"tools": {}}, "serverInfo": {"name": server, "version": env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools()}),
+        "tools/list" => {
+            let all = tools();
+            if let Some(cur) = msg["params"].get("cursor").filter(|v| !v.is_null()) {
+                let Some(start) = cur.as_str().and_then(|s| s.parse::<usize>().ok()) else {
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "invalid cursor"}}));
+                };
+                let items = all.as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+                if start > items.len() {
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "cursor past end of tool catalog"}}));
+                }
+                let step = page_size.max(1);
+                let end = (start + step).min(items.len());
+                let mut res = json!({"tools": items[start..end]});
+                if end < items.len() {
+                    res["nextCursor"] = json!(end.to_string());
+                }
+                res
+            } else {
+                json!({"tools": all})
+            }
+        }
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
@@ -515,7 +699,54 @@ pub fn serve(project: Option<String>) -> anyhow::Result<()> {
     let project = project.unwrap_or_else(|| project_of(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))));
     let db = open(&crate::store::data_dir())?;
     let off = crate::usage::utc_offset();
-    serve_stdio(|msg| handle(&db, &project, msg, off))
+    drop(db);
+    let dir = crate::store::data_dir();
+    // Each call has a thread of its own, so a long command holds up neither a look at a file nor a ping.
+    serve_side_by_side(std::io::stdin().lock(), std::io::stdout(), move |msg| handle(&open(&dir).ok()?, &project, msg, off))
+}
+
+fn say<W: Write>(out: &std::sync::Mutex<W>, v: Value) -> std::io::Result<()> {
+    let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+    writeln!(o, "{v}")?;
+    o.flush()
+}
+
+fn serve_side_by_side(input: impl BufRead, out: impl Write + Send + 'static, handle: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static) -> anyhow::Result<()> {
+    use std::sync::{Arc, Mutex};
+    let (gate, out, handle) = (Arc::new(Gate::default()), Arc::new(Mutex::new(out)), Arc::new(handle));
+    let mut work: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    for (n, line) in input.lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg = match serde_json::from_str::<Value>(&line) {
+            Ok(m) => m,
+            Err(e) => {
+                say(&out, json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("that was not JSON: {e}")}}))?;
+                continue;
+            }
+        };
+        if msg["method"] != "tools/call" {
+            if let Some(r) = handle(&msg) {
+                say(&out, r)?;
+            }
+            continue;
+        }
+        let (n, o) = (n as u64, order(msg["params"]["name"].as_str().unwrap_or(""), &msg["params"]["arguments"]));
+        gate.line_up(n, o);
+        let (gate, out, handle) = (gate.clone(), out.clone(), handle.clone());
+        work.retain(|w| !w.is_finished());
+        work.push(std::thread::spawn(move || {
+            if let Some(r) = gate.pass(n, o, || handle(&msg)) {
+                let _ = say(&out, r);
+            }
+        }));
+    }
+    for w in work {
+        let _ = w.join();
+    }
+    Ok(())
 }
 
 pub(crate) fn serve_stdio(handle: impl Fn(&Value) -> Option<Value>) -> anyhow::Result<()> {
@@ -552,6 +783,59 @@ mod tests {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(parse_when("soon", now, off), None);
         assert_eq!(parse_when("25:00", now, off), None);
+    }
+
+    #[test]
+    fn reads_go_side_by_side_and_writes_keep_their_place() {
+        use std::sync::{Arc, Mutex};
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = log.clone();
+        let msg = |id: u32, name: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}}).to_string();
+        let input = [msg(1, "read"), msg(2, "read"), msg(3, "edit"), msg(4, "read"), msg(5, "agent_wait"), "not json".into(), json!({"jsonrpc":"2.0","id":6,"method":"ping"}).to_string()].join("\n");
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct W(Arc<Mutex<Vec<u8>>>);
+        impl Write for W {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend_from_slice(b); Ok(b.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let t = std::time::Instant::now();
+        serve_side_by_side(std::io::Cursor::new(input), W(out.clone()), move |m| {
+            if m["method"] == "tools/call" {
+                l.lock().unwrap().push(format!("+{}", m["id"]));
+                std::thread::sleep(std::time::Duration::from_millis(if m["id"] == 5 { 500 } else { 150 }));
+                l.lock().unwrap().push(format!("-{}", m["id"]));
+            }
+            Some(json!({"id": m["id"]}))
+        }).unwrap();
+        assert!(t.elapsed().as_millis() < 900, "one after another would take 1100 ms");
+        let log = log.lock().unwrap().clone();
+        let at = |s: &str| log.iter().position(|x| x == s).unwrap();
+        assert!(at("+2") < at("-1"), "two looks overlap: {log:?}");
+        assert!(at("+3") > at("-1") && at("+3") > at("-2"), "a change waits for the looks before it");
+        assert!(at("+4") > at("-3"), "and a look after it sees the change");
+        assert!(at("+5") < at("-3"), "waiting for a helper holds nobody up");
+        let out = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert_eq!(out.lines().count(), 7);
+        assert!(out.contains("-32700"));
+        assert_eq!(serde_json::from_str::<Value>(out.lines().next().unwrap()).unwrap()["error"]["code"], -32700, "nothing waits for the slow ones");
+    }
+
+    #[test]
+    fn a_bad_call_is_told_everything_that_is_wrong_with_it() {
+        let schema = |n: &str| crate::tools::schemas().into_iter().find(|t| t["name"] == n).unwrap()["inputSchema"].clone();
+        let check = |n: &str, mut a: Value| crate::tools::check_args(n, &schema(n), &mut a).map(|_| a);
+        let e = check("write", json!({"file": "a.rs", "content": 3})).unwrap_err();
+        assert!(e.contains("`path` is missing (string)") && e.contains("`content` must be a string, not 3") && e.contains("`file` is not something it takes"), "{e}");
+        assert!(check("write", json!({"path": "a"})).unwrap_err().contains("`content` is missing"), "this used to empty the file");
+        assert!(check("write", json!({"path": "a", "content": ""})).is_ok(), "an empty file can be meant");
+        assert_eq!(check("read", json!({"path": "a", "offset": "12", "limit": 5.0})).unwrap(), json!({"path": "a", "offset": 12, "limit": 5}));
+        assert!(check("read", json!({"path": "a", "offset": 0})).unwrap_err().contains("1 or more"));
+        assert!(check("edit", json!({"path": "a", "old": "x", "new": "x"})).unwrap_err().contains("the same"));
+        assert!(check("job", json!({"action": "kill"})).unwrap_err().contains("wait, output, stop, list"));
+        assert!(check("job", json!({"action": "wait"})).unwrap_err().contains("`id`"));
+        let e = check("write", json!({"path": "a", "content": "x".repeat(4 * 1024 * 1024 + 1500)})).unwrap_err();
+        assert!(e.contains("1,500 over the limit of 4,194,304"), "{e}");
+        assert!(checked("frobnicate", &json!({})).unwrap_err().contains("todo_add"));
     }
 
     #[test]
@@ -690,5 +974,53 @@ mod tests {
         );
         assert_eq!(ask_kiln_at(sock_str, skill_req).unwrap(), "ok:skill_manage");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn tool_catalog_is_budgeted_paginated_and_gives_full_guide_once() {
+        let full = budget_tools(tools_for(true, true, true, true, true));
+        let arr = full.as_array().unwrap();
+        for t in arr {
+            let d = t["description"].as_str().unwrap_or("");
+            assert!(d.chars().count() <= TOOL_DESC_BUDGET, "{} desc {} > {}", t["name"], d.chars().count(), TOOL_DESC_BUDGET);
+            if let Some(props) = t["inputSchema"]["properties"].as_object() {
+                for (pk, pv) in props {
+                    let pd = pv["description"].as_str().unwrap_or("");
+                    assert!(pd.chars().count() <= TOOL_PROP_DESC_BUDGET, "{}.{pk} desc {} > {}", t["name"], pd.chars().count(), TOOL_PROP_DESC_BUDGET);
+                }
+            }
+        }
+        let total = serde_json::to_string(&full).unwrap().len();
+        assert!(total <= TOOL_CATALOG_BUDGET, "catalog bytes {total} > {TOOL_CATALOG_BUDGET}");
+
+        // Pagination with cursor walks every tool exactly once.
+        let mut seen = Vec::new();
+        let mut cursor = Some("0".to_string());
+        while let Some(c) = cursor {
+            let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":c}});
+            let rep = mcp_reply_paged(&msg, "kiln", 5, || full.clone(), |_, _| Ok(String::new())).unwrap();
+            for t in rep["result"]["tools"].as_array().unwrap() {
+                seen.push(t["name"].as_str().unwrap().to_string());
+            }
+            cursor = rep["result"]["nextCursor"].as_str().map(str::to_string);
+        }
+        assert_eq!(seen.len(), arr.len());
+
+        // Invalid cursors return JSON-RPC -32602.
+        let bad = mcp_reply_paged(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":"nope"}}), "kiln", 5, || full.clone(), |_, _| Ok(String::new())).unwrap();
+        assert_eq!(bad["error"]["code"], -32602);
+        let oob = mcp_reply_paged(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":"999"}}), "kiln", 5, || full.clone(), |_, _| Ok(String::new())).unwrap();
+        assert_eq!(oob["error"]["code"], -32602);
+
+        // No cursor returns the full catalog for non-paginating clients.
+        let all = mcp_reply_paged(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}), "kiln", 5, || full.clone(), |_, _| Ok(String::new())).unwrap();
+        assert_eq!(all["result"]["tools"].as_array().unwrap().len(), arr.len());
+        assert!(all["result"].get("nextCursor").is_none());
+
+        // First-use doc is returned once for a trimmed tool (chrome or computer).
+        unsafe { std::env::set_var("KILN_SOCK", "1"); std::env::set_var("KILN_TOOLS", "1"); }
+        assert!(first_use_doc("chrome").is_some());
+        assert!(first_use_doc("chrome").is_none());
+        unsafe { std::env::remove_var("KILN_SOCK"); std::env::remove_var("KILN_TOOLS"); }
     }
 }
