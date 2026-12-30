@@ -364,6 +364,17 @@ impl Trail {
     }
 }
 
+/// An agent woken by typing keeps quiet about it: nothing shows, and nothing is said when it cannot start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Wake {
+    #[default]
+    No,
+    Coming,
+    Up,
+    /// It could not. Send tries again and says why.
+    Failed,
+}
+
 /// How this room's thoughts are moving. Empty at rest.
 #[derive(Default)]
 pub struct Mind {
@@ -448,6 +459,8 @@ pub struct Thread {
     proc_waiters: Vec<tokio::sync::watch::Receiver<bool>>,
     pub busy: bool,
     pub starting: bool,
+    /// Its agent was started because you began to type, and has been told nothing yet.
+    pub wake: Wake,
     pub approvals: VecDeque<ApprovalReq>,
     pub unread: bool,
     pub failed: bool,
@@ -611,6 +624,7 @@ impl Thread {
             proc_waiters: Vec::new(),
             busy: false,
             starting: false,
+            wake: Wake::No,
             approvals: VecDeque::new(),
             unread: false,
             failed: false,
@@ -1624,6 +1638,8 @@ pub struct App {
     pub hero_card: Option<Rect>,
     /// KILN_MOTION=off: no entrance, no ambient motion.
     pub motion_ok: bool,
+    /// Wake a sleeping agent at the first key of a message (`KILN_WAKE=off`: only on send).
+    pub wake_early: bool,
     pub cwd: PathBuf,
     start: Instant,
     pub dirty: bool,
@@ -1994,6 +2010,7 @@ impl App {
             emblem: None,
             glass: Vec::new(),
             hero_card: None,
+            wake_early: !cfg!(test) && std::env::var("KILN_WAKE").map_or(true, |v| v != "off" && v != "0"),
             motion_ok: std::env::var("KILN_MOTION").map_or(true, |v| v != "off" && v != "0"),
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
@@ -2819,6 +2836,19 @@ impl App {
 
     /// The provider session is gone. The next message starts a new one and
     /// carries this room's transcript, instead of resuming a dead id forever.
+    /// An agent woken by typing could not come up. Nothing was asked of it, so nothing is lost:
+    /// the message starts it again, and shows what is wrong if it still is.
+    fn wake_failed(&mut self, i: usize, why: &str) {
+        let t = &mut self.threads[i];
+        t.tx = None;
+        t.starting = false;
+        t.asleep = true;
+        t.wake = Wake::Failed;
+        if session_gone(why) {
+            self.drop_dead_session(i);
+        }
+    }
+
     fn drop_dead_session(&mut self, i: usize) {
         let (id, context) = {
             let Some(t) = self.threads.get_mut(i) else { return };
@@ -7900,6 +7930,9 @@ impl App {
             AgentEvent::Ready { session, resumable } => {
                 crate::perf::mark("ready", id);
                 t.starting = false;
+                if t.wake == Wake::Coming {
+                    t.wake = Wake::Up;
+                }
                 t.resumable = resumable;
                 t.asleep = false;
                 if !session.is_empty() {
@@ -8170,6 +8203,7 @@ impl App {
                 }
             }
             AgentEvent::Notice(s) => t.push(Block::Notice(s)),
+            AgentEvent::Error(e) if t.wake != Wake::No => self.wake_failed(i, &e),
             AgentEvent::Error(e) => {
                 let lost = session_gone(&e);
                 let signed_out = is_auth_error(&e);
@@ -8194,6 +8228,9 @@ impl App {
                 // A restarted thread already has a live sender; this exit is the old process.
                 if t.tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
                     return;
+                }
+                if matches!(t.wake, Wake::Coming | Wake::Up) && why != "stopped" {
+                    return self.wake_failed(i, &why);
                 }
                 t.procs.clear();
                 t.tx = None;
@@ -8482,6 +8519,7 @@ impl App {
             native: !research && t.meta.native,
             research,
             discover: false,
+            quiet: false,
             recover: t.meta.session.as_ref().filter(|s| !s.is_empty()).map(|_| transcript(t, 12_000)),
         };
         if research {
@@ -8527,9 +8565,11 @@ impl App {
         if self.threads[i].tx.is_some() {
             return;
         }
-        let spec = self.prepare_spec(i);
+        let mut spec = self.prepare_spec(i);
         let t = &mut self.threads[i];
-        t.starting = true;
+        // Typing alone never opens a sign-in page.
+        spec.quiet = t.wake == Wake::Coming;
+        t.starting = t.wake != Wake::Coming;
         t.asleep = false;
         if !t.busy {
             t.since = Instant::now();
@@ -8548,6 +8588,31 @@ impl App {
                 let _ = out.send(Msg::Routed(id, generation, event));
             }
         });
+    }
+
+    /// A message is being written in room `i`: if its agent sleeps, wake it now, so it is there when
+    /// the message is sent. It is told nothing of what is typed.
+    pub fn wake_for_typing(&mut self, i: usize) {
+        if !self.wake_early {
+            return;
+        }
+        let Some(t) = self.threads.get(i) else { return };
+        let m = &t.meta;
+        let sleeps = t.tx.is_none() && !t.busy && !t.starting && !t.failed && t.wake != Wake::Failed;
+        // Only a room with a session of its own to go back to; anything else begins with its first message.
+        let known = m.session.as_deref().is_some_and(|s| !s.is_empty() && !s.starts_with("fork:"));
+        if !sleeps || !known || m.lane.is_some() || m.research || t.delegated.is_some() || !t.approvals.is_empty() || self.comparisons.contains_key(&m.id) {
+            return;
+        }
+        self.ensure_loaded(i);
+        self.threads[i].wake = Wake::Coming;
+        self.ensure_running(i);
+    }
+
+    fn typed(&mut self) {
+        if self.replying.is_none() && !self.input.trim().is_empty() && !self.input.starts_with('/') {
+            self.wake_for_typing(self.focus);
+        }
     }
 
     fn send_prompt(&mut self, i: usize, text: String, images: Vec<String>) {
@@ -8598,6 +8663,13 @@ impl App {
             t.starting = false;
             t.asleep = t.resumable;
         }
+        // Still on its way up: from here it is an ordinary start, and shows as one. An agent that
+        // may need to sign in starts over, since the quiet start would not have asked.
+        let coming = std::mem::take(&mut t.wake) == Wake::Coming && t.tx.is_some();
+        if coming && !matches!(t.meta.kind, Kind::Claude | Kind::Codex) {
+            t.tx = None;
+        }
+        t.starting |= coming;
         self.ensure_running(i);
         let bucket = self.bucket();
         let t = &mut self.threads[i];
@@ -13696,6 +13768,7 @@ impl App {
         if !self.drop_files(&s) {
             self.input.insert_str(self.cursor, &s);
             self.cursor += s.len();
+            self.typed();
         }
     }
 
@@ -14190,7 +14263,7 @@ impl App {
             tokio::spawn(async move {
                 let _permit = limit.acquire().await;
                 let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, research: false, discover: true, recover: None };
+                let spec = Spec { kind, cwd, model: None, effort: None, bili: false, resume: None, fork: false, instructions: None, harness: None, link: Vec::new(), full: false, orchestrate: false, python: false, native: false, research: false, discover: true, quiet: false, recover: None };
                 let sender = provider::spawn(0, spec, events);
                 let models = tokio::time::timeout(Duration::from_secs(15), async {
                     while let Some(Msg::Agent(_, event)) = rx.recv().await {
@@ -15674,6 +15747,7 @@ impl App {
         self.hist = None;
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        self.typed();
     }
 
     fn ctrl_c(&mut self) {
@@ -19050,6 +19124,7 @@ mod tests {
             glass: Vec::new(),
             hero_card: None,
             motion_ok: false,
+            wake_early: false,
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
             update_available: None,
@@ -20537,6 +20612,108 @@ index 111..222 100644
         let mem_file = crate::memory::memory_path(&crate::store::data_dir(), &proj_scope);
         let guard = ProjectMemoryGuard(mem_file);
         (app, rx, guard)
+    }
+
+    /// A room with a session to go back to, on an agent that is only ever `cmd`.
+    fn sleeping_room(tmp: &tempfile::TempDir, cmd: &[&str]) -> (App, tokio::sync::mpsc::UnboundedReceiver<Msg>) {
+        let (mut app, rx) = test_app(tmp.path().to_path_buf());
+        let mut meta = test_meta(1, "Sleeper", None, None);
+        meta.kind = Kind::Acp { name: "stand-in".into(), cmd: cmd.iter().map(|s| s.to_string()).collect() };
+        meta.session = Some("s1".into());
+        meta.cwd = tmp.path().to_path_buf();
+        let mut t = Thread::new(meta, vec![Block::User("before".into())], true);
+        (t.asleep, t.resumable) = (true, true);
+        app.threads.push(t);
+        (app.focus, app.welcome, app.wake_early) = (0, false, true);
+        (app, rx)
+    }
+
+    fn type_in(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_wakes_a_sleeping_agent_without_a_word() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = sleeping_room(&tmp, &["cat"]);
+        // A command is for kiln, and spaces say nothing.
+        type_in(&mut app, "/he");
+        assert!(app.threads[0].tx.is_none());
+        app.input.clear();
+        app.cursor = 0;
+        type_in(&mut app, " ");
+        assert!(app.threads[0].tx.is_none());
+        type_in(&mut app, "f");
+        let t = &app.threads[0];
+        assert!(t.tx.is_some() && t.wake == Wake::Coming);
+        assert!(!t.busy && !t.starting && t.blocks.len() == 1, "nothing shows");
+        let generation = t.generation;
+        type_in(&mut app, "ix it");
+        assert_eq!(app.threads[0].generation, generation, "once, not at every key");
+        app.on_agent(1, AgentEvent::Ready { session: "s1".into(), resumable: true });
+        assert!(app.threads[0].wake == Wake::Up);
+        // Never sent: it goes back to sleep like any other idle agent.
+        app.idle_after = Some(Duration::ZERO);
+        app.reap();
+        assert!(app.threads[0].tx.is_none() && app.threads[0].asleep);
+        app.idle_after = None;
+        type_in(&mut app, "!");
+        assert!(app.threads[0].tx.is_some());
+        app.on_agent(1, AgentEvent::Ready { session: "s1".into(), resumable: true });
+        let generation = app.threads[0].generation;
+        app.submit();
+        let t = &app.threads[0];
+        assert!(t.busy && !t.starting && t.wake == Wake::No);
+        assert_eq!(t.generation, generation, "the message goes to the agent that is already there");
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_before_it_is_up_shows_an_ordinary_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = sleeping_room(&tmp, &["cat"]);
+        type_in(&mut app, "go");
+        let generation = app.threads[0].generation;
+        app.submit();
+        let t = &app.threads[0];
+        assert!(t.busy && t.starting && t.wake == Wake::No && t.tx.is_some());
+        assert_eq!(t.generation, generation + 1, "one that may have to sign in starts over, and may ask");
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_cannot_wake_says_so_only_when_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, mut rx) = sleeping_room(&tmp, &["false"]);
+        type_in(&mut app, "hello");
+        while app.threads[0].tx.is_some() {
+            let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+            app.on_msg(m);
+        }
+        let t = &app.threads[0];
+        assert!(t.wake == Wake::Failed && t.asleep && !t.failed && t.blocks.len() == 1, "{:?}", t.blocks.len());
+        assert_eq!(app.input, "hello");
+        type_in(&mut app, " there");
+        assert!(app.threads[0].tx.is_none(), "it is not tried again at every key");
+        app.submit();
+        while app.threads[0].tx.is_some() {
+            let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+            app.on_msg(m);
+        }
+        assert!(app.threads[0].failed && matches!(app.threads[0].blocks.last(), Some(Block::Error(_))));
+    }
+
+    #[tokio::test]
+    async fn only_rooms_that_send_would_start_are_woken() {
+        let tmp = tempfile::tempdir().unwrap();
+        type Change = fn(&mut App);
+        let no: [Change; 6] = [|a| a.wake_early = false, |a| a.threads[0].meta.session = None, |a| a.threads[0].meta.session = Some("fork:x".into()), |a| a.threads[0].meta.lane = Some("k".into()), |a| a.threads[0].failed = true, |a| a.replying = Some(4)];
+        for change in no {
+            let (mut app, _rx) = sleeping_room(&tmp, &["cat"]);
+            change(&mut app);
+            type_in(&mut app, "hi");
+            assert!(app.threads[0].tx.is_none());
+        }
     }
 
     #[tokio::test]

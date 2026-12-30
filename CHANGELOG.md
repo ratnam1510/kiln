@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.13
+
+- **Agents wake as you type.** Coming back to a room whose agent is asleep, it starts at the first key of your message instead of when you send, in the terminal and the browser. It is only started: nothing you type reaches it before you send. If it cannot start, nothing is said until you do. `KILN_WAKE=off` turns this off.
+- Fixed: in the browser, a finished thought's chart disappeared while the pointer was on it.
+
 ## 0.1.12
 
 - **Thinking looks like thinking, in the terminal and the browser.** While an agent thinks, a field of dots drifts from sparse to solid. When it is done the same dots pack into a small chart beside how long it took. Open it and each bar leaves the chart in turn, swings round and lies down beside the step it belongs to; point at a step and its bars warm with it. Closing runs it backwards, even half way. It rests when nothing moves, and `KILN_MOTION=off` or a device that asks for less motion shows it still. Long thoughts are shown whole; steps past the eighth used to be left out.

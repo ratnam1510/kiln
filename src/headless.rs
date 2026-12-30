@@ -1175,6 +1175,7 @@ fn build_spec(
         native,
         research: false,
         discover: false,
+        quiet: false,
         recover,
     }
 }

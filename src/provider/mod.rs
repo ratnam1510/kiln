@@ -229,6 +229,8 @@ pub struct Spec {
     pub native: bool,
     pub research: bool,
     pub discover: bool,
+    /// Started because you began to type: fail rather than sign in or give up the old session.
+    pub quiet: bool,
     /// Transcript to attach only if `resume` fails and the provider starts over.
     pub recover: Option<String>,
 }
@@ -1098,6 +1100,7 @@ mod tests {
             native: true,
             research: false,
             discover: false,
+            quiet: false,
             recover: None,
         };
         let cmd = command("sh", "sh", &["-c".into(), script], &spec);

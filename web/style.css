@@ -154,8 +154,8 @@ button.ev:not(.plain):hover, button.ev.on { background: var(--up); } button.ev:n
 .musing { margin: 0 0 8px 37px; max-height: 66px; overflow: hidden; color: var(--t2); -webkit-mask-image: linear-gradient(transparent, #000 26px); mask-image: linear-gradient(transparent, #000 26px); } .musing .prose, .thought.prose { font-size: 13px; line-height: 1.6; color: var(--t2); } .musing .prose { padding-top: 10px; } .thought { margin: 2px 14px 10px 37px; }
 /* ---- a thought: a small chart that opens into its steps (the bars are drawn in dots.js) ---- */
 .thought-step { position: relative; overflow: clip; margin-left: 37px; } .step .in .thought-step { margin-left: 37px; }
-canvas.th { position: absolute; left: 0; top: 0; width: 100%; max-width: 560px; height: 40px; pointer-events: none; }
-.ev.think-pill { display: flex; width: max-content; max-width: 100%; min-height: 40px; padding-right: 122px; } .ev.think-pill:is(:hover, .on) { background: none; }
+canvas.th { position: absolute; left: 0; top: 0; width: 100%; max-width: 560px; height: 40px; pointer-events: none; z-index: 1; }
+.ev.think-pill { display: flex; width: max-content; max-width: 100%; min-height: 40px; padding-right: 122px; } button.ev.think-pill:is(:hover, .on) { background: none; }
 .tp-label { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 500; color: var(--t1); white-space: nowrap; font-variant-numeric: tabular-nums; transform: translateX(110px); transition: transform .56s cubic-bezier(.5, 0, .15, 1); }
 .open .tp-label { transform: none; transition-delay: .1s; }
 .tp-chev { width: 14px; height: 14px; color: var(--t3); transform: rotate(-90deg); transition: transform .5s var(--out), color .16s; } .open .tp-chev { transform: none; } .think-pill:hover .tp-chev { color: var(--t1); }

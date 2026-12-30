@@ -608,7 +608,9 @@ noon palette, `KILN_COLOR=256` to force 256-colour output.
 - Saves are incremental (changed blocks only, WAL, `synchronous=NORMAL`).
 - Agent processes that sit idle (default 10 min, `KILN_IDLE_MIN`, `0` = never)
   are stopped when their session can resume — claude, codex, and ACP agents
-  that advertise resume/load. The next message wakes them with full context.
+  that advertise resume/load. The next message wakes them with full context,
+  from its first key, here or in the browser: the agent is started, never told
+  what you are typing. `KILN_WAKE=off` waits until you send.
   This is where the memory is: each signed-in agent CLI is 200–550 MB with its
   MCP servers; kiln itself is ~5 MB.
 

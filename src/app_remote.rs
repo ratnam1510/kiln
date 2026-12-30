@@ -427,6 +427,8 @@ impl App {
                 if op == "send" { self.deliver_steer(i, text) } else { self.deliver_prompt(i, text) }
                 self.attach = kept;
             }
+            // A message is being written there. What it says stays there.
+            "wake" => self.wake_for_typing(i),
             "unqueue" => {
                 let n = a["n"].as_u64().unwrap_or(u64::MAX) as usize;
                 let t = &mut self.threads[i];

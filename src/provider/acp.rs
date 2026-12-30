@@ -248,6 +248,9 @@ async fn run_proc(
                         Purpose::Session => {
                             let was_resume = std::mem::take(&mut resuming);
                             loading = false;
+                            if let (Some(e), true, true) = (&err, was_resume, spec.quiet) {
+                                return Err(anyhow!("{e}"));
+                            }
                             if err.is_some() && was_resume {
                                 // The old session is gone (or came from another CLI): start fresh.
                                 // That session has no standing prompt. Keep `extra` for its first real prompt,
@@ -276,7 +279,7 @@ async fn run_proc(
                             if let Some(e) = err {
                                 // Not signed in through this channel yet: authenticate with the
                                 // subscription login (never an API key) and try once more.
-                                match auth_method(spec.discover, tried_auth, &auth_methods) {
+                                match auth_method(spec.discover || spec.quiet, tried_auth, &auth_methods) {
                                     Some(m) => {
                                         tried_auth = true;
                                         emit.send(AgentEvent::Notice(format!("signing in to {client} via {m}…")));
@@ -930,6 +933,7 @@ mod own_tool_tests {
             native: true,
             research: false,
             discover: false,
+            quiet: false,
             recover: None,
         };
         let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -984,6 +988,7 @@ mod own_tool_tests {
             native: true,
             research: false,
             discover: false,
+            quiet: false,
             recover: None,
         }
     }

@@ -492,7 +492,13 @@ $("#say").onsubmit = async (e) => {
     toast(err.message);
   }
 };
-$("#text").oninput = () => { if (!current) return; const v = $("#text").value; v ? localStorage.setItem(`kiln-draft-${current.id}`, v) : localStorage.removeItem(`kiln-draft-${current.id}`); composer(); slash.look(); };
+/** You began to write: a sleeping agent gets up now, not when you send. It is told only that, never your words. */
+const woke = new Map();
+function wake(v) {
+  const r = current, m = kiln.room(r.id)?.meta; if (!v.trim() || v.startsWith("/") || !m || m.busy || r.helper || kiln.readonly || kiln.asleep || Date.now() - (woke.get(r.id) || 0) < 6e4) return;
+  woke.set(r.id, Date.now()); kiln.act("wake", { room: r.id }).catch(() => {}); // an older kiln does not know it
+}
+$("#text").oninput = () => { if (!current) return; const v = $("#text").value; v ? localStorage.setItem(`kiln-draft-${current.id}`, v) : localStorage.removeItem(`kiln-draft-${current.id}`); composer(); slash.look(); wake(v); };
 /** While a decision waits, the list of commands keeps it in reach. */
 const slash = new tools.Slash($("#slash"), $("#text"), () => {
   const q = kiln.room()?.meta?.asks[0]; if (!q || kiln.readonly) return "";
