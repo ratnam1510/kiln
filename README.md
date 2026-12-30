@@ -75,6 +75,8 @@ The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, ful
 
 Newest first. The full notes are in [CHANGELOG.md](CHANGELOG.md), and each install is on the [releases](https://github.com/ratnam1510/kiln/releases) page.
 
+**[0.1.14](https://github.com/ratnam1510/kiln/releases/tag/v0.1.14)** · an opened thought says everything it held, once: no words lost around numbers and file names, no line shown twice.
+
 **[0.1.13](https://github.com/ratnam1510/kiln/releases/tag/v0.1.13)** · a sleeping agent wakes at the first key of your message instead of when you send, and a thought's chart stays put under the pointer.
 
 **[0.1.12](https://github.com/ratnam1510/kiln/releases/tag/v0.1.12)** · thinking you can watch and open, in the terminal and the browser, side chats that know about each other, pictures and videos from agents, background jobs for long commands, and a Stop that means it.

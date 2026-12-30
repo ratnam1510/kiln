@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.14
+
+- Fixed: opened in the browser, a thought could lose words around a number, version or file name ("14.1%" became "1%"), and one without a short first sentence was shown twice. Everything is now there, once. The line shown while an agent is thinking had the same fault.
+
 ## 0.1.13
 
 - **Agents wake as you type.** Coming back to a room whose agent is asleep, it starts at the first key of your message instead of when you send, in the terminal and the browser. It is only started: nothing you type reaches it before you send. If it cannot start, nothing is said until you do. `KILN_WAKE=off` turns this off.

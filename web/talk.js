@@ -253,7 +253,7 @@ export class Talk {
     // The last whole thought, one at a time.
     let line = "";
     if (b?.kind === "thinks") {
-      const had = this.heard?.n === b.n ? this.heard.len : 0, all = b.text.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim(), whole = all.match(/[^.!?]+[.!?]+(?=\s|$)/g);
+      const had = this.heard?.n === b.n ? this.heard.len : 0, all = b.text.replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim(), whole = all.match(/\S.*?[.!?]+(?=\s|$)/g);
       line = (whole?.at(-1) || "").trim(); if (line.length > 190) line = `${line.slice(0, 188)}\u2026`;
       if (b.text.length > had) stir(this.field, Math.min(.5, (b.text.length - had) / 160), (whole?.length || 0) > (this.heard?.n === b.n ? this.heard.whole : 0));
       this.heard = { n: b.n, len: b.text.length, whole: whole?.length || 0 };
@@ -500,26 +500,21 @@ export class Talk {
 const patch = (s) => s.split("\n").map((l) => `<span class="${l[0] === "+" ? "a" : l[0] === "-" ? "d" : l.startsWith("@@") ? "at" : ""}">${esc(l) || " "}</span>`).join("\n");
 
 /* ---- a thought, in steps --------------------------------------------------- */
+/** A thought as steps. Everything it says is there, once: a stop inside 14.1% or app.js ends nothing. */
 function splitThoughts(raw) {
-  const clean = (raw || "").trim();
+  const clean = (raw || "").trim(), even = (t) => t.replace(/\s+/g, " ").trim(), headed = (t) => { const nl = t.indexOf("\n"); return nl > 0 && nl <= 72 ? nl : 0; };
   if (!clean) return [{ title: "Thought", detail: "" }];
   let parts = clean.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
-  if (parts.length === 1) {
-    const sents = clean.replace(/\s+/g, " ").match(/[^.!?]+[.!?]+(?=\s|$)|[^.!?]+$/g) || [clean];
-    if (sents.length >= 3) {
-      parts = [];
-      for (let i = 0; i < sents.length; i += Math.ceil(sents.length / Math.min(4, sents.length))) {
-        parts.push(sents.slice(i, i + Math.ceil(sents.length / Math.min(4, sents.length))).join(" ").trim());
-      }
-    }
+  if (parts.length === 1 && !headed(clean)) {
+    const sents = even(clean).match(/\S.*?[.!?]+(?=\s|$)|\S.*$/g), by = Math.ceil(sents.length / 4);
+    if (sents.length >= 3) parts = Array.from({ length: Math.ceil(sents.length / by) }, (_, i) => sents.slice(i * by, (i + 1) * by).join(" "));
   }
   return parts.map((p) => {
-    const flat = p.replace(/^#{1,6}\s+/, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim();
-    const nl = flat.indexOf("\n");
-    if (nl > 0 && nl <= 72) return { title: flat.slice(0, nl).trim(), detail: flat.slice(nl + 1).replace(/\s+/g, " ").trim() };
-    const m = flat.match(/^([^.!?:]{4,68}[.!?:])\s+(.+)$/s);
-    if (m) return { title: m[1].replace(/[.:]$/, ""), detail: m[2].replace(/\s+/g, " ").trim() };
-    return { title: flat.length > 72 ? `${flat.slice(0, 70).trimEnd()}…` : flat, detail: flat.length > 72 ? flat : "" };
+    const flat = p.replace(/^#{1,6}\s+/, "").replace(/\*\*([^*]+)\*\*/g, "$1").trim(), nl = headed(flat);
+    if (nl) return { title: flat.slice(0, nl).trim(), detail: even(flat.slice(nl)) };
+    const m = even(flat).match(/^(.{3,67}?[.!?:])\s+(.+)$/);
+    if (m) return { title: m[1].replace(/[.:]$/, ""), detail: m[2] };
+    return flat.length > 72 ? { title: "", detail: even(flat) } : { title: even(flat), detail: "" };
   });
 }
 /** The shape of a thought: how long its words run, from beginning to end, evened out. */
@@ -530,7 +525,7 @@ function profile(text) {
   return even.map((v, i) => { const edge = Math.min(1, .55 + Math.min(i, CHART - 1 - i) * .12); return Math.max(2, Math.round((3 + 7 * (span > .4 ? (v - low) / span : .5 + .4 * Math.sin(i * .5))) * edge)); });
 }
 function renderThoughtPanel(text) {
-  return `<div class="thought-panel">${splitThoughts(text).map((s, i) => `<div class="tp-row" data-seg="${i}" style="--i:${Math.min(i, 9)}"><b>${esc(s.title)}</b>${s.detail ? `<p>${esc(s.detail)}</p>` : ""}</div>`).join("")}</div>`;
+  return `<div class="thought-panel">${splitThoughts(text).map((s, i) => `<div class="tp-row" data-seg="${i}" style="--i:${Math.min(i, 9)}">${s.title ? `<b>${esc(s.title)}</b>` : ""}${s.detail ? `<p>${esc(s.detail)}</p>` : ""}</div>`).join("")}</div>`;
 }
 function wireThoughtHover(el, bars) {
   const panel = el.querySelector(".thought-panel"); let was = null;

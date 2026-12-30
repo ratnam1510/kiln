@@ -231,7 +231,9 @@ fn steps(raw: &str) -> Vec<(String, String)> {
                     return (head.trim().to_string(), flat(rest));
                 }
             }
-            (flat(&p), String::new())
+            let all = flat(&p);
+            // Too long for a title: it is simply what was thought.
+            if all.chars().count() > 68 { (String::new(), all) } else { (all, String::new()) }
         })
         .collect()
 }
@@ -351,7 +353,8 @@ pub fn render(text: &str, open: bool, look: &Look, w: usize, lead: &str, pal: &P
             }
         }
         let x = CHART_CELLS + 2;
-        let gist = steps(text).swap_remove(0).0;
+        let (title, detail) = steps(text).swap_remove(0);
+        let gist = if title.is_empty() { detail } else { title };
         let said = [(name(look.ms, false), bold), (crate::menu::fit(&gist, w - x), Style::new().fg(pal.dim))];
         return said
             .into_iter()
@@ -545,6 +548,22 @@ mod tests {
         let text = (0..20).map(|i| format!("Step number {i}\nwith its detail {i}")).collect::<Vec<_>>().join("\n\n");
         let open = rows(&render(&text, true, &Look::default(), 80, "", &pal)).join("\n");
         assert!((0..20).all(|i| open.contains(&format!("Step number {i}")) && open.contains(&format!("detail {i}"))));
+    }
+
+    #[test]
+    fn everything_is_said_once() {
+        let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        for text in [
+            "Step 300 now beats stage 1 on GSM8K (14.1%) and keeps recall strong, so it's the first checkpoint better than stage 1 on both. About 300 steps (~2.2 h) remain.",
+            "The score is 14.1% now. It was 9.3% before. Version 0.1.13 fixed it.",
+            "Look at src/ui.rs and web/app.js first. Then run the tests.",
+            TEXT,
+        ] {
+            let said = steps(text).into_iter().map(|(t, d)| format!("{t} {d}")).collect::<String>();
+            assert_eq!(bare(&said), bare(text));
+            let open = render(text, true, &Look::default(), 200, "", &Pal::night());
+            assert_eq!(bare(&rows(&open)[1..].join(" ")), bare(text));
+        }
     }
 
     #[test]
