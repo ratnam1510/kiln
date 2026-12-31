@@ -196,7 +196,19 @@ export class Kiln extends EventTarget {
   diff(id, turn) { return call(`/api/diff/${id}?turn=${turn ? 1 : 0}`); }
   pair(token) { return post("/api/pair", { token }); }
   signOut(id) { return post("/api/signout", { id }); }
-  image(file) { return call("/api/image", { method: "POST", body: file, headers: { "content-type": file.type || "application/octet-stream" } }).then((v) => v.path); }
+  async upload(file) {
+    const o = { method: "POST", body: file, headers: { "content-type": file.type || "application/octet-stream" } };
+    try {
+      return await call(`/api/upload?name=${encodeURIComponent(file.name || "attachment")}`, o);
+    } catch (e) {
+      if (e.status !== 404) throw e;
+      // The hosted page and the kiln running on your computer may update at different times.
+      if (file.size <= 10 * 1024 * 1024 && (/^image\/(png|jpeg|gif|webp)$/.test(file.type) || /\.(png|jpe?g|gif|webp)$/i.test(file.name))) {
+        return { ...await call("/api/image", o), picture: true };
+      }
+      throw new Error("Update kiln on your computer to attach this file.");
+    }
+  }
 }
 
 /** A second line to the same computer, for the run that stands beside the first. The list of runs stays with the first. */

@@ -229,7 +229,7 @@ function openIt(r) {
   kiln.open(r.id);
   if (!same) {
     placed = 0; stuck = true; everyone = false; sent = null; waved = 0;
-    $("#text").value = kept(`draft-${r.id}`) || ""; pics = []; drawPics(); slash.hide();
+    $("#text").value = kept(`draft-${r.id}`) || ""; pics = drafts.get(r.id) || []; drawPics(); slash.hide();
     talk.clear(); for (const q of ["#ask", "#plan", "#queue", "#claim", "#drive", "#away", "#cards"]) { $(q).replaceChildren(); delete $(q).dataset.is; }
     $("#older").hidden = true; $("#latest").hidden = true; asked = ""; delete $("#facts").dataset.is; delete $("#lanes").dataset.is;
     if (kiln.room().ready) drawRoom(true); else { $("#talk").innerHTML = `<div class="loading" aria-label="Loading"><i></i><i></i><i></i></div>`; $("#shape").hidden = true; }
@@ -434,18 +434,20 @@ $("#queue").onclick = async (e) => {
 /* ---- writing -------------------------------------------------------------- */
 const loadUnsure = () => { try { const u = JSON.parse(localStorage.getItem("kiln-unsure") || "null"); return u && Date.now() - u.at < 9e5 ? u : null; } catch { return null; } };
 const setUnsure = (u) => { unsure = u; try { u ? localStorage.setItem("kiln-unsure", JSON.stringify(u)) : localStorage.removeItem("kiln-unsure"); } catch {} };
+const MAX_FILES = 8, MAX_FILE_BYTES = 25 * 1024 * 1024;
+const drafts = new Map();
 let pics = [], sent = null, unsure = loadUnsure();
 function composer() {
   if (!current) return;
   const r = current, m = kiln.room(r.id)?.meta, busy = r.state === "working" || r.state === "approval" || m?.busy, has = $("#text").value.trim() !== "" || pics.length > 0, gone = kiln.asleep && !kiln.readonly && !r.helper;
   const quiet = kiln.readonly ? "This link is view only." : r.helper ? "A subagent takes its work from its room." : "";
   $(".composer").classList.toggle("quiet", !!quiet); $("#say").inert = !!quiet;
-  $("#go").disabled = !has || pics.some((p) => !p.path);
+  $("#go").disabled = !has || pics.length > MAX_FILES || pics.some((p) => !p.path) || (gone && pics.length > 0);
   $("#aside").hidden = !able() || kiln.readonly || r.helper || !!r.parent || kiln.asleep; const up = r.parent && byId(r.parent); $("#from").hidden = !up || (twin && main.current?.id === up.id); if (up) { $("#from").href = `#/room/${up.id}`; $("#from").lastChild.textContent = up.title; }
   $("#stop").hidden = !busy || gone || !!quiet; $("#stop").setAttribute("aria-label", `Stop ${nameOf(r.agent)}`);
-  $("#attach").hidden = gone; if (gone && pics.length) { pics = []; drawPics(); }
+  $("#attach").hidden = gone;
   const n = nameOf(r.agent);
-  $("#text").placeholder = quiet || (gone ? "Write it now, it sends when your computer wakes" : busy ? (later() ? `What should ${n} do next?` : `Steer ${n} while it works`) : wide.matches ? `Tell ${n} something, or type / for commands` : `Tell ${n} something`);
+  $("#text").placeholder = quiet || (gone ? (pics.length ? "Attachments send when your computer is awake and you press Send" : "Write it now, it sends when your computer wakes") : busy ? (later() ? `What should ${n} do next?` : `Steer ${n} while it works`) : wide.matches ? `Tell ${n} something, or type / for commands` : `Tell ${n} something`);
   $("#when").hidden = !busy || gone || !!quiet;
   for (const b of el.querySelectorAll("[data-when]")) b.setAttribute("aria-pressed", String((b.dataset.when === "later") === later()));
   if (!$("#when").hidden) slideTo($("#when"));
@@ -472,23 +474,37 @@ $("#say").onsubmit = async (e) => {
   }
   // The same words again after a lost answer go under the same name, so they cannot arrive twice (even after reload).
   const live = unsure && Date.now() - unsure.at < 9e5 ? unsure : null;
-  const once = live?.text === text && live.room === r.id ? live.once : name();
-  if (kiln.asleep) return leave(r, text, once);
+  const again = live?.text === text && live.room === r.id && JSON.stringify(live.images || []) === JSON.stringify(images);
+  const once = again ? live.once : name();
+  if (kiln.asleep) return images.length ? toast("Wait for your computer to wake before sending attachments.") : leave(r, text, once);
   const room = kiln.room(), was = pics, next = later() && room.meta?.busy;
   // Your words show at once; the real thing takes their place when kiln has them.
   const el = document.createElement("div");
-  el.className = "item user sending"; el.innerHTML = `<span class="ic">${icon("you")}</span><div class="body">${was.map((p) => `<img class="pic" alt="" src="${p.url}">`).join("")}<div class="me">${esc(text || "What is in this image?")}</div></div>`;
+  const fallback = was.every((p) => p.picture)
+    ? (was.length === 1 ? "What is in this image?" : "What is in these images?")
+    : (was.length === 1 ? "Please review this attachment." : "Please review these attachments.");
+  el.className = "item user sending"; el.innerHTML = `<span class="ic">${icon("you")}</span><div class="body">${was.map((p) => p.url ? `<img class="pic" alt="${esc(p.name)}" src="${p.url}">` : `<span class="chip">${icon("clip")}${esc(p.name)}</span>`).join("")}<div class="me">${esc(text || fallback)}</div></div>`;
   sent = { el, from: room.from + room.blocks.length, queue: room.meta?.queue.length || 0 };
-  $("#talk .empty")?.remove(); const from = $("#text").getBoundingClientRect(); const again = once === live?.once; if (!next && !again) $("#talk").append(el);
-  $("#text").value = ""; pics = []; drawPics(); localStorage.removeItem(`kiln-draft-${r.id}`);
+  $("#talk .empty")?.remove(); const from = $("#text").getBoundingClientRect(); if (!next && !again) $("#talk").append(el);
+  $("#text").value = ""; drafts.delete(r.id); pics = []; drawPics(); localStorage.removeItem(`kiln-draft-${r.id}`);
   stuck = true; composer(); toEnd(false); if (!next && !again) fly($(".me", el), from);
-  try { await kiln.act(next ? "queue" : "send", { room: r.id, text, images, once }); setUnsure(null); }
+  try {
+    await kiln.act(next ? "queue" : "send", { room: r.id, text, images, once });
+    setUnsure(null);
+    for (const p of was) if (p.url) URL.revokeObjectURL(p.url);
+  }
   catch (err) {
-    if (err.unsure) { setUnsure({ text, room: r.id, once, at: Date.now() }); err.message = "No answer from your computer. Your message may have arrived; sending it again will not send it twice."; }
+    if (err.unsure) { setUnsure({ text, images, room: r.id, once, at: Date.now() }); err.message = "No answer from your computer. Your message may have arrived; sending it again will not send it twice."; }
     el.remove(); if (sent?.el === el) sent = null;
     // The computer went to sleep under it: hand the message to the relay, under the same name so it cannot arrive twice.
     if (err.asleep && line && !images.length) return leave(r, text, once);
-    if (current?.id === r.id) { if (!$("#text").value) $("#text").value = text; pics = was; drawPics(); composer(); } else localStorage.setItem(`kiln-draft-${r.id}`, text);
+    const draft = drafts.get(r.id) || [];
+    draft.unshift(...was);
+    if (draft.length) drafts.set(r.id, draft);
+    if (current?.id === r.id) {
+      if (!$("#text").value) $("#text").value = text;
+      pics = draft; drawPics(); composer();
+    } else if (!kept(`draft-${r.id}`)) localStorage.setItem(`kiln-draft-${r.id}`, text);
     toast(err.message);
   }
 };
@@ -515,18 +531,47 @@ el.ondragover = (e) => { if ([...e.dataTransfer.types].includes("Files")) { e.pr
 el.ondragleave = () => $("#say").classList.remove("drop");
 el.ondrop = (e) => { e.preventDefault(); $("#say").classList.remove("drop"); take([...e.dataTransfer.files]); };
 async function take(files) {
-  if (kiln.readonly || !current || current.helper) return;
-  for (const f of files.slice(0, 8 - pics.length)) {
-    if (!/^image\/(png|jpeg|gif|webp)$/.test(f.type)) { toast("kiln takes PNG, JPEG, GIF and WebP images here."); continue; }
-    if (f.size > 10 * 1024 * 1024) { toast(`${f.name} is over 10 MB.`); continue; }
-    const p = { url: URL.createObjectURL(f) };
-    pics.push(p); drawPics(); composer();
-    try { p.path = await kiln.image(f); } catch (e) { pics = pics.filter((x) => x !== p); toast(e.message); }
-    drawPics(); composer();
+  if (kiln.readonly || !current || current.helper || !files.length) return;
+  if (kiln.asleep) return toast("Attach files when your computer is awake.");
+  const id = current.id, draft = pics, pending = [];
+  for (const file of files) {
+    if (draft.length >= MAX_FILES) { toast("Attach up to 8 files per message."); break; }
+    if (file.size > MAX_FILE_BYTES) { toast(file.name + " is over 25 MiB."); continue; }
+    const p = { name: file.name || "attachment", size: file.size };
+    draft.push(p);
+    pending.push([p, file]);
   }
+  if (!pending.length) return;
+  drafts.set(id, draft);
+  drawPics(); composer();
+  for (const [p, file] of pending) {
+    if (!draft.includes(p)) continue;
+    try {
+      const v = await kiln.upload(file);
+      if (!draft.includes(p)) continue;
+      p.path = v.path; p.picture = v.picture;
+      if (p.picture && (/^image\/(png|jpeg|gif|webp)$/.test(file.type) || /\.(png|jpe?g|gif|webp)$/i.test(file.name))) p.url = URL.createObjectURL(file);
+    } catch (e) {
+      const at = draft.indexOf(p);
+      if (at !== -1) { draft.splice(at, 1); toast(p.name + ": " + e.message); }
+    }
+    if (current?.id === id) { drawPics(); composer(); }
+  }
+  if (!draft.length && drafts.get(id) === draft) drafts.delete(id);
 }
-function drawPics() { $("#pics").innerHTML = pics.map((p, i) => `<span class="${p.path ? "" : "up"}"><img alt="Attached image ${i + 1}" src="${p.url}"><button type="button" data-drop="${i}" aria-label="Remove image">${icon("x")}</button></span>`).join(""); }
-$("#pics").onclick = (e) => { const b = e.target.closest("[data-drop]"); if (b) { pics.splice(+b.dataset.drop, 1); drawPics(); composer(); } };
+function drawPics() {
+  $("#pics").innerHTML = pics.map((p, i) => {
+    const size = p.size >= 1048576 ? (p.size / 1048576).toFixed(1) + " MiB" : Math.ceil(p.size / 1024) + " KB";
+    return `<div class="attach-card" title="${esc(p.name)}">${p.url ? `<img alt="" src="${p.url}">` : icon("file")}<div><b>${esc(p.name)}</b><small>${p.path ? size : "Uploading…"}</small></div><button type="button" data-drop="${i}" aria-label="Remove ${esc(p.name)}">${icon("x")}</button></div>`;
+  }).join("");
+}
+$("#pics").onclick = (e) => {
+  const b = e.target.closest("[data-drop]"); if (!b) return;
+  const [p] = pics.splice(+b.dataset.drop, 1);
+  if (p?.url) URL.revokeObjectURL(p.url);
+  if (!pics.length) drafts.delete(current.id);
+  drawPics(); composer();
+};
 // Leaving the box moves the page. That waits until the tap that did it has landed, or it would miss its button.
 let settling;
 $("#text").addEventListener("focus", () => { clearTimeout(settling); root.classList.add("typing"); });
