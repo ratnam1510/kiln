@@ -85,8 +85,7 @@ paintTheme();
 if (!/Mac|iPhone|iPad/.test(navigator.platform)) $(".cmdk").textContent = "Ctrl K";
 
 /* ---- the list ------------------------------------------------------------- */
-let many = false, titled = "kiln", unfolded = false;
-const GROUPS = ["Needs you", "Ready to merge", "Working", "Finished", "Earlier"];
+let titled = "kiln";
 /** Runs by what they want from you. Side chats sit under their run; subagents only while they matter. */
 function order() {
   const all = rooms(), kids = (id) => all.filter((r) => r.parent === id && (!r.helper || r.state === "working" || r.state === "approval" || r.id === main.current?.id)).sort((a, b) => b.updated - a.updated);
@@ -94,11 +93,9 @@ function order() {
   const top = all.filter((r) => !r.parent || !byId(r.parent)).map((r) => { const s = standing(r), own = kids(r.id), under = own.map((k) => [k, standing(k)]); return { r, s, under, g: Math.min(rank(r, s), ...under.map(([k, x]) => (x.want ? 0 : works(k) ? 2 : 3))) }; });
   for (const t of top) if (!t.s.want && t.under.some(([, x]) => x.want)) t.s = { ...t.s, want: true, says: t.under.find(([, x]) => x.want)[0].helper ? "A subagent needs you" : "Its side chat needs you" };
   top.sort((a, b) => a.g - b.g || b.r.updated - a.r.updated || b.r.id - a.r.id);
-  let done = 0;
-  for (const t of top) if (t.g === 3 && ++done > 6) t.g = 4;
   return top;
 }
-const rows = new Map(), heads = new Map();
+const rows = new Map(), sections = new Map();
 function rowFor(r, s, child, small) {
   let el = rows.get(r.id);
   if (!el) {
@@ -117,34 +114,121 @@ function rowFor(r, s, child, small) {
   dots.light($("[data-g]", el), s.g);
   const put = (q, t) => { const e = $(q, el); if (e.textContent !== t) e.textContent = t; };
   put("b", r.title); put("i", works(r) ? "" : since(r.updated));
-  put("small", child || !many ? s.says : `${s.says}, ${project(r)}`);
+  put("small", s.says);
   const c = $("canvas.tr", el);
   if (b && c._sig !== b.sig) { c._sig = b.sig; const st = stepsOf(b); if (r.state === "approval") st.push({ k: "a", s: 6, l: 0, end: 1 }); dots.strip(c, st); }
   c.hidden = !b?.steps.length;
   return el;
 }
 const stepsOf = (b) => b.steps.map(([k, ms, l, end, check]) => ({ k, s: ms / 1000, l, end, check: !!check }));
-let listed = "", placed = 0;
+let listed = "", placed = 0, ordering = null, prefKey = "", prefs = {};
+const projectScope = () => line?.pc.id || "local";
+function projectPrefs() {
+  const key = `kiln-project-folders-${projectScope()}`;
+  if (key !== prefKey) {
+    prefKey = key;
+    try { prefs = JSON.parse(localStorage.getItem(key)) || {}; } catch { prefs = {}; }
+    prefs = { order: Array.isArray(prefs.order) ? prefs.order : [], open: { ...prefs.open } };
+    ordering = null;
+  }
+  return prefs;
+}
+function saveProjects() { try { localStorage.setItem(prefKey, JSON.stringify(prefs)); } catch {} }
+
+function projectGroups(now) {
+  const groups = new Map((kiln.state.projects || []).map((p) => [p.id, { ...p, target: true, runs: [] }]));
+  for (const t of now) {
+    const label = project(t.r) || "Other chats", id = t.r.project || `older:${label}`;
+    if (!groups.has(id)) groups.set(id, { id, name: label, runs: [] });
+    groups.get(id).runs.push(t);
+  }
+  const order = new Map(projectPrefs().order.map((id, i) => [id, i]));
+  return [...groups.values()].sort((a, b) =>
+    (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size) ||
+    (a.runs[0]?.g ?? 4) - (b.runs[0]?.g ?? 4) ||
+    (b.runs[0]?.r.updated ?? 0) - (a.runs[0]?.r.updated ?? 0) || a.name.localeCompare(b.name));
+}
+
+function placeRows(parent, want) {
+  const keep = new Set(want);
+  for (const el of [...parent.children]) if (!keep.has(el) && !el._ghost) el.remove();
+  want.forEach((el, i) => { if (parent.children[i] !== el) parent.insertBefore(el, parent.children[i] || null); });
+}
+
+function shiftProject(from, to, after) {
+  const order = [...$("#list").children].filter((e) => e.dataset.project && !e._ghost).map((e) => e.dataset.project);
+  if (from === to || !order.includes(from) || !order.includes(to)) return;
+  order.splice(order.indexOf(from), 1);
+  order.splice(order.indexOf(to) + Number(after), 0, from);
+  const focus = document.activeElement;
+  projectPrefs().order = order;
+  saveProjects(); list();
+  if (focus instanceof HTMLElement && $("#list").contains(focus)) focus.focus({ preventScroll: true });
+}
+
+function projectSection(g, open, rail, duplicate, before, after) {
+  let el = sections.get(g.id);
+  if (!el) {
+    el = document.createElement("section");
+    el.className = "project-group"; el.dataset.project = g.id;
+    el.innerHTML = `<div class="project-head"><button type="button" class="project-toggle">${icon("down", "disclosure")}${icon("folder")}<span class="project-name"></span><span class="project-count"></span></button><a class="round project-new">${icon("plus")}</a><button class="round project-grip" type="button" draggable="true">${icon("dots")}</button></div><div class="project-move" hidden><button type="button" data-move="-1">${icon("up")} Move up</button><button type="button" data-move="1">${icon("up", "down")} Move down</button></div><div class="project-chats"></div>`;
+    $(".project-chats", el).id = `project-chats-${sections.size}-${name()}`;
+    $(".project-toggle", el).setAttribute("aria-controls", $(".project-chats", el).id);
+    sections.set(g.id, el);
+  }
+  const toggle = $(".project-toggle", el), label = duplicate && g.parent ? `${g.name} · ${g.parent}` : g.name;
+  const waiting = g.runs.filter((t) => t.g === 0).length;
+  $(".project-name", el).textContent = label;
+  $(".project-count", el).textContent = waiting ? `${waiting} need you` : String(g.runs.length);
+  el.classList.toggle("attention", waiting > 0);
+  toggle.title = label;
+  toggle.setAttribute("aria-expanded", String(open || rail));
+  $(".project-chats", el).hidden = !open && !rail;
+  const add = $(".project-new", el);
+  add.hidden = kiln.readonly || !g.target || !g.available;
+  add.href = `#/new/${encodeURIComponent(g.id)}`;
+  add.title = `New chat in ${label}`; add.setAttribute("aria-label", add.title);
+  const grip = $(".project-grip", el), move = $(".project-move", el);
+  grip.hidden = before === undefined && after === undefined;
+  grip.title = `Reorder ${label}`; grip.setAttribute("aria-label", grip.title);
+  grip.setAttribute("aria-expanded", String(ordering === g.id));
+  move.hidden = ordering !== g.id;
+  $('[data-move="-1"]', el).disabled = before === undefined;
+  $('[data-move="1"]', el).disabled = after === undefined;
+  if (!open && !rail) return el;
+  const want = g.runs.flatMap((t, i) => [rowFor(t.r, t.s, false, t.g === 3 && i >= 8), ...t.under.map(([k, s]) => rowFor(k, s, true, true))]);
+  const body = $(".project-chats", el), key = want.map((e) => e.dataset.room).join();
+  if (body.dataset.rooms !== key) {
+    body.dataset.rooms = key;
+    placeRows(body, want);
+  }
+  return el;
+}
+
 function list() {
   if (!kiln.state) return;
-  many = new Set(rooms().filter((r) => !r.parent).map(project)).size > 1;
-  const box = $("#list"), now = order(), want = [], seen = new Set();
-  let last = -1;
-  for (const t of now) {
-    if (t.g === 4 && !unfolded && now.length > 14) { if (last !== 4) { last = 4; let b = heads.get("more"); if (!b) { b = Object.assign(document.createElement("button"), { className: "btn quiet earlier", type: "button" }); b.onclick = () => { unfolded = true; list(); }; heads.set("more", b); } b.textContent = `Show ${now.filter((x) => x.g === 4).length} earlier`; want.push(b); } if (t.r.id !== main.current?.id && t.r.id !== twin.current?.id) continue; }
-    else if (t.g !== last) { last = t.g; let h = heads.get(t.g); if (!h) { h = document.createElement("h2"); h.textContent = GROUPS[t.g]; heads.set(t.g, h); } want.push(h); }
-    want.push(rowFor(t.r, t.s, false, t.g === 4)); seen.add(t.r.id);
-    for (const [k, s] of t.under) { want.push(rowFor(k, s, true)); seen.add(k.id); }
-  }
-  for (const id of rows.keys()) if (!byId(id)) rows.delete(id);
-  const key = want.map((e) => e.dataset.room || e.textContent).join();
-  if (key !== listed) dots.glide(box, ":scope > *", (e) => e.dataset.room || e.textContent, () => {
-    const keep = new Set(want); for (const e of [...box.children]) if (!keep.has(e) && !e._ghost) e.remove();
-    want.forEach((e, i) => { if (box.children[i] !== e) box.insertBefore(e, box.children[i] || null); });
+  const box = $("#list"), now = order(), groups = projectGroups(now), settings = projectPrefs();
+  const rail = $("#app").classList.contains("rail"), activeId = main.current?.id, changed = !!activeId && placed !== activeId;
+  const has = (g, id) => g.runs.some((t) => t.r.id === id || t.under.some(([r]) => r.id === id));
+  const names = new Map();
+  for (const g of groups) names.set(g.name, (names.get(g.name) || 0) + 1);
+  const want = groups.map((g, i) => {
+    if (changed && has(g, activeId)) settings.open[g.id] = true;
+    const open = settings.open[g.id] ?? (g.runs.some((t) => t.g === 0) || has(g, activeId) || has(g, twin.current?.id) || (!activeId && i === 0));
+    return projectSection(g, open, rail, names.get(g.name) > 1, groups[i - 1], groups[i + 1]);
   });
-  listed = key;
-  if (main.current && placed !== main.current.id) { placed = main.current.id; rows.get(main.current.id)?.scrollIntoView({ block: "nearest" }); }
-  if (!now.length) box.innerHTML = `<div class="none"><p>No runs yet. Start one and it opens in kiln too.</p><a class="btn main" href="#/new">Start a chat</a></div>`;
+  for (const id of rows.keys()) if (!byId(id)) rows.delete(id);
+  const ids = new Set(groups.map((g) => g.id));
+  for (const id of sections.keys()) if (!ids.has(id)) sections.delete(id);
+  if (!want.length) {
+    if (listed !== "empty") box.innerHTML = `<div class="none"><p>No runs yet. Start one and it opens in kiln too.</p><a class="btn main" href="#/new">Start a chat</a></div>`;
+    listed = "empty";
+  } else {
+    const key = JSON.stringify(groups.map((g) => g.id));
+    if (key !== listed) dots.glide(box, ":scope > [data-project]", (e) => e.dataset.project, () => placeRows(box, want));
+    listed = key;
+  }
+  if (changed) { placed = activeId; rows.get(activeId)?.scrollIntoView({ block: "nearest" }); }
   for (const el of document.querySelectorAll(".computer")) el.textContent = kiln.state.computer.replace(/\.(local|lan)$/, "");
   const need = now.filter((t) => t.g === 0).length;
   const badge = $("#needs"); if (need > +badge.textContent && !still.matches) badge.animate([{ transform: "scale(1.7)" }, { transform: "none" }], { duration: 480, easing: "cubic-bezier(.3,1.5,.5,1)" });
@@ -152,6 +236,58 @@ function list() {
   document.title = `${need ? `(${need}) ` : ""}${titled}`;
   dots.wake();
 }
+const foldersList = $("#list");
+foldersList.addEventListener("click", (e) => {
+  const section = e.target.closest(".project-group"), button = e.target.closest("button");
+  if (!section || !button || section._ghost) return;
+  const id = section.dataset.project;
+  if (button.matches(".project-toggle")) {
+    projectPrefs().open[id] = button.getAttribute("aria-expanded") !== "true";
+    saveProjects(); list();
+  } else if (button.matches(".project-grip")) {
+    ordering = ordering === id ? null : id;
+    list();
+  } else if (button.dataset.move) {
+    const delta = Number(button.dataset.move);
+    const peers = [...foldersList.children].filter((el) => el.dataset.project && !el._ghost);
+    const to = peers[peers.indexOf(section) + delta];
+    if (to) shiftProject(id, to.dataset.project, delta > 0);
+  }
+});
+
+const PROJECT_DRAG = "application/x-kiln-project";
+let draggedProject = null, landing = null;
+function clearProjectDrop() { landing?.classList.remove("drop-before", "drop-after"); landing = null; }
+foldersList.addEventListener("dragstart", (e) => {
+  const grip = e.target.closest(".project-grip");
+  if (!grip) return;
+  draggedProject = grip.closest(".project-group").dataset.project;
+  e.dataTransfer.setData(PROJECT_DRAG, draggedProject);
+  e.dataTransfer.effectAllowed = "move";
+});
+const projectDrop = (e) => {
+  if (!draggedProject || !e.dataTransfer.types.includes(PROJECT_DRAG)) return null;
+  const target = e.target.closest(".project-group");
+  if (!target || target._ghost || target.dataset.project === draggedProject) return null;
+  const r = $(".project-head", target).getBoundingClientRect();
+  return { target, after: e.clientY >= r.top + r.height / 2 };
+};
+foldersList.addEventListener("dragover", (e) => {
+  if (!draggedProject) return;
+  clearProjectDrop();
+  const hit = projectDrop(e);
+  if (!hit) return;
+  e.preventDefault(); e.dataTransfer.dropEffect = "move";
+  landing = hit.target; landing.classList.add(hit.after ? "drop-after" : "drop-before");
+});
+foldersList.addEventListener("dragleave", (e) => { if (!foldersList.contains(e.relatedTarget)) clearProjectDrop(); });
+foldersList.addEventListener("drop", (e) => {
+  const hit = projectDrop(e);
+  clearProjectDrop();
+  if (hit) { e.preventDefault(); shiftProject(draggedProject, hit.target.dataset.project, hit.after); }
+  draggedProject = null;
+});
+foldersList.addEventListener("dragend", () => { draggedProject = null; clearProjectDrop(); });
 setInterval(list, 30000); // "3m" keeps moving
 
 /* ---- shared by both panes -------------------------------------------------- */
@@ -903,17 +1039,23 @@ function choose(i, side) { const h = hits[i]; if (!h) return; $("#pal").close();
 
 /* ---- new chat ------------------------------------------------------------- */
 let picked = "claude", newModel = "", built = "";
+const newDraft = () => route.project ? `draft-new-${projectScope()}-${route.project}` : "draft-new";
 function drawNew() {
-  const have = kiln.state.agents.map((a) => a.id), key = JSON.stringify([have, kiln.state.git, kiln.state.dir, kiln.readonly]);
+  const target = kiln.state.projects?.find((p) => p.id === route.project);
+  const dir = target?.name || kiln.state.dir;
+  const allow = !kiln.readonly && (!route.project || !!target?.available);
+  const git = route.project ? target?.git && allow : kiln.state.git;
+  const have = kiln.state.agents.map((a) => a.id), key = JSON.stringify([have, route.project, git, dir, allow]);
   if (key === built) return levels();
-  built = key; $("#new h1").textContent = `New chat in ${kiln.state.dir}`;
-  const text = $("#first")?.value || kept("draft-new") || "";
+  built = key; $("#new h1").textContent = route.project && !target ? "Project unavailable" : `New chat in ${dir}`;
+  const draft = newDraft(), text = kept(draft) || "";
   if (!have.includes(picked)) picked = have.includes(kept("agent")) ? kept("agent") : have[0];
   $("#start").innerHTML = `${have.length ? `<div class="agents" role="radiogroup" aria-label="Agent">${have.map((a) => `<button type="button" role="radio" data-agent="${esc(a)}">${lamp("idle", 15)}${esc(nameOf(a))}</button>`).join("")}</div>` : ""}
     <div class="slab"><textarea id="first" aria-label="First message"></textarea><div class="set"><button type="button" class="chipbtn" id="model" popovertarget="models" aria-label="Model"></button><label class="field"><small>Effort</small><select id="effort"></select>${icon("down")}</label><span class="gap"></span><button class="btn main" id="begin" disabled>Start</button></div></div>
-    ${kiln.state.git ? `<label class="switch"><div><b>Its own copy</b><p>Changes to ${esc(kiln.state.dir)} stay apart until you merge them.</p></div><input id="worktree" type="checkbox" role="switch" checked></label>` : ""}`;
+    ${git ? `<label class="switch"><div><b>Its own copy</b><p>Changes to ${esc(dir)} stay apart until you merge them.</p></div><input id="worktree" type="checkbox" role="switch" checked></label>` : ""}
+    ${route.project && !target?.available ? `<p class="soft">This project's directory is unavailable. Choose another project from Runs.</p>` : ""}`;
   $("#first").value = text;
-  $("#first").oninput = () => { localStorage.setItem("kiln-draft-new", $("#first").value); $("#begin").disabled = !$("#first").value.trim() || kiln.readonly; };
+  $("#first").oninput = () => { localStorage.setItem(`kiln-${draft}`, $("#first").value); $("#begin").disabled = !$("#first").value.trim() || !allow; };
   $("#first").onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) $("#start").requestSubmit(); };
   $("#first").oninput();
   pick(picked, newModel);
@@ -935,17 +1077,19 @@ function pick(a, model = "") {
 $("#start").onclick = (e) => { const b = e.target.closest("[data-agent]"); if (b && b.dataset.agent !== picked) pick(b.dataset.agent); };
 $("#start").onsubmit = async (e) => {
   e.preventDefault();
-  const text = $("#first").value.trim(), b = $("#begin");
+  const text = $("#first").value.trim(), b = $("#begin"), draft = newDraft(), project = route.project;
   if (!text || b.disabled) return;
   b.disabled = true; b.textContent = "Starting";
   const on = $(`#start [data-agent="${CSS.escape(picked)}"] canvas`); dots.light(on, "run");
   try {
-    const v = await kiln.act("new", { agent: picked, model: newModel, effort: $("#effort").value, worktree: $("#worktree")?.checked || false, text });
-    $("#first").value = ""; localStorage.removeItem("kiln-draft-new"); built = "";
+    const v = await kiln.act("new", { agent: picked, model: newModel, effort: $("#effort").value, worktree: $("#worktree")?.checked || false, text, project });
+    localStorage.removeItem(`kiln-${draft}`);
+    if ($("#begin") !== b) return;
+    $("#first").value = ""; built = "";
     for (let i = 0; i < 80 && !byId(v.room); i++) await wait(50);
-    go(`#/room/${v.room}`);
+    if ($("#begin") === b) go(`#/room/${v.room}`);
   } catch (err) { toast(err.message); }
-  if (built) { b.textContent = "Start"; dots.light(on, "claim"); $("#first").oninput(); }
+  if (built && $("#begin") === b) { b.textContent = "Start"; dots.light(on, "claim"); $("#first").oninput(); }
 };
 
 /* ---- pair ----------------------------------------------------------------- */
@@ -1117,7 +1261,8 @@ function parse() {
   const [, page = "rooms", id = "", sub = "", arg = ""] = location.hash.split("/");
   if (page === "room" && tools.isTool(sub) && able()) { let a = ""; try { a = decodeURIComponent(arg); } catch {} return { page: "tool", id: byId(id) ? +id : "", tool: sub, arg: a }; }
   if (page === "room" && byId(id)) return { page: sub === "changes" ? "changes" : "room", id: +id, alone: sub === "alone" };
-  return ["rooms", "new", "devices"].includes(page) ? { page, id: "" } : { page: "rooms", id: "" };
+  if (page === "new") return { page, id: "", project: id || undefined };
+  return ["rooms", "devices"].includes(page) ? { page, id: "" } : { page: "rooms", id: "" };
 }
 /** Which runs a place shows: a side chat stands beside the run it came from, unless you asked for it alone. */
 function cast(r) {
@@ -1164,7 +1309,11 @@ function show(r) {
 }
 /** When the runs need the width, the list narrows to its lamps. */
 function rail() { const a = $("#app").classList; a.toggle("rail", wide.matches && a.contains("two") && innerWidth < (a.contains("three") ? 1640 : 1240)); }
-addEventListener("resize", rail);
+addEventListener("resize", () => {
+  const was = $("#app").classList.contains("rail");
+  rail();
+  if (was !== $("#app").classList.contains("rail")) list();
+});
 function tabs() {
   const v = $("#app").dataset.v, id = main.current?.id || (byId(lastRoom) ? lastRoom : ""), n = ["runs", "trace", "proof"].indexOf(v);
   $("#tabs").style.setProperty("--at", n);
@@ -1181,7 +1330,7 @@ function go(hash, animate = true) {
   if (from.page === "tool" && hash !== shownHash && !tools.mayLeave()) { if (location.hash !== shownHash) history.pushState(null, "", shownHash); return; }
   if (location.hash !== hash) history.pushState(null, "", hash);
   shownHash = location.hash;
-  const next = parse(), key = (r) => `${r.page}${r.page === "rooms" && wide.matches ? "" : r.id}${r.tool || ""}${r.arg || ""}${r.alone || ""}`;
+  const next = parse(), key = (r) => `${r.page}${r.page === "rooms" && wide.matches ? "" : r.id}${r.tool || ""}${r.arg || ""}${r.alone || ""}${r.project || ""}`;
   if (!morphing && from.page && key(from) === key(next) && (next.page !== "tool" || panel)) { if (next.page === "room" && twin.current) focusOn(twin.current.id === next.id ? twin : main); return; }
   if (animate && wide.matches && from.page && from.page !== "pair" && next.page !== "new" && next.page !== "devices" && !!cast(next).pal !== !!twin.current) return morph(() => show(next));
   const was = main.current?.id; show(next);
@@ -1346,7 +1495,7 @@ function lineIs() {
 }
 kiln.addEventListener("line", () => { lineIs(); if (kiln.online) { wantDiff(); main.talk.retry(); twin.talk.retry(); if (twin.current) twin.kiln.again(); tools.refresh(); } });
 setInterval(() => { if (!kiln.online && kiln.state) { lineIs(); for (const p of [main, twin]) if (p.current) p.drawAway(); } drawProof(); }, 5000);
-kiln.addEventListener("signedout", async () => { const was = !!kiln.state; if (line) { await computers.drop(line.pc.id).catch(() => {}); line.drop(); line = null; use(null); if (await openLine()) return kiln.reset(); } kiln.state = null; kiln.hash = 0; kiln.seq = null; kiln.rooms.clear(); kiln.briefs.clear(); kiln.id = null; main.forget(); twin.close(); first = true; rows.clear(); heads.clear(); listed = ""; $("#list").replaceChildren(); askPair(token ? "" : was ? "This browser was signed out. Run /remote in kiln for a new link." : ""); });
+kiln.addEventListener("signedout", async () => { const was = !!kiln.state; if (line) { await computers.drop(line.pc.id).catch(() => {}); line.drop(); line = null; use(null); if (await openLine()) return kiln.reset(); } kiln.state = null; kiln.hash = 0; kiln.seq = null; kiln.rooms.clear(); kiln.briefs.clear(); kiln.id = null; main.forget(); twin.close(); first = true; rows.clear(); sections.clear(); placed = 0; listed = ""; $("#list").replaceChildren(); askPair(token ? "" : was ? "This browser was signed out. Run /remote in kiln for a new link." : ""); });
 
 /** Pick up the computer used last, or any other this browser is signed in to. */
 async function openLine() {
