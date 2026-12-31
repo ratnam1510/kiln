@@ -602,9 +602,13 @@ impl App {
             Ok(project) => project,
             Err(error) => return json!({ "error": error }),
         };
+        let worktree = a["worktree"].as_bool() == Some(true);
+        if worktree && cwd.as_deref().is_some_and(|p| !RemoteProject::allows_copy(p)) {
+            return json!({ "error": "Only a project at the root of a Git checkout can have its own copy." });
+        }
         let pick = |k: &str| a[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
         let (id, _, _) = self.aside(None, |app| {
-            let i = app.new_thread_with(kind, pick("model"), pick("effort"), a["worktree"].as_bool() == Some(true), false, cwd, folder);
+            let i = app.new_thread_with(kind, pick("model"), pick("effort"), worktree, false, cwd, folder);
             app.deliver_prompt(i, text);
             app.threads[i].meta.id
         });
@@ -639,9 +643,14 @@ impl RemoteProject {
         Self { id, name, cwd, folder }
     }
 
+    // Worktree creation moves a chat to the checkout root, not a nested folder.
+    fn allows_copy(cwd: &Path) -> bool {
+        git::root(cwd).as_deref() == Some(cwd)
+    }
+
     fn json(&self) -> Value {
         json!({ "id": self.id, "name": self.name, "parent": self.cwd.parent().map(folder_name),
-            "git": git::root(&self.cwd).is_some(), "available": self.cwd.is_dir() })
+            "git": Self::allows_copy(&self.cwd), "available": self.cwd.is_dir() })
     }
 }
 
@@ -854,6 +863,17 @@ mod tests {
         let state = app.remote_state();
         let room = state["rooms"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
         assert_eq!(room["project"], kiln["id"]);
+
+        let sub = repo.join("reports");
+        std::fs::create_dir(&sub).unwrap();
+        app.folders.push(crate::store::Folder { id: 6, name: "Reports".into(), cwd: Some(sub), collapsed: false });
+        let state = app.remote_state();
+        let reports = state["projects"].as_array().unwrap().iter().find(|p| p["name"] == "Reports").unwrap();
+        assert_eq!(reports["git"], false);
+        let invalid = app.remote_req(Req::Action(json!({
+            "op": "new", "agent": "project-test", "project": reports["id"], "worktree": true, "text": "Stay in Reports"
+        })));
+        assert!(invalid["error"].is_string(), "a subfolder chat must not jump to the checkout root");
     }
 
     #[tokio::test]
