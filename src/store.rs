@@ -866,6 +866,11 @@ impl Store {
         )
     }
 
+    /// Unarchived metadata beyond the running app's room list, without reading transcripts.
+    pub(crate) fn remote_history(&self) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
+        self.load_where("SELECT id FROM threads WHERE parent IS NULL AND COALESCE(archived,0)=0", [])
+    }
+
     /// One room and its lanes (restoring it from the archive).
     pub fn load_room(&self, id: u64) -> anyhow::Result<Vec<(ThreadMeta, u64)>> {
         self.load_where("SELECT ?1", [id as i64])

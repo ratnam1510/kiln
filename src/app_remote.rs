@@ -1,6 +1,8 @@
 //! What a paired browser sees of kiln, and what it may do (the server is in `remote.rs`).
 //! It never moves the terminal: focus, view and typing here stay as they were (`aside` in `app_pages.rs`).
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 
 use super::*;
@@ -182,7 +184,7 @@ impl App {
         match req {
             Req::Sync(have) => self.remote_sync(have),
             Req::Earlier(id, from) => {
-                let Some(i) = self.idx(id) else { return gone() };
+                let Some(i) = self.remote_open_room(id) else { return gone() };
                 self.ensure_loaded(i);
                 let t = &self.threads[i];
                 let end = from.min(t.blocks.len());
@@ -190,7 +192,7 @@ impl App {
                 json!({ "from": start, "blocks": (start..end).map(|n| block_json(t, n)).collect::<Vec<_>>() })
             }
             Req::Diff(id, turn) => {
-                let Some(i) = self.idx(id) else { return gone() };
+                let Some(i) = self.remote_open_room(id) else { return gone() };
                 let t = &self.threads[self.root_of(i)];
                 json!({ "dir": t.meta.cwd, "base": t.base.as_ref().filter(|_| turn), "has_base": t.base.is_some() })
             }
@@ -223,7 +225,7 @@ impl App {
             out["news"] = json!(true);
         }
         let Some(id) = have.room else { return out };
-        let Some(i) = self.idx(id) else {
+        let Some(i) = self.remote_open_room(id) else {
             out["gone"] = json!(id);
             out["news"] = json!(true);
             return out;
@@ -325,9 +327,80 @@ impl App {
         new
     }
 
+    fn remote_history(&mut self) -> std::sync::Arc<Vec<(ThreadMeta, u64)>> {
+        if let Some((epoch, saved)) = &self.remote_history
+            && *epoch == self.search_store_epoch
+        {
+            return saved.clone();
+        }
+        let saved = std::sync::Arc::new(match self.store.as_ref().map(|s| s.remote_history()).transpose() {
+            Ok(saved) => saved.unwrap_or_default(),
+            Err(e) => {
+                self.say(format!("Couldn't list older chats: {e}"));
+                Vec::new()
+            }
+        });
+        self.remote_history = Some((self.search_store_epoch, saved.clone()));
+        saved
+    }
+
+    fn remote_open_room(&mut self, id: ThreadId) -> Option<usize> {
+        if let Some(i) = self.idx(id) {
+            return Some(i);
+        }
+        let saved = self.remote_history();
+        let (m, _) = saved.iter().find(|(m, _)| m.id == id)?;
+        self.load_room_into_memory(m.parent.unwrap_or(id));
+        self.idx(id)
+    }
+
+    fn remote_projects(&mut self, saved: &[(ThreadMeta, u64)]) -> (BTreeMap<PathBuf, RemoteProject>, HashMap<ThreadId, String>) {
+        let mut projects = BTreeMap::new();
+        let mut configured = HashMap::new();
+        for f in &self.folders {
+            if let Some(cwd) = &f.cwd {
+                let p = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+                configured.insert(f.id, p.clone());
+                projects.entry(p.clone()).or_insert_with(|| RemoteProject::new(p, f.name.clone(), Some(f.id)));
+            }
+        }
+        let default = PathBuf::from(self.project_for(&self.cwd.clone()));
+        let default = default.canonicalize().unwrap_or(default);
+        projects.entry(default.clone()).or_insert_with(|| RemoteProject::new(default.clone(), folder_name(&default), None));
+
+        let mut live = self.threads.iter().map(|t| t.meta.id).collect::<HashSet<_>>();
+        let roots: Vec<_> = self.threads.iter().map(|t| &t.meta)
+            .chain(saved.iter().filter(|(m, _)| live.insert(m.id)).map(|(m, _)| m))
+            .filter(|m| m.parent.is_none()).map(|m| (m.id, m.cwd.clone(), m.folder)).collect();
+        let mut groups = HashMap::new();
+        let mut resolved = HashMap::<PathBuf, PathBuf>::new();
+        for (id, cwd, folder) in roots {
+            let path = if let Some(path) = folder.and_then(|f| configured.get(&f)) {
+                path.clone()
+            } else {
+                resolved.entry(cwd.clone()).or_insert_with(|| {
+                    let project = PathBuf::from(self.project_for(&cwd));
+                    let project = project.canonicalize().unwrap_or(project);
+                    if configured.is_empty() { return project; }
+                    let repo = project.join(".git").exists();
+                    let current = cwd.canonicalize().unwrap_or(cwd);
+                    configured.values()
+                        .filter(|p| current.starts_with(p) && (!repo || p.starts_with(&project)))
+                        .max_by_key(|p| p.components().count()).cloned().unwrap_or(project)
+                }).clone()
+            };
+            let p = projects.entry(path.clone()).or_insert_with(|| RemoteProject::new(path.clone(), folder_name(&path), None));
+            groups.insert(id, p.id.clone());
+        }
+        (projects, groups)
+    }
+
     /// Every room, and what a new one can be.
-    pub(super) fn remote_state(&self) -> Value {
-        let rooms: Vec<Value> = self.threads.iter().map(|t| {
+    pub(super) fn remote_state(&mut self) -> Value {
+        let saved = self.remote_history();
+        let (projects, groups) = self.remote_projects(&saved);
+        let mut live: HashSet<_> = self.threads.iter().map(|t| t.meta.id).collect();
+        let mut rooms: Vec<Value> = self.threads.iter().map(|t| {
             let m = &t.meta;
             let (land, seed) = crate::scene::for_room(m.id);
             json!({
@@ -336,8 +409,19 @@ impl App {
                     else if t.failed { "failed" } else if t.turns > 0 || t.blocks.len() > 1 || !t.loaded { "done" } else { "idle" },
                 "unread": t.unread, "updated": t.updated, "place": crate::scene::name(land), "seed": seed.rem_euclid(1000),
                 "group": m.folder.and_then(|f| self.folders.iter().find(|x| x.id == f)).map(|f| &f.name),
+                "project": groups.get(&m.parent.unwrap_or(m.id)),
             })
         }).collect();
+        rooms.extend(saved.iter().filter(|(m, _)| live.insert(m.id)).map(|(m, updated)| {
+            let (land, seed) = crate::scene::for_room(m.id);
+            json!({
+                "id": m.id, "title": m.title, "agent": m.kind.name(), "dir": folder_name(&m.cwd), "parent": m.parent,
+                "helper": m.lane.is_some(), "done": m.done, "state": "done",
+                "unread": false, "updated": updated, "place": crate::scene::name(land), "seed": seed.rem_euclid(1000),
+                "group": m.folder.and_then(|f| self.folders.iter().find(|x| x.id == f)).map(|f| &f.name),
+                "project": groups.get(&m.parent.unwrap_or(m.id)),
+            })
+        }));
         let agents: Vec<Value> = self.ready_agents().iter().map(|a| {
             let models: Vec<Value> = self.catalog.get(a).into_iter().flatten().map(|m| json!({ "id": m.id, "label": if m.label.is_empty() { &m.id } else { &m.label }, "efforts": m.efforts, "effort": m.default_effort })).collect();
             json!({ "id": a, "models": models, "efforts": self.picker_efforts(a, ""), "loading": self.discovering.contains(a),
@@ -346,6 +430,7 @@ impl App {
         json!({
             "computer": self.device_store.local.name,
             "rooms": rooms,
+            "projects": projects.values().map(RemoteProject::json).collect::<Vec<_>>(),
             "agents": agents,
             "place": if self.scenery { self.scene_pin.map(crate::scene::name) } else { None },
             "awake": self.awake.as_ref().and_then(|a| a.state()).map(|h| json!({ "word": h.word(), "says": h.says() })),
@@ -403,7 +488,7 @@ impl App {
             self.discover_models();
             return json!({ "ok": true });
         }
-        let Some(i) = a["room"].as_u64().and_then(|id| self.idx(id)) else {
+        let Some(i) = a["room"].as_u64().and_then(|id| self.remote_open_room(id)) else {
             return json!({ "error": "That room is no longer open in kiln." });
         };
         let id = self.threads[i].meta.id;
@@ -530,13 +615,59 @@ impl App {
         if text.is_empty() {
             return json!({ "error": "Write a message first." });
         }
+        let (cwd, folder) = match self.remote_new_project(a.get("project")) {
+            Ok(project) => project,
+            Err(error) => return json!({ "error": error }),
+        };
+        let worktree = a["worktree"].as_bool() == Some(true);
+        if worktree && cwd.as_deref().is_some_and(|p| !RemoteProject::allows_copy(p)) {
+            return json!({ "error": "Only a project at the root of a Git checkout can have its own copy." });
+        }
         let pick = |k: &str| a[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
         let (id, _, _) = self.aside(None, |app| {
-            let i = app.new_thread_with(kind, pick("model"), pick("effort"), a["worktree"].as_bool() == Some(true), false, None, None);
+            let i = app.new_thread_with(kind, pick("model"), pick("effort"), worktree, false, cwd, folder);
             app.deliver_prompt(i, text);
             app.threads[i].meta.id
         });
         json!({ "ok": true, "room": id })
+    }
+
+    fn remote_new_project(&mut self, project: Option<&Value>) -> Result<(Option<PathBuf>, Option<i64>), &'static str> {
+        let Some(project) = project else { return Ok((None, None)) };
+        let id = project.as_str().ok_or("Choose a project from the sidebar.")?;
+        let saved = self.remote_history();
+        let (projects, _) = self.remote_projects(&saved);
+        let p = projects.into_values().find(|p| p.id == id).ok_or("That project is no longer available.")?;
+        if !p.cwd.is_dir() {
+            return Err("That project's directory is no longer on this computer.");
+        }
+        Ok((Some(p.cwd), p.folder))
+    }
+}
+
+struct RemoteProject {
+    id: String,
+    name: String,
+    cwd: PathBuf,
+    folder: Option<i64>,
+}
+
+impl RemoteProject {
+    fn new(cwd: PathBuf, name: String, folder: Option<i64>) -> Self {
+        use sha2::{Digest, Sha256};
+        let key = Sha256::digest(cwd.to_string_lossy().as_bytes());
+        let id = key[..12].iter().map(|b| format!("{b:02x}")).collect();
+        Self { id, name, cwd, folder }
+    }
+
+    // Worktree creation moves a chat to the checkout root, not a nested folder.
+    fn allows_copy(cwd: &Path) -> bool {
+        git::root(cwd).as_deref() == Some(cwd)
+    }
+
+    fn json(&self) -> Value {
+        json!({ "id": self.id, "name": self.name, "parent": self.cwd.parent().map(folder_name),
+            "git": Self::allows_copy(&self.cwd), "available": self.cwd.is_dir() })
     }
 }
 
@@ -693,6 +824,91 @@ mod tests {
             app.threads[0].push(b);
         }
         app
+    }
+
+    #[tokio::test]
+    async fn remote_groups_projects_worktrees_and_side_chats_and_scopes_new_rooms() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("office");
+        let wt = dir.path().join("office-t7");
+        let other = dir.path().join("different").join("office");
+        let empty = dir.path().join("kiln");
+        std::fs::create_dir_all(repo.join(".git/worktrees/office-t7")).unwrap();
+        std::fs::create_dir(wt.as_path()).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/office-t7").display())).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+
+        let (mut app, _) = crate::app::tests::test_app(repo.clone());
+        app.folders.push(crate::store::Folder { id: 4, name: "Office app".into(), cwd: Some(repo.clone()), collapsed: false });
+        app.folders.push(crate::store::Folder { id: 5, name: "Kiln".into(), cwd: Some(empty.clone()), collapsed: false });
+        for (id, cwd, parent) in [(1, &repo, None), (2, &wt, None), (3, &other, None), (4, &other, Some(1))] {
+            let mut m = crate::app::tests::test_meta(id, "room", parent, None);
+            m.cwd = cwd.clone();
+            app.threads.push(Thread::new(m, vec![], false));
+        }
+        let state = app.remote_state();
+        let rooms = state["rooms"].as_array().unwrap();
+        assert_eq!(rooms[0]["project"], rooms[1]["project"], "linked worktrees share the main checkout's folder");
+        assert_eq!(rooms[0]["project"], rooms[3]["project"], "side chats stay with their parent");
+        assert_ne!(rooms[0]["project"], rooms[2]["project"], "equal names do not merge different directories");
+        let projects = state["projects"].as_array().unwrap();
+        let office = projects.iter().find(|p| p["id"] == rooms[0]["project"]).unwrap();
+        assert_eq!(office["name"], "Office app");
+        assert_eq!(office["git"], true);
+        assert_eq!(app.remote_new_project(Some(&office["id"])).unwrap(), (Some(repo.canonicalize().unwrap()), Some(4)));
+        let kiln = projects.iter().find(|p| p["name"] == "Kiln").unwrap();
+        assert_eq!(app.remote_new_project(Some(&kiln["id"])).unwrap(), (Some(empty.canonicalize().unwrap()), Some(5)));
+        assert_eq!(app.remote_new_project(None).unwrap(), (None, None));
+        assert!(app.remote_new_project(Some(&json!(other))).is_err(), "a browser cannot supply its own path");
+
+        app.next_id = 5;
+        app.agents.insert("project-test".into(), vec![dir.path().join("no-agent").display().to_string()]);
+        app.installed = vec![("project-test".into(), true)];
+        let new = app.remote_req(Req::Action(json!({
+            "op": "new", "agent": "project-test", "project": kiln["id"], "text": "A chat belongs in Kiln"
+        })));
+        let id = new["room"].as_u64().expect("project chat created");
+        let meta = &app.threads[app.idx(id).unwrap()].meta;
+        assert_eq!(meta.cwd, empty.canonicalize().unwrap());
+        assert_eq!(meta.folder, Some(5));
+        let state = app.remote_state();
+        let room = state["rooms"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(room["project"], kiln["id"]);
+
+        let sub = repo.join("reports");
+        std::fs::create_dir(&sub).unwrap();
+        app.folders.push(crate::store::Folder { id: 6, name: "Reports".into(), cwd: Some(sub), collapsed: false });
+        let state = app.remote_state();
+        let reports = state["projects"].as_array().unwrap().iter().find(|p| p["name"] == "Reports").unwrap();
+        assert_eq!(reports["git"], false);
+        let invalid = app.remote_req(Req::Action(json!({
+            "op": "new", "agent": "project-test", "project": reports["id"], "worktree": true, "text": "Stay in Reports"
+        })));
+        assert!(invalid["error"].is_string(), "a subfolder chat must not jump to the checkout root");
+    }
+
+    #[tokio::test]
+    async fn older_unarchived_chats_are_listed_and_opened_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::app::tests::test_app(dir.path().to_owned());
+        let mut store = crate::store::Store::at(dir.path().join("test.db")).unwrap();
+        for id in 1..=44 {
+            let mut meta = crate::app::tests::test_meta(id, "remembered", None, None);
+            meta.cwd = dir.path().to_owned();
+            store.save_at(&meta, &[Block::User("hello".into())], Some(0), id).unwrap();
+        }
+        store.set_archived(2, true).unwrap();
+        for (m, _) in store.load().unwrap() {
+            app.threads.push(Thread::new(m, Vec::new(), false));
+        }
+        app.store = Some(store);
+        assert!(app.idx(1).is_none(), "the terminal still loads only recent rooms at startup");
+        let state = app.remote_state();
+        assert_eq!(state["rooms"].as_array().unwrap().len(), 43);
+        assert_ne!(app.remote_req(Req::Sync(Have { room: Some(1), ..Default::default() }))["room"]["id"], Value::Null);
+        assert!(app.idx(1).is_some());
+        assert_eq!(app.remote_req(Req::Sync(Have { room: Some(2), ..Default::default() }))["gone"], 2);
     }
 
     #[tokio::test]

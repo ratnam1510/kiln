@@ -1769,6 +1769,7 @@ pub struct App {
     search_cache: SearchCache,
     /// Bumped when persisted search state (saves, archive/restore, deletes) changes.
     search_store_epoch: u64,
+    remote_history: Option<(u64, std::sync::Arc<Vec<(ThreadMeta, u64)>>)>,
     /// Newer release found in the background at launch or on a periodic check.
     pub update_available: Option<crate::update::ReleaseInfo>,
     update_checked_at: Instant,
@@ -2014,6 +2015,7 @@ impl App {
             motion_ok: std::env::var("KILN_MOTION").map_or(true, |v| v != "off" && v != "0"),
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
+            remote_history: None,
             update_available: None,
             update_checked_at: Instant::now(),
             update_stage: None,
@@ -19127,6 +19129,7 @@ mod tests {
             wake_early: false,
             search_cache: SearchCache::default(),
             search_store_epoch: 0,
+            remote_history: None,
             update_available: None,
             update_checked_at: Instant::now(),
             update_stage: None,
