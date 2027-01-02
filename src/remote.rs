@@ -29,6 +29,7 @@ const SESSION_SECS: u64 = 30 * 24 * 3600;
 const COOKIE: &str = "kiln_session";
 const MAX_BODY: usize = 256 * 1024;
 pub const MAX_UPLOAD: usize = 10 * 1024 * 1024;
+const MAX_ATTACHMENT: usize = 25 * 1024 * 1024;
 const MAX_CONNS: usize = 256;
 /// How long a sync call waits for news: under most proxies' 30 s.
 const WAIT: Duration = Duration::from_secs(25);
@@ -381,6 +382,15 @@ impl Request {
     }
 }
 
+/// Keep the same attachment limit on the local HTTP and sealed relay paths.
+pub(crate) fn body_limit(target: &str) -> usize {
+    match target.split('?').next().unwrap_or("") {
+        "/api/upload" => MAX_ATTACHMENT,
+        "/api/image" => MAX_UPLOAD,
+        _ => MAX_BODY,
+    }
+}
+
 /// `None` when the browser closed the connection between requests.
 async fn read_request(s: &mut TcpStream) -> anyhow::Result<Option<Request>> {
     let mut buf = Vec::with_capacity(2048);
@@ -409,8 +419,7 @@ async fn read_request(s: &mut TcpStream) -> anyhow::Result<Option<Request>> {
         Some(v) => v.parse()?,
         None => 0,
     };
-    let limit = if target == "/api/image" { MAX_UPLOAD } else { MAX_BODY };
-    anyhow::ensure!(want <= limit, "too large");
+    anyhow::ensure!(want <= body_limit(&target), "too large");
     let mut body = buf.split_off(end + 4);
     while body.len() < want {
         let n = tokio::time::timeout(Duration::from_secs(20), s.read(&mut tmp)).await??;
@@ -751,7 +760,7 @@ impl Conn {
                 }
                 re
             }
-            "/api/action" | "/api/image" | "/api/file" if readonly => Reply::err("403 Forbidden", "This link can look but not touch. Start /remote without view only to change things."),
+            "/api/action" | "/api/image" | "/api/upload" | "/api/file" if readonly => Reply::err("403 Forbidden", "This link can look but not touch. Start /remote without view only to change things."),
             "/api/page" => {
                 let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Reply::err("400 Bad Request", "bad page") };
                 Reply::ok(&self.ask(Req::Page(v, readonly)).await)
@@ -769,6 +778,13 @@ impl Conn {
                 match tokio::fs::read(&p).await {
                     Ok(b) => Reply { status: "200 OK", kind: image_kind(&p).unwrap_or("application/octet-stream").into(), extra: vec![("Cache-Control", "no-store".into()), ("Content-Disposition", "attachment".into())], body: b.into() },
                     Err(_) => Reply::err("404 Not Found", "That file could not be read."),
+                }
+            }
+            "/api/upload" => {
+                let name = crate::app::percent_decode_path(arg("name").unwrap_or(""));
+                match save_attachment(&r.body, &name).await {
+                    Ok(path) => Reply::ok(&json!({ "picture": crate::app::is_image(&path), "path": path })),
+                    Err(e) => Reply::err("400 Bad Request", &e),
                 }
             }
             "/api/image" => match save_image(&r.body, r.header("content-type")).await {
@@ -929,6 +945,101 @@ pub fn upload_dir() -> PathBuf {
         return std::env::temp_dir().join(format!("kiln-uploads-test-{}", std::process::id()));
     }
     crate::store::data_dir().join("remote_uploads")
+}
+
+pub(crate) fn is_upload(path: &std::path::Path) -> bool {
+    use std::path::Component::Normal;
+    let root = upload_dir();
+    let Ok(relative) = path.strip_prefix(&root) else { return false };
+    let regular = |p: &std::path::Path| p.symlink_metadata().is_ok_and(|m| m.is_file());
+    match relative.components().collect::<Vec<_>>().as_slice() {
+        [Normal(_)] => crate::app::is_image(&path.to_string_lossy()) && regular(path), // Older image-only clients.
+        [Normal(folder), Normal(_)] if folder.to_string_lossy().starts_with("file-") => {
+            root.join(folder).symlink_metadata().is_ok_and(|m| m.is_dir()) && regular(path)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) async fn save_attachment(b: &[u8], name: &str) -> Result<String, String> {
+    use std::path::Path;
+    if b.len() > MAX_ATTACHMENT {
+        return Err("This file is over 25 MiB.".into());
+    }
+    if name.is_empty() || name.len() > 240 || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) || name.chars().any(char::is_control)
+    {
+        return Err("This file's name isn't supported. Rename it and try again.".into());
+    }
+    let name = Path::new(name);
+    let ext = match image::guess_format(b) {
+        Ok(image::ImageFormat::Png) => Some("png"),
+        Ok(image::ImageFormat::Jpeg) => Some("jpg"),
+        Ok(image::ImageFormat::Gif) => Some("gif"),
+        Ok(image::ImageFormat::WebP) => Some("webp"),
+        _ => None,
+    };
+    let is_jpeg = |e: &str| e.eq_ignore_ascii_case("jpeg") || e.eq_ignore_ascii_case("jpg");
+    let supplied = name.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let filename = if let Some(ext) = ext {
+        if supplied.eq_ignore_ascii_case(ext) || ext == "jpg" && is_jpeg(supplied) {
+            name.to_owned()
+        } else {
+            name.with_extension(ext)
+        }
+    } else if crate::app::is_image(&name.to_string_lossy()) {
+        return Err("This file does not match its image format.".into());
+    } else {
+        name.to_owned()
+    };
+
+    let err = |e: std::io::Error| format!("Could not save attachment: {e}");
+    let root = upload_dir();
+    tokio::fs::create_dir_all(&root).await.map_err(err)?;
+    let dir = tempfile::Builder::new().prefix("file-").rand_bytes(20).tempdir_in(root).map_err(err)?;
+    let path = dir.path().join(filename);
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&path).await.map_err(err)?;
+    file.write_all(b).await.map_err(err)?;
+    file.flush().await.map_err(err)?;
+    drop(file);
+
+    #[cfg(target_os = "macos")]
+    let path = if ext.is_none() && ["heic", "heif", "hif"].iter().any(|ext| supplied.eq_ignore_ascii_case(ext)) {
+        photo_jpeg(&path).await.unwrap_or(path)
+    } else {
+        path
+    };
+
+    let _ = dir.keep();
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Keep the original if the host can't decode it; agents can still read it as a file.
+#[cfg(target_os = "macos")]
+async fn photo_jpeg(path: &std::path::Path) -> Option<PathBuf> {
+    let jpeg = path.with_extension("jpg");
+    let mut probe = tokio::process::Command::new("/usr/bin/sips");
+    probe.args(["-g", "pixelWidth", "-g", "pixelHeight"]).arg(path).kill_on_drop(true);
+    let dims = tokio::time::timeout(Duration::from_secs(5), probe.output()).await.ok()?.ok()?;
+    if !dims.status.success() { return None; }
+    let max_side = String::from_utf8_lossy(&dims.stdout).lines()
+        .filter_map(|l| l.trim().strip_prefix("pixelWidth: ").or_else(|| l.trim().strip_prefix("pixelHeight: ")))
+        .filter_map(|n| n.parse::<u32>().ok()).max()?;
+    let mut cmd = tokio::process::Command::new("/usr/bin/sips");
+    cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", "best"]);
+    if max_side > 2400 { cmd.args(["-Z", "2400"]); }
+    cmd.arg(path).arg("--out").arg(&jpeg)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).kill_on_drop(true);
+    let valid = tokio::time::timeout(Duration::from_secs(15), cmd.status()).await.ok()?.ok()?.success();
+    if !valid || !jpeg.is_file() {
+        return None;
+    }
+    Some(jpeg)
 }
 
 /// Keep an attached image. The bytes decide what it is, not the name or the claimed type.
@@ -1095,6 +1206,65 @@ mod tests {
         let p = save_image(&[0x89, b'P', b'N', b'G', 1, 2], "text/html").await.unwrap();
         assert!(p.ends_with(".png"));
         let _ = std::fs::remove_file(p);
+    }
+
+    #[tokio::test]
+    async fn remote_upload_preserves_file_names_and_bytes_and_requires_write_access() {
+        let post_upload = |port, cookie| {
+            post(port, "/api/upload?name=R%C3%A9sum%C3%A9%20%26%20notes.pdf", cookie, "%PDF-1.4\n")
+        };
+        let (_h, port, tok) = server(false);
+        assert!(call(port, post_upload(port, "")).await.starts_with("HTTP/1.1 401"));
+        let cookie = sign_in(port, &tok).await;
+        let reply = call(port, post_upload(port, &cookie)).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let v: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let path = std::path::Path::new(v["path"].as_str().unwrap());
+        assert!(is_upload(path));
+        assert_eq!(path.file_name().unwrap(), "Résumé & notes.pdf");
+        assert_eq!(std::fs::read(path).unwrap(), b"%PDF-1.4\n");
+        assert_eq!(v["picture"], false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+            let link = path.with_file_name("link.txt");
+            symlink(path, &link).unwrap();
+            assert!(!is_upload(&link));
+        }
+
+        let duplicate = call(port, post_upload(port, &cookie)).await;
+        assert!(!duplicate.contains(v["path"].as_str().unwrap()));
+        assert!(duplicate.starts_with("HTTP/1.1 200"));
+        let csv = save_attachment(b"x,y\n", "report.csv").await.unwrap();
+        assert!(is_upload(std::path::Path::new(&csv)));
+        for name in ["../../notes.pdf", "a\\b", "a\nb", ".", "fake.png"] {
+            assert!(save_attachment(b"not an image", name).await.is_err(), "{name:?}");
+        }
+        assert_eq!(body_limit("/api/upload?name=a.pdf"), MAX_ATTACHMENT);
+        assert_eq!(body_limit("/api/action"), MAX_BODY);
+
+        let (_h, port, tok) = server(true);
+        let cookie = sign_in(port, &tok).await;
+        assert!(call(port, post_upload(port, &cookie)).await.starts_with("HTTP/1.1 403"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn iphone_heic_becomes_an_inline_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("photo.png");
+        let heic = dir.path().join("IMG_0001.HEIC");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([15, 80, 180])).save(&png).unwrap();
+        let out = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "heic"]).arg(&png).arg("--out").arg(&heic).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let bytes = std::fs::read(heic).unwrap();
+        let path = PathBuf::from(save_attachment(&bytes, "IMG_0001.HEIC").await.unwrap());
+        assert!(is_upload(&path));
+        assert_eq!(path.file_name().unwrap(), "IMG_0001.jpg");
+        assert_eq!(image::image_dimensions(&path).unwrap(), (64, 64));
+        assert_eq!(std::fs::read(path.with_extension("HEIC")).unwrap(), bytes);
     }
 
     #[test]

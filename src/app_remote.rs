@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 use super::*;
-use crate::remote::{fingerprint, upload_dir, Event, Handle, Have, Opts, Req};
+use crate::remote::{fingerprint, is_upload, Event, Handle, Have, Opts, Req};
 
 /// Said wherever kiln asks about the lid.
 pub const LID_CARE: &str = "It stops at 20% battery or if it gets hot. Don't put it in a bag while it works.";
@@ -413,17 +413,34 @@ impl App {
                 if self.threads[i].meta.lane.is_some() {
                     return fail("A subagent takes its work from its room, not from you.");
                 }
-                let images: Vec<String> = a["images"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|p| ours(p)).take(8).map(str::to_string).collect();
-                if text.is_empty() && images.is_empty() {
+                let files = a["images"].as_array().map_or(&[][..], Vec::as_slice);
+                if files.len() > 8 {
+                    return fail("Attach up to 8 files per message.");
+                }
+                let Some(files): Option<Vec<String>> = files.iter().map(|v| {
+                    v.as_str().filter(|p| is_upload(Path::new(p))).map(str::to_string)
+                }).collect() else {
+                    return fail("An attachment is missing or invalid. Remove it and attach it again.");
+                };
+                if text.is_empty() && files.is_empty() {
                     return fail("Write a message first.");
+                }
+                if self.threads[i].meta.research && !files.is_empty() {
+                    return fail("Research is public-web-only; remove local attachments before sending.");
                 }
                 if self.comparisons.contains_key(&id) {
                     return fail("A comparison is running in this room. Stop it to send a message.");
                 }
-                let text = if text.is_empty() { "What is in this image?".to_string() } else { text };
+                let text = if !text.is_empty() {
+                    text
+                } else if files.iter().all(|p| is_image(p)) {
+                    if files.len() == 1 { "What is in this image?" } else { "What is in these images?" }.into()
+                } else {
+                    if files.len() == 1 { "Please review this attachment." } else { "Please review these attachments." }.into()
+                };
                 self.ensure_loaded(i);
                 // The terminal may have files waiting in its own composer; they are not this message's.
-                let kept = std::mem::replace(&mut self.attach, images);
+                let kept = std::mem::replace(&mut self.attach, files);
                 if op == "send" { self.deliver_steer(i, text) } else { self.deliver_prompt(i, text) }
                 self.attach = kept;
             }
@@ -579,11 +596,6 @@ fn brief_json(t: &Thread, own: bool, ask: Option<String>) -> Value {
         "proofs": tr.proofs.iter().map(proof_json).collect::<Vec<_>>(),
         "circle": tr.circle.as_ref().map(|c| c.times), "edited": tr.edited(), "merged": tr.merged.is_some() && !tr.edited(), "proven": tr.proven(),
     })
-}
-
-fn ours(p: &str) -> bool {
-    let p = Path::new(p);
-    p.parent() == Some(upload_dir().as_path()) && p.is_file()
 }
 
 pub(super) fn folder_name(p: &Path) -> String {
@@ -887,8 +899,26 @@ mod tests {
         app.attach = vec!["/tmp/mine.png".into()];
         let id = app.threads[0].meta.id;
         let r = app.remote_req(Req::Action(json!({ "op": "send", "room": id, "text": "go", "images": ["/etc/passwd"] })));
+        assert!(r["error"].is_string(), "{r}");
+        assert!(rx.try_recv().is_err(), "only kiln's own uploads may be attached");
+
+        let pdf = crate::remote::save_attachment(b"%PDF-1.4\n", "Meeting notes.pdf").await.unwrap();
+        let r = app.remote_req(Req::Action(json!({ "op": "send", "room": id, "images": [&pdf] })));
         assert_eq!(r["ok"], true, "{r}");
-        assert!(matches!(rx.try_recv(), Ok(Cmd::Prompt { text, images }) if text.contains("go") && images.is_empty()), "only kiln's own uploads may be attached");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Prompt { text, images })
+            if text.contains("review this attachment") && text.contains(&pdf)
+                && text.contains("doc_read") && images == [pdf.clone()]));
+        assert!(app.threads[0].blocks.iter().any(|b| matches!(b, Block::Image(path) if path == &pdf)));
+
+        let csv = crate::remote::save_attachment(b"x,y\n1,2\n", "Data.csv").await.unwrap();
+        app.threads[0].busy = true;
+        let r = app.remote_req(Req::Action(json!({ "op": "queue", "room": id, "text": "summarize", "images": [&csv] })));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(matches!(app.threads[0].queue.as_slice(), [(text, files)] if text.contains(&csv) && files == &[csv]));
+
+        app.threads[0].meta.research = true;
+        let r = app.remote_req(Req::Action(json!({ "op": "queue", "room": id, "images": [&pdf] })));
+        assert!(r["error"].as_str().is_some_and(|s| s.contains("public-web-only")), "{r}");
         assert_eq!(app.attach, vec!["/tmp/mine.png".to_string()]);
         for bad in [json!({ "op": "send", "room": id, "text": "  " }), json!({ "op": "send", "room": 999, "text": "x" }), json!({ "op": "new", "agent": "nope", "text": "x" }), json!({ "op": "format disk", "room": id })] {
             assert!(app.remote_req(Req::Action(bad))["error"].is_string());

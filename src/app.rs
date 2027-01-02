@@ -18203,7 +18203,7 @@ pub fn dropped_paths(s: &str) -> Option<Vec<String>> {
     (!out.is_empty() && out.iter().all(|p| Path::new(p).is_absolute() && Path::new(p).exists())).then_some(out)
 }
 
-fn percent_decode_path(s: &str) -> String {
+pub(crate) fn percent_decode_path(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

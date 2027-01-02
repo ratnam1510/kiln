@@ -82,10 +82,10 @@
       <div id="scroll"><div class="talk"><button id="older" class="btn quiet" hidden>Show earlier steps</button><div id="talk"></div><div id="mind" hidden></div><div id="ask"></div><div id="cards"></div><div id="claim"></div><div id="plan"></div><div id="away"></div></div></div>
       <button id="latest" class="btn" hidden><svg class="i"><use href="#down"/></svg><span>Latest</span></button>
       <div class="composer"><div id="drive"></div><div id="queue"></div>
-        <form id="say"><div id="slash" role="listbox" aria-label="Commands" hidden></div><div id="pics"></div>
+        <form id="say"><div id="slash" role="listbox" aria-label="Commands" hidden></div><div id="pics" aria-live="polite"></div>
           <textarea id="text" rows="1" aria-label="Message"></textarea>
-          <div class="under-text"><div class="slide" id="when" hidden><s></s><button type="button" data-when="now">Steer now</button><button type="button" data-when="later">Queue next</button></div><button type="button" class="round" id="attach" aria-label="Attach an image"><svg class="i"><use href="#clip"/></svg></button><button type="button" class="chipbtn" id="access"></button><button type="button" class="chipbtn" id="brain" popovertarget="models"></button><span class="gap"></span><button type="button" id="stop" class="btn" hidden><svg class="i"><use href="#square"/></svg><span>Stop</span></button><button id="go" aria-label="Send"><svg class="i"><use href="#up"/></svg></button></div>
-          <input type="file" id="pick" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+          <div class="under-text"><div class="slide" id="when" hidden><s></s><button type="button" data-when="now">Steer now</button><button type="button" data-when="later">Queue next</button></div><button type="button" class="round" id="attach" aria-label="Attach files" title="Attach files (up to 25 MiB each)"><svg class="i"><use href="#clip"/></svg></button><button type="button" class="chipbtn" id="access"></button><button type="button" class="chipbtn" id="brain" popovertarget="models"></button><span class="gap"></span><button type="button" id="stop" class="btn" hidden><svg class="i"><use href="#square"/></svg><span>Stop</span></button><button id="go" aria-label="Send"><svg class="i"><use href="#up"/></svg></button></div>
+          <input type="file" id="pick" multiple hidden>
         </form></div>
     </section>
     <section class="view" id="new" aria-label="New chat"><div class="page"><h1 tabindex="-1">New chat</h1><form id="start"></form></div></section>

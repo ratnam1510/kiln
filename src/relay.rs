@@ -381,9 +381,10 @@ fn request(conn: &Arc<Conn>, out: &Out, p: &mut Peer, seal: Arc<Mutex<Seal>>, h:
         return sealed(out, p.n, &seal, &json!({ "i": i, "s": 429 }), br#"{"error":"Too much at once. Try again."}"#);
     }
     let part = p.parts.entry(i).or_insert_with(|| (h.clone(), Vec::new()));
-    if part.1.len() + body.len() > crate::remote::MAX_UPLOAD {
+    let limit = crate::remote::body_limit(part.0["p"].as_str().unwrap_or("")).max(crate::remote::MAX_UPLOAD);
+    if part.1.len() + body.len() > limit {
         p.parts.remove(&i);
-        return sealed(out, p.n, &seal, &json!({ "i": i, "s": 413 }), br#"{"error":"That file is over 10 MB."}"#);
+        return sealed(out, p.n, &seal, &json!({ "i": i, "s": 413 }), br#"{"error":"This upload exceeds the size limit."}"#);
     }
     part.1.extend_from_slice(body);
     if h["more"] == true {
