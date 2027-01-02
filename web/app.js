@@ -96,7 +96,7 @@ function order() {
   return top;
 }
 const rows = new Map(), sections = new Map();
-function rowFor(r, s, child, small) {
+function rowFor(r, s, child, small, where) {
   let el = rows.get(r.id);
   if (!el) {
     el = document.createElement("a"); el.href = `#/room/${r.id}`; el.dataset.room = r.id;
@@ -114,7 +114,7 @@ function rowFor(r, s, child, small) {
   dots.light($("[data-g]", el), s.g);
   const put = (q, t) => { const e = $(q, el); if (e.textContent !== t) e.textContent = t; };
   put("b", r.title); put("i", works(r) ? "" : since(r.updated));
-  put("small", s.says);
+  put("small", where ? `${s.says}, ${where}` : s.says);
   const c = $("canvas.tr", el);
   if (b && c._sig !== b.sig) { c._sig = b.sig; const st = stepsOf(b); if (r.state === "approval") st.push({ k: "a", s: 6, l: 0, end: 1 }); dots.strip(c, st); }
   c.hidden = !b?.steps.length;
@@ -177,10 +177,8 @@ function projectSection(g, open, rail, duplicate, before, after) {
     sections.set(g.id, el);
   }
   const toggle = $(".project-toggle", el), label = duplicate && g.parent ? `${g.name} · ${g.parent}` : g.name;
-  const waiting = g.runs.filter((t) => t.g === 0).length;
   $(".project-name", el).textContent = label;
-  $(".project-count", el).textContent = waiting ? `${waiting} need you` : String(g.runs.length);
-  el.classList.toggle("attention", waiting > 0);
+  $(".project-count", el).textContent = String(g.runs.length);
   toggle.title = label;
   toggle.setAttribute("aria-expanded", String(open || rail));
   $(".project-chats", el).hidden = !open && !rail;
@@ -198,25 +196,36 @@ function projectSection(g, open, rail, duplicate, before, after) {
   if (!open && !rail) return el;
   const want = g.runs.flatMap((t, i) => [rowFor(t.r, t.s, false, t.g === 3 && i >= 8), ...t.under.map(([k, s]) => rowFor(k, s, true, true))]);
   const body = $(".project-chats", el), key = want.map((e) => e.dataset.room).join();
-  if (body.dataset.rooms !== key) {
+  if (body.dataset.rooms !== key || want.some((e) => e.parentNode !== body)) {
     body.dataset.rooms = key;
     placeRows(body, want);
   }
   return el;
 }
 
+/** Whatever waits on you stands above the folders, from every project, until you have answered it. */
+let needs = null;
+function needSection(waiting, many) {
+  if (!needs) { needs = document.createElement("section"); needs.className = "needs-you"; needs.innerHTML = `<h2>Needs you</h2><div></div>`; }
+  const want = waiting.flatMap((t) => [rowFor(t.r, t.s, false, false, many && project(t.r)), ...t.under.map(([k, s]) => rowFor(k, s, true, true))]);
+  const body = needs.lastElementChild, key = want.map((e) => e.dataset.room).join();
+  if (body.dataset.rooms !== key || want.some((e) => e.parentNode !== body)) { body.dataset.rooms = key; placeRows(body, want); }
+  return needs;
+}
+
 function list() {
   if (!kiln.state) return;
-  const box = $("#list"), now = order(), groups = projectGroups(now), settings = projectPrefs();
+  const box = $("#list"), now = order(), waiting = now.filter((t) => t.g === 0), groups = projectGroups(now.filter((t) => t.g !== 0)), settings = projectPrefs();
   const rail = $("#app").classList.contains("rail"), activeId = main.current?.id, changed = !!activeId && placed !== activeId;
   const has = (g, id) => g.runs.some((t) => t.r.id === id || t.under.some(([r]) => r.id === id));
   const names = new Map();
   for (const g of groups) names.set(g.name, (names.get(g.name) || 0) + 1);
   const want = groups.map((g, i) => {
     if (changed && has(g, activeId)) settings.open[g.id] = true;
-    const open = settings.open[g.id] ?? (g.runs.some((t) => t.g === 0) || has(g, activeId) || has(g, twin.current?.id) || (!activeId && i === 0));
+    const open = settings.open[g.id] ?? (has(g, activeId) || has(g, twin.current?.id) || (!activeId && i === 0));
     return projectSection(g, open, rail, names.get(g.name) > 1, groups[i - 1], groups[i + 1]);
   });
+  if (waiting.length) want.unshift(needSection(waiting, groups.length > 1));
   for (const id of rows.keys()) if (!byId(id)) rows.delete(id);
   const ids = new Set(groups.map((g) => g.id));
   for (const id of sections.keys()) if (!ids.has(id)) sections.delete(id);
@@ -224,7 +233,7 @@ function list() {
     if (listed !== "empty") box.innerHTML = `<div class="none"><p>No runs yet. Start one and it opens in kiln too.</p><a class="btn main" href="#/new">Start a chat</a></div>`;
     listed = "empty";
   } else {
-    const key = JSON.stringify(groups.map((g) => g.id));
+    const key = JSON.stringify([waiting.length > 0, groups.map((g) => g.id)]);
     if (key !== listed) dots.glide(box, ":scope > [data-project]", (e) => e.dataset.project, () => placeRows(box, want));
     listed = key;
   }
@@ -1122,17 +1131,17 @@ function pick(a, model = "") {
 $("#start").onclick = (e) => { const b = e.target.closest("[data-agent]"); if (b && b.dataset.agent !== picked) pick(b.dataset.agent); };
 $("#start").onsubmit = async (e) => {
   e.preventDefault();
-  const text = $("#first").value.trim(), b = $("#begin"), draft = newDraft(), project = route.project;
+  const text = $("#first").value.trim(), b = $("#begin"), draft = newDraft(), project = route.project, here = () => route.page === "new" && route.project === project;
   if (!text || b.disabled) return;
   b.disabled = true; b.textContent = "Starting";
   const on = $(`#start [data-agent="${CSS.escape(picked)}"] canvas`); dots.light(on, "run");
   try {
     const v = await kiln.act("new", { agent: picked, model: newModel, effort: $("#effort").value, worktree: $("#worktree")?.checked || false, text, project });
     localStorage.removeItem(`kiln-${draft}`);
-    if ($("#begin") !== b) return;
+    if (!here()) return;
     $("#first").value = ""; built = "";
     for (let i = 0; i < 80 && !byId(v.room); i++) await wait(50);
-    if ($("#begin") === b) go(`#/room/${v.room}`);
+    if (here()) go(`#/room/${v.room}`);
   } catch (err) { toast(err.message); }
   if (built && $("#begin") === b) { b.textContent = "Start"; dots.light(on, "claim"); $("#first").oninput(); }
 };

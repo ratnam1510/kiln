@@ -833,6 +833,11 @@ pub fn is_dirty(dir: &Path) -> bool {
     run(dir, "git", &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty())
 }
 
+/// Whether removing this checkout could lose something: uncommitted changes, or git could not say.
+pub fn has_unsaved(dir: &Path) -> bool {
+    dir.exists() && run(dir, "git", &["status", "--porcelain"]).map_or(true, |s| !s.trim().is_empty())
+}
+
 /// Main checkout that owns `dir` (the first line of `git worktree list`).
 /// A linked worktree's own root is not this path.
 pub fn main_checkout(dir: &Path) -> Option<PathBuf> {

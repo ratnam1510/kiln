@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.15
+
+- **Any file in the browser's chat.** Pick, drop or paste up to eight files of 25 MB each: PDFs, Office documents, CSVs, archives, photos. iPhone photos (HEIC) are turned into pictures on a Mac. Each shows its name, size and whether it has arrived. By @Kushal-Padshala (#17).
+- **Chats in the browser are grouped by project**, worktrees and side chats included, and older chats are listed too. Start a chat in a project with its +, and drag folders into the order you like. Whatever needs you stays on top, from every project. By @Kushal-Padshala (#19).
+- **The final answer is marked** in the browser once an agent is done, apart from what it said on the way. By @Kushal-Padshala (#18).
+- **`/close sides`** archives every idle side chat of a room at once, in the terminal and the browser. It leaves the ones that are working, waiting for you, have messages queued or typed, or have unsaved changes, and says why. `/archived` brings any of them back.
+- Fixed: a live web preview could keep an old page title after the page changed it.
+- `/close` followed by anything it does not know says so, instead of archiving the room.
+
 ## 0.1.14
 
 - Fixed: opened in the browser, a thought could lose words around a number, version or file name ("14.1%" became "1%"), and one without a short first sentence was shown twice. Everything is now there, once. The line shown while an agent is thinking had the same fault.

@@ -466,6 +466,7 @@ final class LiveHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMess
     var lastSnap = Date.distantPast
     var lastHash: UInt64 = 0
     var hasFrame = false
+    var titleWatch: NSKeyValueObservation?
     let minGap: TimeInterval = 0.015 // ~66 fps ceiling
 
     init(width: CGFloat, height: CGFloat) {
@@ -490,6 +491,10 @@ final class LiveHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMess
         ucc.add(self, name: "kiln")
         self.web.navigationDelegate = self
         self.web.uiDelegate = self
+        // WebKit hears of a new title a moment after the script that set it has answered.
+        self.titleWatch = self.web.observe(\.title) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.emitState() }
+        }
     }
 
     func emitState() {

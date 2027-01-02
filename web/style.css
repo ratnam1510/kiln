@@ -86,7 +86,7 @@ kbd { font: 500 11px/16px Geist, sans-serif; letter-spacing: 0; min-width: 17px;
 .project-toggle[aria-expanded="true"] .disclosure { rotate: 0deg; }
 .project-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; }
 .project-count { flex: none; color: var(--t3); font-size: 11px; white-space: nowrap; }
-.attention .project-count { color: var(--hot); }
+.needs-you { flex: none; padding-bottom: 6px; } .needs-you h2 { font-weight: 500; font-size: 12px; letter-spacing: 0; color: var(--hot); padding: 9px 11px 5px; } .rail .needs-you h2 { display: none; }
 .project-head .round { width: 30px; height: 32px; border-radius: 7px; }
 .project-head .round .i { width: 14px; height: 14px; }
 .project-grip { cursor: grab; }

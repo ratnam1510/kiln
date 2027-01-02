@@ -54,7 +54,7 @@ pub const COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("bili", "", "on|off", "route through billion-context"),
     ("stop", "", "", "stop the current turn"),
     ("rename", "", "<title>", "rename this room"),
-    ("close", "x", "", "archive this room or side chat (⌘W); /archived brings it back"),
+    ("close", "x", "[sides]", "archive this room or side chat (⌘W), or every idle side chat; /archived brings it back"),
     ("archived", "", "", "reopen an archived room (⌘E)"),
     ("search", "find", "[query]", "search active and archived transcripts"),
     ("delete", "", "", "delete this room and its history for good"),

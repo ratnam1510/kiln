@@ -89,7 +89,7 @@ export async function run(text) {
   } catch (e) { X.toast(e.message); return false; }
 }
 /** The terminal's own words, without its keys. */
-const plain = (s) => nice(s.replace(/\s*\u00b7\s*\/archived brings it back/, "").replace(/\s\u00b7\s/g, ", "));
+const plain = (s) => nice(s.replace(/\s*\u00b7\s*\/archived brings (it|them) back/, "").replace(/\s\u00b7\s/g, ", "));
 
 async function save(json) {
   const v = await X.near().page("export", { json });

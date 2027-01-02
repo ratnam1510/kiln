@@ -9337,6 +9337,70 @@ impl App {
         self.release_worktree(&cwd, branch.as_deref(), archive, waiters);
     }
 
+    /// The side chats of room `i` that can be archived without losing anything, and why the others stay.
+    pub(crate) fn idle_sides(&self, i: usize) -> (Vec<ThreadId>, Vec<(&'static str, usize)>) {
+        let root = self.root_of(i);
+        let (id, home, base) = (self.threads[root].meta.id, self.threads[root].meta.cwd.clone(), self.worktrees_dir());
+        let sides: Vec<usize> = (0..self.threads.len()).filter(|&j| self.threads[j].meta.parent == Some(id) && self.threads[j].meta.lane.is_none()).collect();
+        // Git is asked about all of them at once, so a dozen checkouts take as long as one.
+        let unsaved: Vec<bool> = std::thread::scope(|s| {
+            let asked: Vec<_> = sides.iter().map(|&j| {
+                let cwd = self.threads[j].meta.cwd.clone();
+                let own = cwd != home && cwd.starts_with(&base);
+                s.spawn(move || own && git::has_unsaved(&cwd))
+            }).collect();
+            asked.into_iter().map(|h| h.join().unwrap_or(true)).collect()
+        });
+        let (mut go, mut kept) = (Vec::new(), Vec::<(&'static str, usize)>::new());
+        for (j, unsaved) in sides.into_iter().zip(unsaved) {
+            let t = &self.threads[j];
+            let typed = !t.draft.trim().is_empty() || !t.draft_attach.is_empty() || (j == self.focus && (!self.input.trim().is_empty() || !self.attach.is_empty()));
+            let why = if !t.approvals.is_empty() {
+                "waiting for you"
+            } else if t.busy || t.starting || !t.procs.is_empty() || self.comparisons.contains_key(&t.meta.id) {
+                "working"
+            } else if !t.queue.is_empty() {
+                "with messages queued"
+            } else if typed {
+                "with a message you have not sent"
+            } else if unsaved {
+                "with unsaved changes"
+            } else {
+                go.push(t.meta.id);
+                continue;
+            };
+            match kept.iter_mut().find(|(w, _)| *w == why) {
+                Some((_, n)) => *n += 1,
+                None => kept.push((why, 1)),
+            }
+        }
+        (go, kept)
+    }
+
+    /// Archive these side chats and say what happened. The room stays, and so does your place in it.
+    pub(crate) fn archive_sides(&mut self, go: Vec<ThreadId>, kept: &[(&'static str, usize)]) {
+        let was = self.threads.get(self.focus).map(|t| t.meta.id);
+        let n = go.len();
+        for id in go {
+            if let Some(i) = self.idx(id) {
+                // Each one that goes lands on the room and takes up its draft: put that down first.
+                self.stash();
+                self.remove_lane(i, true);
+            }
+        }
+        if let Some(i) = was.and_then(|id| self.idx(id)) {
+            self.set_focus(i);
+        }
+        let left: Vec<String> = kept.iter().map(|(why, n)| format!("{n} {why}")).collect();
+        let left = if left.is_empty() { String::new() } else { format!(" \u{00b7} kept {}", left.join(", ")) };
+        self.say(match n {
+            0 if left.is_empty() => "no side chats here".into(),
+            0 => format!("no side chat archived{left}"),
+            1 => format!("archived 1 side chat{left} \u{00b7} /archived brings it back"),
+            n => format!("archived {n} side chats{left} \u{00b7} /archived brings them back"),
+        });
+    }
+
     /// Bring an archived room or side chat back and open it.
     pub fn restore_room(&mut self, id: ThreadId) {
         let parent = self.store.as_ref().and_then(|s| s.parent_of(id));
@@ -17583,11 +17647,15 @@ impl App {
                     self.save(self.focus);
                 }
             }
-            "close" => {
-                if !self.threads.is_empty() {
-                    self.remove_room(self.focus, true);
+            "close" => match rest.as_str() {
+                _ if self.threads.is_empty() => {}
+                "" => self.remove_room(self.focus, true),
+                "sides" => {
+                    let (go, kept) = self.idle_sides(self.focus);
+                    self.archive_sides(go, &kept);
                 }
-            }
+                _ => self.say("usage: /close, or /close sides for every idle side chat"),
+            },
             "delete" => {
                 if !self.threads.is_empty() {
                     self.remove_room(self.focus, false);
@@ -22306,6 +22374,55 @@ index 111..222 100644
         let lane = app.threads.iter().find(|t| t.meta.parent.is_some()).expect("side chat");
         assert_eq!(lane.meta.title, "Picker review");
         assert!(lane.renamed);
+    }
+
+    #[tokio::test]
+    async fn close_sides_archives_idle_side_chats_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = test_app(tmp.path().to_path_buf());
+        let trees = tmp.path().join("trees");
+        app.test_worktrees_dir = Some(trees.clone());
+        let repo = |name: &str| {
+            let d = trees.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&d).status().unwrap().success());
+            d
+        };
+        app.store = Some(crate::store::Store::at(tmp.path().join("t.db")).unwrap());
+        // 1 the room, 2-9 its side chats, 10 a subagent, 11 and 12 another room with its own side chat.
+        for (id, parent, lane) in [(1, None, None), (2, Some(1), None), (3, Some(1), None), (4, Some(1), None), (5, Some(1), None), (6, Some(1), None), (7, Some(1), None), (8, Some(1), None), (9, Some(1), None), (10, Some(1), Some("x")), (11, None, None), (12, Some(11), None)] {
+            app.threads.push(Thread::new(test_meta(id, &format!("chat {id}"), parent, lane), vec![Block::User("hi".into())], true));
+            app.save(app.threads.len() - 1);
+        }
+        app.threads[2].busy = true;
+        app.threads[3].queue.push(("next".into(), vec![]));
+        app.threads[4].draft = "half a thought".into();
+        app.threads[5].meta.cwd = repo("dirty");
+        std::fs::write(app.threads[5].meta.cwd.join("new.rs"), "fn main() {}").unwrap();
+        app.threads[6].meta.cwd = repo("clean");
+        app.threads[7].meta.cwd = trees.join("broken");
+        std::fs::create_dir_all(&app.threads[7].meta.cwd).unwrap();
+        std::fs::write(app.threads[7].meta.cwd.join(".git"), "gitdir: /nowhere").unwrap();
+        app.focus = 0;
+        app.input = "typing in the room".into();
+
+        app.slash("close sides");
+        let ids: Vec<u64> = app.threads.iter().map(|t| t.meta.id).collect();
+        assert_eq!(ids, [1, 3, 4, 5, 6, 8, 10, 11, 12], "only 2, 7 and 9 were idle with nothing to lose");
+        assert_eq!((app.threads[app.focus].meta.id, app.input.as_str()), (1, "typing in the room"));
+        let said = app.flash.as_ref().unwrap().0.clone();
+        assert!(said.contains("archived 3 side chats") && said.contains("1 working") && said.contains("2 with unsaved changes"), "{said}");
+        let mut gone: Vec<u64> = app.store.as_ref().unwrap().archived().unwrap().iter().map(|r| r.0).collect();
+        gone.sort_unstable();
+        assert_eq!(gone, [2, 7, 9]);
+
+        // A slip of the finger must not archive the room itself.
+        app.slash("close side");
+        assert_eq!(app.threads.len(), 9);
+        // From a side chat that has to stay, you stay in it.
+        app.set_focus(1);
+        app.slash("close sides");
+        assert_eq!((app.threads.len(), app.threads[app.focus].meta.id), (9, 3));
     }
 
     #[tokio::test]

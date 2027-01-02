@@ -75,6 +75,8 @@ The [guide](docs/GUIDE.md) covers every feature: providers, lanes and diffs, ful
 
 Newest first. The full notes are in [CHANGELOG.md](CHANGELOG.md), and each install is on the [releases](https://github.com/ratnam1510/kiln/releases) page.
 
+**[0.1.15](https://github.com/ratnam1510/kiln/releases/tag/v0.1.15)** · any file in the browser's chat, chats grouped by project with what needs you on top, the final answer marked, and `/close sides`.
+
 **[0.1.14](https://github.com/ratnam1510/kiln/releases/tag/v0.1.14)** · an opened thought says everything it held, once: no words lost around numbers and file names, no line shown twice.
 
 **[0.1.13](https://github.com/ratnam1510/kiln/releases/tag/v0.1.13)** · a sleeping agent wakes at the first key of your message instead of when you send, and a thought's chart stays put under the pointer.

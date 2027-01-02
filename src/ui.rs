@@ -11809,7 +11809,8 @@ index 111..222 100644
         let html_path = dir.path().join("page.html");
         std::fs::write(&html_path, "<h1>Title</h1><p>Body</p>").unwrap();
         app.open_file_side(html_path, None);
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        // A browser may take 25 s to come up on a busy machine before kiln itself gives up on it.
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 let m = rx.recv().await.unwrap();
                 if matches!(m, crate::event::Msg::SideFile(..)) {

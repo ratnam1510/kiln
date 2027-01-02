@@ -445,6 +445,17 @@ impl App {
                 if cmd == "delete" && !sure {
                     return refuse(reply, "Deleting needs a yes first.");
                 }
+                if cmd == "close" && !rest.is_empty() {
+                    if rest != "sides" {
+                        return refuse(reply, "Use /close for this room, or /close sides for every idle side chat.");
+                    }
+                    let id = self.threads[i].meta.id;
+                    // Looked at before stepping aside, while words being typed in the terminal are still in their rooms.
+                    let (go, kept) = self.idle_sides(i);
+                    let ((), _, said) = self.aside(Some(i), |app| app.archive_sides(go, &kept));
+                    let _ = reply.send(json!({ "ok": true, "left": self.idx(id).is_none(), "said": said }));
+                    return None;
+                }
                 self.aside(Some(i), |app| app.remove_room(app.focus, cmd == "close"));
                 let _ = reply.send(json!({ "ok": true, "left": true, "said": if cmd == "close" { "Archived" } else { "Deleted" } }));
                 return None;
@@ -686,6 +697,27 @@ mod tests {
         // The room in front can go too; kiln then lands somewhere real.
         act(&mut app, &mut rx, json!({ "op": "slash", "room": 2, "text": "/delete", "sure": true })).await;
         assert!(app.threads.is_empty() && app.welcome && app.split.is_none());
+    }
+
+    #[tokio::test]
+    async fn archiving_side_chats_from_the_browser_spares_words_typed_in_the_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut rx) = two_rooms(dir.path());
+        for id in [3, 4] {
+            app.threads.push(Thread::new(crate::app::tests::test_meta(id, "side", Some(1), None), vec![], true));
+        }
+        app.focus = app.idx(3).unwrap();
+        app.input = "half a thought".into();
+        let v = act(&mut app, &mut rx, json!({ "op": "slash", "room": 1, "text": "/close everything" })).await;
+        assert!(v["error"].is_string() && app.threads.len() == 4, "a slip must not archive the room: {v}");
+        let v = act(&mut app, &mut rx, json!({ "op": "slash", "room": 1, "text": "/close sides" })).await;
+        assert_eq!(v["left"], false, "{v}");
+        assert!(v["said"].as_str().unwrap().contains("archived 1 side chat") && v["said"].as_str().unwrap().contains("not sent"), "{v}");
+        assert_eq!(app.threads.iter().map(|t| t.meta.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!((app.threads[app.focus].meta.id, app.input.as_str()), (3, "half a thought"));
+        app.input.clear();
+        let v = act(&mut app, &mut rx, json!({ "op": "slash", "room": 3, "text": "/close sides" })).await;
+        assert_eq!(v["left"], true, "the browser was looking at the one that went: {v}");
     }
 
     #[tokio::test]
