@@ -181,6 +181,29 @@ const plain = (s) => s.replace(/^[A-Z]?[a-z]+(?:-[a-z]+)? for ([\d.hms ]+?)(?: \
 /** A side chat's first message carries, for the agent, what its run was about. You only wrote the rest. */
 const own = (s) => (/^This side chat hangs off the room "/.test(s) && s.includes("\n\n") ? s.slice(s.indexOf("\n\n") + 2) : s);
 
+/** A timing sign-off can close a turn even when the next prompt is already running. */
+function finalReplies(groups, settled) {
+  const finals = new Set();
+  let reply = null;
+  for (const g of groups) {
+    if (g.kind === "says") {
+      if (g.blocks[0].text.trim()) reply = g.key;
+      continue;
+    }
+    for (const b of g.blocks) {
+      if (b.kind === "note" && plain(b.text) !== b.text) {
+        if (reply) finals.add(reply);
+        reply = null;
+      } else if (b.kind === "user" || b.kind === "tool" || b.kind === "thinks" || b.kind === "error" ||
+                 (b.kind === "note" && /^(interrupted|stopped)\b/i.test(b.text))) {
+        reply = null;
+      }
+    }
+  }
+  if (settled && reply) finals.add(reply);
+  return finals;
+}
+
 export class Talk {
   /** `moved`: the page grew. `chosen(n, on)`: a step was opened or closed. */
   constructor(el, mind, moved, chosen) {
@@ -212,6 +235,8 @@ export class Talk {
     // While words are arriving they are the sign of life. If they pause, say what is going on.
     if (end?.kind === "says" && end.blocks[0].text.length !== room.grewTo) { room.grewTo = end.blocks[0].text.length; room.grew = performance.now(); }
     this.pausing = busy && end?.kind === "says" && performance.now() - room.grew < 1600;
+    const settled = !!room.meta && !room.meta.busy && !room.meta.starting && !room.meta.asks?.length;
+    const finals = finalReplies(groups, settled);
     const turn = groups.findLastIndex((g) => g.kind === "user"), keep = new Set(groups.map((g) => g.key));
     for (const [k, it] of this.items) if (!keep.has(k)) { it.stream && (it.stream.over = true); it.el.remove(); this.items.delete(k); }
     let prev = null;
@@ -228,6 +253,7 @@ export class Talk {
       if (at !== it.el) this.el.insertBefore(it.el, at);
       prev = it.el;
       const born = !it.sig; if (it.sig !== sig) { it.sig = sig; this[g.kind](it, g, { live, writing, fresh, old }); }
+      if (g.kind === "says") it.el.classList.toggle("final-answer", finals.has(g.key));
       if (born && !fresh && (g.kind === "note" || g.kind === "error" || g.kind === "image" || g.kind === "says")) grow(it.el, g.kind === "says" ? 180 : 300);
     });
     this.live = busy;
@@ -325,7 +351,7 @@ export class Talk {
     this.join(it, "");
     it.stream.add(text);
   }
-  said(prose) { return `<span class="ic"><i class="pip"></i></span><div class="body">${prose}<div class="after"><button class="copy whole" type="button" aria-label="Copy reply">${icon("copy")}<span>Copy</span></button></div></div>`; }
+  said(prose) { return `<span class="ic"><i class="pip"></i></span><div class="body"><div class="answer-label">${icon("check")} Final answer</div>${prose}<div class="after"><button class="copy whole" type="button" aria-label="Copy reply">${icon("copy")}<span>Copy</span></button></div></div>`; }
   join(it, text) {
     it.el.innerHTML = this.said(`<div class="prose writing"></div>`);
     const s = (it.stream = new Stream(it.el.querySelector(".prose"), text));
